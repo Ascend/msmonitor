@@ -23,7 +23,7 @@
      - 启动训练或推理服务前，执行 `export MSMONITOR_USE_DAEMON=1`。
 
   3. **遗留的共享内存文件未清理**
-     - msMonitor 底层依赖昇腾 [PyTorch 动态 Profiling](https://gitcode.com/Ascend/pytorch/blob/master/docs/zh/developer_notes/ascend_pytorch_profiler_user_guide.md#%E9%87%87%E9%9B%86%E5%B9%B6%E8%A7%A3%E6%9E%90%E6%80%A7%E8%83%BD%E6%95%B0%E6%8D%AEdynamic_profile) 机制实现能力。Python 3.8+ 环境中，会在 `/dev/shm` 目录生成命名格式为 `DynamicProfileNpuShm+时间戳` 的二进制共享内存文件。正常退出时自动清理；若通过 `pkill -9` 强制终止进程，残留文件会导致短时间（<1h）内采集异常。建议启动前检查 `/dev/shm` 目录，若存在历史残留文件，请手动删除。
+     - msMonitor 底层依赖昇腾 [PyTorch 动态 Profiling](https://gitcode.com/Ascend/pytorch/blob/master/docs/zh/developer_notes/ascend_pytorch_profiler_user_guide.md#%E9%87%87%E9%9B%86%E5%B9%B6%E8%A7%A3%E6%9E%90%E6%80%A7%E8%83%BD%E6%95%B0%E6%8D%AEdynamic_profile) 机制实现该能力。Python 3.8+ 环境中，会在 `/dev/shm` 目录生成命名格式为 `DynamicProfileNpuShm+时间戳` 的二进制共享内存文件。正常退出时自动清理；若通过 `pkill -9` 强制终止进程，残留文件会导致短时间（<1h）内采集异常。建议启动前检查 `/dev/shm` 目录，若存在历史残留文件，请手动删除。
 
   4. **npu-monitor filter 参数设置后无法采集到数据**
      - 检查 `--filter` 参数是否正确，可先去掉 filter 参数验证全量采集是否正常。
@@ -76,7 +76,7 @@
 - A：支持动态更新，且为**覆盖**行为。运行时再次下发包含 filter 的配置，`SetFilterItems()` 会替换原有过滤规则。如需追加算子名，需在 filter 字符串中同时包含新旧规则。
 
 - **Q：npu-monitor Memory/MemSet/MemCpy 类型的记录不受 filter 限制？**
-- A：是的。这三种内存操作类型在 `ShouldKeepRecord()` 中被加入白名单，无论 filter 如何设置都会保留，确保内存和性能分析数据的完整性。
+- A：是的。这三种内存操作类型在 `ShouldKeepRecord()` 中被加入允许列表，无论 filter 如何设置都会保留，确保内存和性能分析数据的完整性。
 
 - **Q：npu-monitor `--filter ""`（空字符串）的效果是什么？**
 - A：空 filter 表示不过滤，所有算子数据均会采集，与不指定 `--filter` 参数行为一致。
@@ -177,7 +177,7 @@
      pip install mindstudio_monitor-{mindstudio_version}-cp{python_version}-cp{python_version}-linux_{arch}.whl
      ```
 
-     > `mindstudio_version` 为 MindStudio 版本号，`python_version` 为 Python 版本号（如 cp310、cp311）。
+     > `mindstudio_version` 为 MindStudio 版本号，`python_version` 为 Python 版本号（如 310、311）。
 
 - **Q：mindstudio_monitor whl 有哪些运行时依赖？**
 - A：`mindstudio_monitor` whl 包的运行时依赖如下：
