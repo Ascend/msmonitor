@@ -124,7 +124,7 @@ Communication 数据，包含通信算子在 Device 上的执行耗时、传输�
 
 推理场景通常只有模型的前向执行，没有优化器的调用，因此用户需要在推理的迭代中，通常是每次模型前向调用，手动执行 `torch_npu.profiler.dynamic_profile.step` 方法，才能完成推理迭代的区间界定。在 vLLM 0.11.0 及之后版本中，msMonitor 支持在模型的 forward 方法中，自动调用 `torch_npu.profiler.dynamic_profile.step` 方法，无需用户手动调用。之前的版本则需要用户手动执行。
 
-参考 vllm-ascend 修改pr：https://github.com/vllm-project/vllm-ascend/pull/3123
+参考 vllm-ascend 修改pr：[vllm-ascend PR #3123](https://github.com/vllm-project/vllm-ascend/pull/3123)
 
 ```python
 # 加载dynamic_profile模块
@@ -310,7 +310,7 @@ torch_npu.npu.mstx.range_end(id)
 
 用户在模型脚本中完成自定义打点后，即可通过 msMonitor 的 nputrace 和 npu-monitor 子命令采集打点信息。
 
-nputrace 子命令需要设置 `msprof-tx` 参数，以及 mstx_domain_include 或 mstx_domain_exclude 参数对打点数据的 domain 进行过滤，示例如下：
+nputrace 子命令需要设置 `--msprof-tx` 参数，以及 `--mstx-domain-include` 或 `--mstx-domain-exclude` 参数对打点数据的 domain 进行过滤，示例如下：
 
 ```bash
 dyno --certs-dir NO_CERTS nputrace --msprof-tx ...
