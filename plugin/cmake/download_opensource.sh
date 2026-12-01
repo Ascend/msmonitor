@@ -16,7 +16,7 @@
 # -------------------------------------------------------------------------
 
 if [ "$#" -lt 2 ]; then
-    echo "Usage: $0 <pkg_name> <path> [ <tag> ] [ <sha256_value> ]"
+    echo "Usage: $0 <pkg_name> <path> [ <tag> ] [ <sha256_value> ] [ <git_commit> ]"
     exit 1
 fi
 
@@ -29,8 +29,15 @@ fi
 if [ "$#" -ge 4 ]; then
     sha256_value=$4
 fi
+git_commit=${5:-}
 
-url=$(awk -F " = " '/\['${pkg_name}'\]/{a=1}a==1&&$1~/url/{print $2;exit}' config.ini)
+config_file="$(dirname -- "${BASH_SOURCE[0]}")/config.ini"
+url=$(awk -F ' = ' -v section="[${pkg_name}]" '
+    { sub(/\r$/, "") }
+    $0 == section { found = 1; next }
+    found && /^\[/ { exit }
+    found && $1 == "url" { print $2; exit }
+' "${config_file}")
 
 if [[ ! $url = https* ]]; then
     echo "The URL of $pkg_name is illegal."
@@ -43,7 +50,8 @@ if [ ! -d "$path" ]; then
     echo "The specified path does not exist: $path"
     exit 1
 fi
-cd ${path}
+cd -- "${path}" || exit 1
+path="$(pwd -P)"
 
 echo "Start to check ${path} permission."
 # 检查下载路径是否存在
@@ -113,14 +121,14 @@ if [[ "${extension}" == "gz" || "${extension}" == "zip" ]]; then
         unzip -n ${fullname} -d ./ > /dev/null
     fi
 elif [[ "${extension}" == "git" ]]; then
-    repository="$(basename ${url} .git)"
-    if [[ -e ${repository} ]]; then
+    repository="$(basename "${url}" .git)"
+    if [[ -e "${repository}" ]]; then
         echo "Source ${repository} is exists, will not clone again."
     else
         if [[ -z "${tag}" ]]; then
-            git clone --depth=1 --single-branch ${url}
+            git clone --depth=1 --single-branch "${url}"
         else
-            git clone --depth=1 --single-branch ${url} -b "${tag}"
+            git clone --depth=1 --single-branch -b "${tag}" "${url}"
         fi
         if [ $? -eq 0 ]; then
             echo "Download successful: ${url}"
@@ -128,6 +136,11 @@ elif [[ "${extension}" == "git" ]]; then
             echo "Download failed: ${url}"
             exit 1
         fi
+    fi
+    if [[ -n "${git_commit}" ]] &&
+       [[ "$(git -C "${repository}" rev-parse --verify HEAD)" != "${git_commit}" ]]; then
+        echo "Unexpected commit for ${pkg_name}; expected ${git_commit} in ${path}/${repository}"
+        exit 1
     fi
 else
     echo "Unknown url ${url}"
