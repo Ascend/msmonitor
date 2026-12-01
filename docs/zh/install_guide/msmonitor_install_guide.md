@@ -78,6 +78,8 @@ dynolog --help
 
 mindstudio_monitor whl包提供IPCMonitor、MsptiMonitor等公共能力，使用nputrace和npu-monitor功能前必须安装该whl包。
 
+构建 wheel 时，Remote Write 的 HTTPS 功能需要 OpenSSL 开发头文件和链接库。MindStudio 标准构建镜像已提供这些依赖。使用自备构建环境时，请提前安装 OpenSSL 开发文件。若 OpenSSL 安装在自定义目录，可将环境变量 `DEPS_PREFIX` 指向该安装前缀。构建会优先使用 `libssl.a` 和 `libcrypto.a`。
+
 保持在 `ctr_in.py` 打开的同一个交互式容器 Shell 中，在仓库根目录执行以下命令，自动完成依赖下载与构建：
 
 ```bash

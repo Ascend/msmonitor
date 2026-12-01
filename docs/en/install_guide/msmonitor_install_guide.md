@@ -74,6 +74,8 @@ If the output does not report an error and the help information is displayed, th
 
 The mindstudio_monitor .whl package provides common capabilities such as IPCMonitor and MsptiMonitor. This .whl package must be installed before using the nputrace and npu-monitor features.
 
+Building the wheel requires OpenSSL development headers and libraries for Remote Write over HTTPS. The standard MindStudio build image provides these dependencies. If you use your own build environment, install the OpenSSL development files before building. For a custom OpenSSL installation, set `DEPS_PREFIX` to its installation prefix. The build prefers `libssl.a` and `libcrypto.a`.
+
 Staying in the same interactive container shell opened by `ctr_in.py`, run the following command in the repository root directory to automatically complete dependency download and build:
 
 ```bash

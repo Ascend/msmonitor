@@ -1,28 +1,115 @@
-# msmonitor使用说明（beta）
+# msMonitor 集群作业级监控（beta）
 
-## 简介
+在万卡及以上的分布式训练集群中，基于全量 Profiling 排查慢节点和慢链路，定位耗时长，存储开销大。
 
-`msmonitor` 是 msMonitor 的命令行入口，负责拉起并管理两个常驻后台进程，并把采集配置下发给训练进程。
+msMonitor 提供面向生产训练的作业级常态监控，可随训练作业持续开启。系统结合在线指标（Metric）和节点本地 Trace，支持从作业总览下钻到单 rank 的事件时间线。训练变慢时，可以先通过 Grafana 看板定位慢 step、慢卡和慢节点，再结合通信域与算子指标缩小慢链路的排查范围。需要核对具体执行过程时，可查看对应 rank 的本地 Trace。
 
-| 进程 | 作用 |
-| --- | --- |
-| collector（采集控制进程） | 应答训练进程的配置查询，只维护内存中的采集配置。 |
-| processor（数据处理进程） | 扫描采集结果目录，按 rank 解析并输出 trace 结果文件与 metric 结果并上报；默认两者都输出。 |
+## 1. 整体架构
 
-msmonitor 独立完成采集配置的下发与进程管理，训练进程侧无需修改代码。
+系统由训练节点和监控中心两部分组成。训练节点负责采集、逐 step 分析和本地 Trace 落盘，并向中心上报指标。监控中心通过 VictoriaMetrics 存储指标，由 Grafana 提供作业级查询和可视化。整体架构如下。
 
-## 使用前准备
+![集群作业级监控架构图](../figures/msmonitor_job_monitoring.png)
 
-启动服务前训练侧需配置以下环境变量：
+<p align="center"><em>图 1　集群作业级监控架构。实线表示数据链路，虚线表示控制链路。</em></p>
 
-| 环境变量 | 说明 |
-| --- | --- |
-| MSMONITOR_USE_DAEMON | 设为1，开启 msMonitor 功能，训练进程启动前设置。 |
-| MSMONITOR_LOG_PATH | 日志目录。CLI 未设置时默认为 `<output-dir>/log`，设置后以其为准；训练进程内 msMonitor 自身的 glog 日志同样读取该变量，两者各自独立生效，若在同一个 shell 中导出，两个进程会写到同一目录。 |
+图中各组件按以下流程协作：
 
-## 功能介绍
+1. **配置与采集**：`msmonitor` CLI 启动 collector 和 processor。collector 向训练进程提供采集配置，MSPTI 按 rank 将事件写入本地 JSONL。此链路无需安装 Dynolog。
+2. **节点内处理**：processor 增量读取 JSONL，按各 rank 的 step 区间归集事件，计算逐 step 指标，并将 Chrome Trace 写入节点本地输出目录。
+3. **中心查询**：启用指标上报时，processor 通过 Prometheus Remote Write 将指标写入中心的 VictoriaMetrics，由 Grafana 查询并展示。
 
-**命令格式**
+## 2. 查看监控结果
+
+- **指标看板（Metric）**。在 Grafana 中选择训练作业和时间范围，先定位慢 step 和异常 rank，再通过打点、并行域和算子指标缩小排查范围。
+- **事件时间线（Trace）**。找到可疑的 rank 和 step 后，打开训练节点导出的 `trace.json`，查看该 rank 上的 Host、Device 打点以及计算、通信事件的先后和重叠关系。可使用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document)，或在 [Perfetto UI](https://ui.perfetto.dev/) 中选择 **Open trace file** 导入文件。
+
+### L1：Step 耗时
+
+查看各 rank 的 step 耗时、快慢卡耗时差和单 rank 趋势，定位变慢的 step 及偏离整体趋势的 rank。
+
+![图 2　L1 Step 耗时看板](../figures/msmonitor_grafana_l1_step.png)
+
+*图 2　L1 Step 耗时看板*
+
+### L2：打点与通算掩盖
+
+查看 MSTX 用户打点的耗时和计算、通信的重叠情况，判断耗时变化发生在哪些打点区间，或者是否伴随通算掩盖下降。
+
+![图 3　L2 打点与通算掩盖看板](../figures/msmonitor_grafana_l2_overlap.png)
+
+*图 3　L2 打点与通算掩盖看板*
+
+### L3：并行域与算子
+
+查看计算和通信算子的耗时统计、KDE 耗时分布，以及并行域内和域之间的耗时差异，定位发生偏移的算子类型及其涉及的 rank。
+
+![图 4　L3 并行域与算子看板](../figures/msmonitor_grafana_l3_operators.png)
+
+*图 4　L3 并行域与算子看板*
+
+### 单 Rank Trace 时间线
+
+在采集节点的 `--output-dir` 下找到对应的 Chrome Trace 文件。下面的示例路径表示 rank 0 的 step 1–5。
+
+```text
+<output-dir>/trace/<run_id>/step_1_5/rank_0/trace.json
+```
+
+MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/<run_id>/step_1/rank_0/rank_0_trace.db`。
+
+![图 5　MindStudio Insight 中多个 Rank 的 Step 1–5 时间线](../figures/msmonitor_insight_trace.png)
+
+*图 5　MindStudio Insight 中多个 Rank 的 Step 1–5 时间线*
+
+## 3. 快速部署
+
+### 1. 部署监控中心
+
+按[中心部署指南](../install_guide/msmonitor_center.md)部署监控中心。需要在单个容器中同时启动中心和 Grafana 时，请参见[带 Grafana 的单容器部署说明](../../../deploy/center/grafana/README.md)。部署完成后，准备中心的 HTTPS 写入 URL 和对应租户的写入 Token。中心使用私有 CA 时，还需准备 CA 公共证书。
+
+### 2. 安装 msMonitor
+
+在用户实际运行训练的 Python 环境中，按[安装指南](../install_guide/msmonitor_install_guide.md)安装与 Python 版本和系统架构匹配的 `mindstudio_monitor` wheel。监控进程和训练进程分开部署时，监控进程所在环境也需要安装该 wheel。逐 step 指标和 Trace 依赖 MSTX step 打点，作业已有的打点可以直接复用。
+
+### 3. 启动监控和训练
+
+先在训练节点启动监控服务。以下示例使用默认输出，同时上报指标和导出本地 Trace。请将地址和 Token 文件路径替换为实际值。
+
+```bash
+msmonitor start --output-dir /data/msmonitor/job-42 --job-id job-42 \
+    --remote-write-url https://monitor.example.com/insert/10/prometheus/api/v1/write \
+    --token-file /run/secrets/msmonitor-write-token
+```
+
+中心使用私有 CA 时，启动命令需加上 `--ca-file /path/to/ca.pem`。如只需要一种输出，可指定 `--monitor-target trace` 或 `--monitor-target metric`。
+
+然后运行训练脚本。以下示例展示训练进程启动前的环境配置。请按实际安装位置调整 MSPTI 路径，并用作业已有的启动命令替换最后一行。
+
+```bash
+#!/usr/bin/env bash
+export MSMONITOR_USE_DAEMON=1
+export LD_PRELOAD="/usr/local/Ascend/cann/lib64/libmspti.so${LD_PRELOAD:+:${LD_PRELOAD}}"
+
+torchrun ... train.py ...
+```
+
+待训练进程完成注册后，在监控服务所在的环境中下发默认采集配置。
+
+```bash
+msmonitor collect start
+```
+
+每个训练节点使用本地输出目录，同一作业的节点使用相同的 `--job-id`。将监控进程作为边车随作业启动时，训练容器和边车需在相同绝对路径共享采集目录和 collector 的 socket 目录。
+
+### 4. 查看结果
+
+1. 在 Grafana L1 中选择实际作业和训练时间范围，再进入 L2 和 L3 查看明细。
+2. 在训练节点的输出目录中检查各 rank 的 JSONL，并查看[单 Rank Trace 时间线](#单-rank-trace-时间线)。Chrome Trace 默认按每个 rank 最多 5 个 step 分文件。
+3. 验证结束时，先[停止采集](#停止采集)，再[停止服务](#停止服务)。
+
+## 4. 命令参考
+
+### 命令格式和运行约束
 
 ```bash
 msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
@@ -34,44 +121,44 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 
 1. collector 在 Linux 账户主目录下监听 `dynolog_<hostUid>.sock`。训练进程需能通过相同的绝对路径访问该 socket。容器部署时，可将 collector 放在训练容器内，或让两个容器在相同路径共享 socket 所在目录。同一账户下不要同时启动占用该 socket 的 dynolog daemon。
 2. `msmonitor start` 只负责拉起进程，不会开始采集；必须再执行 `msmonitor collect start` 才会向训练进程下发采集配置。
-3. 状态目录固定为 `~/.msmonitor`，不支持通过参数修改；如需调整日志位置请使用 `MSMONITOR_LOG_PATH`。
+3. 状态目录固定为 `~/.msmonitor`。
 
-**参数说明**<a name="options"></a>
+<a name="options"></a>
+
+### 参数说明
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| start | 可选 | 拉起 collector 与 processor，不下发采集配置，详细介绍请参见[启动服务](#启动服务)。 |
-| collect start | 可选 | 向训练进程下发采集配置，collector 未运行时自动拉起，详细介绍请参见[下发采集配置](#下发采集配置)。 |
-| collect stop | 可选 | 下发停止配置，collector 保持运行，详细介绍请参见[停止采集](#停止采集)。 |
-| stop | 可选 | 停止 processor 与 collector，详细介绍请参见[停止服务](#停止服务)。 |
-| -h, --help | 可选 | 获取 `msmonitor` 命令的使用帮助。 |
+| `start` | 可选 | 拉起 collector 与 processor，不下发采集配置，详细介绍请参见[启动服务](#启动服务)。 |
+| `collect start` | 可选 | 向训练进程下发采集配置，详细介绍请参见[下发采集配置](#下发采集配置)。 |
+| `collect stop` | 可选 | 下发停止配置，collector 保持运行，详细介绍请参见[停止采集](#停止采集)。 |
+| `stop` | 可选 | 停止 processor 与 collector，详细介绍请参见[停止服务](#停止服务)。 |
+| `-h, --help` | 可选 | 获取 `msmonitor` 命令的使用帮助。 |
 
 ### 启动服务
 
-```bash
-msmonitor start --output-dir /data/msmonitor --monitor-target trace
-```
+启动示例见[启动监控和训练](#3-启动监控和训练)。
 
 `start` 的参数如下：
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| --output-dir | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
-| --job-id | 可选 | 作业标识，供数据中心区分任务；后续 `collect start` 复用该值。 |
-| --trace-steps-per-file | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
-| --trace-keep-files | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
-| --remote-write-url | metric 必填 | 上报指标的完整 HTTPS URL，含租户写入路径。 |
-| --token-file | 可选 | 认证 token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
-| --token | 可选 | 明文认证 token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
-| --ca-file | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
-| --monitor-target | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。启用时提供 `--remote-write-url`，以及 `--token-file` 或 `--token`。 |
+| `--output-dir` | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
+| `--job-id` | 可选 | 作业标识，供数据中心区分任务；后续 `collect start` 复用该值。 |
+| `--trace-steps-per-file` | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
+| `--trace-keep-files` | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
+| `--remote-write-url` | metric 必填 | 上报指标的完整 HTTPS URL，含租户写入路径。 |
+| `--token-file` | 可选 | 认证 token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
+| `--token` | 可选 | 明文认证 token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
+| `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
+| `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。启用时提供 `--remote-write-url`，以及 `--token-file` 或 `--token`。 |
 
 命令执行成功后会打印 collector 的 pid、采集结果目录与日志路径。
 
-> [!NOTE] Note
+> [!NOTE]
 >
-> * `start` 只执行一次：实例已在运行时再次执行只打印现有 pid 与日志路径，不会拉起或补齐任何进程；若传入的 `--output-dir` 与运行时不一致，会提示先执行 `msmonitor stop`。
-> * `--output-dir` 不能包含 `=` 或换行，也不能与状态目录 `~/.msmonitor` 相同。
+> - `start` 只执行一次：实例已在运行时再次执行只打印现有 pid 与日志路径，不会拉起或补齐任何进程；若传入的 `--output-dir` 与运行时不一致，会提示先执行 `msmonitor stop`。
+> - `--output-dir` 不能包含 `=` 或换行，也不能与状态目录 `~/.msmonitor` 相同。
 
 ### 下发采集配置
 
@@ -88,16 +175,16 @@ msmonitor collect start --mspti-activity-kind Kernel \
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| --mspti-activity-kind | 可选 | 采集数据类型，多个值以逗号分隔，默认值Marker,Communication,Kernel，区分大小写。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
-| --report-interval-s | 可选 | 采集上报周期，单位秒，默认值60，取值范围[0, 4294967295]，0表示沿用训练侧默认值60。 |
-| --json-rotate-log-lines | 可选 | 单个JSONL文件的最大行数，取值范围[100, 500000]，默认值10000。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_LINES` > 默认值。 |
-| --json-rotate-log-files | 可选 | 保留的JSONL文件份数，取值为-1或大于等于2，-1表示不清理，默认值-1。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_FILES` > 默认值。 |
+| `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，默认值Marker,Communication,Kernel，区分大小写。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
+| `--report-interval-s` | 可选 | 采集上报周期，单位秒，默认值60，取值范围[0, 4294967295]，0表示沿用训练侧默认值60。 |
+| `--json-rotate-log-lines` | 可选 | 单个JSONL文件的最大行数，取值范围[100, 500000]，默认值10000。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_LINES` > 默认值。 |
+| `--json-rotate-log-files` | 可选 | 保留的JSONL文件份数，取值为-1或大于等于2，-1表示不清理，默认值-1。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_FILES` > 默认值。 |
 
-> [!NOTE] Note
+> [!NOTE]
 >
-> * `collect start` 必须先执行过 `msmonitor start`：采集结果目录与 `--job-id` 复用 `start` 时保存的值，未执行过会提示配置错误。
-> * 下发配置时训练进程需已完成注册，否则其轮询线程已因注册失败退出，不会再取到本次配置。
-> * 本工具独立使用，请勿同时使用 `npu-monitor` 和 `nputrace`。
+> - `collect start` 必须先执行过 `msmonitor start`：采集结果目录与 `--job-id` 复用 `start` 时保存的值，未执行过会提示配置错误。
+> - 先启动 collector，再启动训练进程。待训练进程完成注册后下发采集配置。
+> - 本工具独立使用，请勿同时使用 `npu-monitor` 和 `nputrace`。
 
 ### 停止采集
 
@@ -115,21 +202,19 @@ msmonitor stop
 
 `stop` 先回收 processor，再向 collector 下发停止配置后回收 collector，并清理 `~/.msmonitor` 下的运行时状态文件。需要确定性停止采集时，建议先执行 `msmonitor collect stop` 再执行 `msmonitor stop`。
 
-## 输出结果文件说明
+### 输出结果文件说明
 
 `collect start` 下发的配置生效后，训练进程开始采集并落盘。在用户设置的 `--output-dir` 下，即可找到采集到的性能数据文件：
 
-* Jsonl 格式：每行数据包含一条采集到的性能数据，方便用户后续分析；单个文件的最大行数与保留份数由 `--json-rotate-log-lines`、`--json-rotate-log-files` 控制。
+- JSONL 格式：每行数据包含一条采集到的性能数据，方便用户后续分析；单个文件的最大行数与保留份数由 `--json-rotate-log-lines`、`--json-rotate-log-files` 控制。
 
-启用 trace 时，目录示例如下。每个 rank 用设备侧 MSTX 的 `default` 域中名为 `step N` 的区间划分 step，`N` 为数字。
+启用 Trace 时，目录示例如下。每个 rank 通过 MSTX 的 `default` 域中名为 `step N` 的区间识别 step，`N` 为数字。Host 和 Device 事件按各自的打点区间归集。step 耗时优先使用 Device 区间，只有 Host 打点时使用 Host 区间。
 
 ```text
 <output-dir>/
 ├── msmonitor_<pid>_<timestamp>_<rank>.jsonl
-└── trace/<run_id>/<pid>/rank_<rank>/step_1_5/trace.json
+└── trace/<run_id>/step_1_5/rank_<rank>/trace.json
 ```
-
-## 附录
 
 ### 日志说明
 
@@ -139,8 +224,6 @@ collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/lo
 <output-dir>/log/msmonitor_collector.<host>.<user>.log.<timestamp>
 <output-dir>/log/msmonitor_processor.<host>.<user>.log.<timestamp>
 ```
-
-日志目录默认随 `--output-dir` 一起确定；如需调整位置，可设置 `MSMONITOR_LOG_PATH` 覆盖该默认目录。
 
 `~/.msmonitor` 下的运行时状态文件由 CLI 自动管理，无需手工修改：
 
