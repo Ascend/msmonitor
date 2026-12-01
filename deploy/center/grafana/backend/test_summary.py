@@ -22,6 +22,18 @@ from summary import (
 
 
 class StepStatisticsTest(unittest.TestCase):
+    def test_topology_combines_asynchronous_rank_snapshots(self):
+        class Prom:
+            def rows(self, *_args):
+                for stamp, rank, group in [(10, "0", "a"), (12, "1", "a"), (20, "0", "b")]:
+                    yield "", {"rank": rank, "comm_group": group, "group_name": "tp"}, stamp, 1
+
+        summary = Summary(Prom())
+        self.assertEqual(summary.topology({}, 0, 30, 15), {"a": {"type": "tp", "ranks": {0, 1}}})
+        self.assertEqual(
+            summary.topology({}, 0, 30, 25), {"a": {"type": "tp", "ranks": {1}}, "b": {"type": "tp", "ranks": {0}}}
+        )
+
     def test_duplicate_and_all_are_excluded_from_rank_count(self):
         rows = (
             [

@@ -286,8 +286,7 @@ class Summary:
             group = labels.get("comm_group")
             if rank is None or not group or value <= 0:
                 continue
-            domains = snapshots[stamp]
-            domains.setdefault(group, {"type": labels.get("group_name", "").lower(), "ranks": set()})["ranks"].add(rank)
+            snapshots[rank].setdefault(stamp, {})[group] = labels.get("group_name", "").lower()
         return snapshots
 
     def topology(self, scope, start, end, at=None):
@@ -295,7 +294,12 @@ class Summary:
         if not snapshots:
             return {}
         at = at if at is not None else end
-        return snapshots[max((stamp for stamp in snapshots if stamp <= at), default=min(snapshots))]
+        groups = {}
+        for rank, history in snapshots.items():
+            stamp = max((ts for ts in history if ts <= at), default=min(history))
+            for group, name in history[stamp].items():
+                groups.setdefault(group, {"type": name, "ranks": set()})["ranks"].add(rank)
+        return groups
 
     def group_list(self, scope, start, end, step=None):
         at = None
