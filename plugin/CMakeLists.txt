@@ -34,6 +34,8 @@ find_package(glog MODULE REQUIRED)
 find_package(nlohmannjson MODULE REQUIRED)
 find_package(sqlite3 MODULE REQUIRED)
 set_source_files_properties(${sqlite3_SOURCES} PROPERTIES COMPILE_DEFINITIONS SQLITE_DEFAULT_MEMSTATUS=0)
+find_package(libcurl MODULE REQUIRED)
+find_package(snappy MODULE REQUIRED)
 
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor

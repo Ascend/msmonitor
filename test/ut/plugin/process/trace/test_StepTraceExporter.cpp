@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <map>
 
 #include "trace/StepTraceExporter.h"
 
@@ -42,24 +43,25 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
     traceOptions.stepsPerFile = 2;
     traceOptions.keepFiles = 1;
     StepTraceExporter exporter(traceOptions);
-    const auto output = traceOptions.outputDir / "rank_2";
+    StepTraceExporter otherRank(traceOptions);
+    const auto &output = traceOptions.outputDir;
     const auto crossing =
         std::make_shared<StepEvent>(StepEvent{1500, 2500, {{"kind", "Marker"}, {"name", "crossing"}}});
-    const auto writeStep = [&](std::uint64_t id)
+    const auto writeStep = [&](std::uint64_t id, std::int64_t rank = 2)
     {
         auto step = std::make_shared<StepDataOutput>();
-        step->rank = 2;
+        step->rank = rank;
         step->boundary = {id, id * 1000, (id + 1) * 1000};
         if (id < 3)
         {
             step->events.push_back(crossing);
         }
-        exporter.WriteStep(std::move(step));
+        (rank == 2 ? exporter : otherRank).WriteStep(std::move(step));
     };
     writeStep(1);
-    EXPECT_FALSE(std::filesystem::exists(output));
+    EXPECT_FALSE(std::filesystem::exists(output / "step_1_2"));
     writeStep(2);
-    std::ifstream file(output / "step_1_2" / "trace.json");
+    std::ifstream file(output / "step_1_2" / "rank_2" / "trace.json");
     ASSERT_TRUE(file.is_open());
     const auto trace = nlohmann::json::parse(file);
     std::size_t crossingCount = 0;
@@ -68,10 +70,16 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
         crossingCount += event.value("name", "") == "crossing";
     }
     EXPECT_EQ(crossingCount, 1U);
+    writeStep(1, 3);
+    writeStep(2, 3);
     writeStep(3);
     EXPECT_FALSE(std::filesystem::exists(output / "step_3"));
     exporter.Flush();
-    EXPECT_TRUE(std::filesystem::exists(output / "step_3" / "trace.json"));
+    EXPECT_TRUE(std::filesystem::exists(output / "step_3" / "rank_2" / "trace.json"));
+    EXPECT_FALSE(std::filesystem::exists(output / "step_1_2" / "rank_2"));
+    EXPECT_TRUE(std::filesystem::exists(output / "step_1_2" / "rank_3" / "trace.json"));
+    writeStep(3, 3);
+    otherRank.Flush();
     EXPECT_FALSE(std::filesystem::exists(output / "step_1_2"));
 }
 
@@ -89,7 +97,7 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
         StepEvent{120, 180, {{"kind", "Marker"}, {"sourceKind", "Device"}, {"deviceId", 0}, {"streamId", 3}}}));
     exporter.WriteStep(step);
 
-    const auto path = outputDir / "rank_2" / "step_7" / "trace.db";
+    const auto path = outputDir / "step_7" / "rank_2" / "rank_2_trace.db";
     sqlite3 *handle = nullptr;
     const int status = sqlite3_open_v2(path.c_str(), &handle, SQLITE_OPEN_READONLY, nullptr);
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
@@ -108,6 +116,63 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
         EXPECT_EQ(sqlite3_column_int(statement.get(), i), expected[i]);
     }
     EXPECT_EQ(sqlite3_step(statement.get()), SQLITE_DONE);
+}
+
+TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationGroup)
+{
+    TraceOptions options;
+    options.outputDir = outputDir;
+    StepTraceExporter exporter(options);
+    auto step = std::make_shared<StepDataOutput>();
+    step->rank = 2;
+    step->boundary = {7, 100, 200};
+    const auto addEvent = [&](std::uint64_t start, std::uint64_t end, nlohmann::json data)
+    { step->events.push_back(std::make_shared<StepEvent>(StepEvent{start, end, std::move(data)})); };
+    exporter.UpdateGroups({{{"a", "tp"}}, 123});
+    addEvent(100, 190, {{"kind", "Marker"}, {"name", "host"}, {"processId", 12}, {"threadId", 34}});
+    addEvent(100, 200, {{"kind", "Marker"}, {"name", "device"}, {"deviceId", 0}, {"streamId", 64}, {"domain", "test"}});
+    addEvent(110, 140, {{"kind", "Kernel"}, {"name", "kernel"}, {"deviceId", 0}, {"streamId", 64}});
+    addEvent(130, 170,
+             {{"kind", "Communication"}, {"name", "allreduce"}, {"deviceId", 0}, {"streamId", 64}, {"commName", "a"}});
+    addEvent(175, 185,
+             {{"kind", "Communication"}, {"name", "broadcast"}, {"deviceId", 0}, {"streamId", 64}, {"commName", "b"}});
+    exporter.WriteStep(step);
+
+    std::ifstream file(outputDir / "step_7" / "rank_2" / "trace.json");
+    ASSERT_TRUE(file.is_open());
+    const auto trace = nlohmann::json::parse(file);
+    std::map<std::uint64_t, std::string> groups;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::string> tracks;
+    std::multimap<std::string, std::pair<std::string, std::string>> slices;
+    for (const auto &event : trace.at("traceEvents"))
+    {
+        const auto pid = event.at("pid").get<std::uint64_t>();
+        const auto tid = event.at("tid").get<std::uint64_t>();
+        const auto name = event.at("name").get<std::string>();
+        if (name == "process_name")
+        {
+            groups[pid] = event.at("args").at("name").get<std::string>();
+        }
+        else if (name == "thread_name")
+        {
+            tracks[{pid, tid}] = event.at("args").at("name").get<std::string>();
+        }
+        else if (event.at("ph") == "X" && event.at("cat") != "Step")
+        {
+            slices.emplace(name, std::make_pair(groups.at(pid), tracks.at({pid, tid})));
+        }
+    }
+    const auto expectTrack = [&](const char *name, const char *group, const char *track)
+    {
+        ASSERT_EQ(slices.count(name), 1U);
+        EXPECT_EQ(slices.find(name)->second, std::make_pair(std::string(group), std::string(track)));
+    };
+    expectTrack("host", "Process 12", "Thread 34");
+    expectTrack("device", "Ascend Hardware", "Stream 64 MSTX domain test");
+    expectTrack("kernel", "Ascend Hardware", "Stream 64");
+    expectTrack("allreduce", "Communication", "tp:Group a Communication");
+    expectTrack("broadcast", "Communication", "Group b Communication");
+    EXPECT_NE(slices.find("Communication(Not Overlapped)"), slices.end());
 }
 }  // namespace
 }  // namespace msmonitor::process

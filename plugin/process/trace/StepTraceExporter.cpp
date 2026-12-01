@@ -5,6 +5,7 @@
 #include <glog/logging.h>
 
 #include <chrono>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -13,6 +14,12 @@
 
 namespace msmonitor::process
 {
+namespace
+{
+// Serialize shared directory creation and pruning, while rank files are written in parallel.
+std::mutex stepDirectoryMutex;
+}  // namespace
+
 StepTraceExporter::StepTraceExporter(TraceOptions options) : options_(std::move(options))
 {
     if (options_.outputDir.empty() || options_.stepsPerFile == 0 ||
@@ -53,53 +60,73 @@ void StepTraceExporter::Flush()
         std::accumulate(steps_.begin(), steps_.end(), std::size_t{0},
                         [](std::size_t count, const StepDataPtr &step) { return count + step->events.size(); });
     const auto traceStart = std::chrono::steady_clock::now();
-    const auto parent = options_.outputDir / ("rank_" + std::to_string(first.rank));
-    auto directoryName = "step_" + std::to_string(first.boundary.stepId);
-    if (steps_.size() > 1)
+    auto directoryName = "step_" + std::to_string(firstStep);
+    if (stepCount > 1)
     {
-        directoryName += "_" + std::to_string(steps_.back()->boundary.stepId);
+        directoryName += "_" + std::to_string(lastStep);
     }
-    const auto directory = parent / directoryName;
-    const auto staging = parent / ("." + directory.filename().string() + ".tmp");
-    std::filesystem::create_directories(parent);
-    if (std::filesystem::exists(directory) || !std::filesystem::create_directory(staging))
+    const bool chrome = options_.format == TraceFormat::ChromeTrace;
+    const auto rankName = "rank_" + std::to_string(rank);
+    const auto directory = options_.outputDir / directoryName / rankName;
+    const auto fileName = chrome ? "trace.json" : rankName + "_trace.db";
+    const auto output = directory / fileName;
+    const auto staging = directory / ("." + fileName + ".tmp");
     {
-        throw std::runtime_error("step trace output already exists: " + directory.string());
+        std::lock_guard<std::mutex> lock(stepDirectoryMutex);
+        std::filesystem::create_directories(directory);
+        if (std::filesystem::exists(std::filesystem::symlink_status(output)) ||
+            !std::filesystem::create_directory(staging))
+        {
+            throw std::runtime_error("step trace output already exists: " + output.string());
+        }
     }
-    // Failures preserve the staging directory. Replays must explicitly choose a clean output root.
-    const auto *fileName = options_.format == TraceFormat::ChromeTrace ? "trace.json" : "trace.db";
-    if (options_.format == TraceFormat::ChromeTrace)
+    const auto stagedFile = staging / fileName;
+    if (chrome)
     {
-        WriteChromeTrace(steps_, staging / fileName);
+        WriteChromeTrace(steps_, stagedFile, groupNames_);
     }
     else
     {
-        WriteMindStudioDb(first, staging / fileName);
+        WriteMindStudioDb(first, stagedFile);
     }
-    std::filesystem::rename(staging, directory);
+    // Publish the completed file atomically without replacing an existing file.
+    std::filesystem::create_hard_link(stagedFile, output);
+    std::filesystem::remove(stagedFile);
+    std::filesystem::remove(staging);
     const auto traceUs =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - traceStart);
     std::error_code sizeError;
-    const auto outputBytes = std::filesystem::file_size(directory / fileName, sizeError);
+    const auto outputBytes = std::filesystem::file_size(output, sizeError);
     steps_.clear();
     if (options_.keepFiles != 0)
     {
-        stepDirectories_.push_back(directory);
-        if (stepDirectories_.size() > options_.keepFiles)
+        traceFiles_.push_back(output);
+        if (traceFiles_.size() > options_.keepFiles)
         {
-            const auto &oldest = stepDirectories_.front();
-            if (std::filesystem::is_directory(std::filesystem::symlink_status(oldest)))
+            const auto &oldest = traceFiles_.front();
+            std::lock_guard<std::mutex> lock(stepDirectoryMutex);
+            const auto parent = oldest.parent_path();
+            if (std::filesystem::is_directory(std::filesystem::symlink_status(parent)))
             {
-                std::filesystem::remove(oldest / fileName);
+                std::filesystem::remove(oldest);
+                if (std::filesystem::is_empty(parent))
+                {
+                    std::filesystem::remove(parent);
+                    const auto stepDirectory = parent.parent_path();
+                    if (std::filesystem::is_directory(std::filesystem::symlink_status(stepDirectory)) &&
+                        std::filesystem::is_empty(stepDirectory))
+                    {
+                        std::filesystem::remove(stepDirectory);
+                    }
+                }
             }
-            std::filesystem::remove(oldest);
-            stepDirectories_.pop_front();
+            traceFiles_.pop_front();
         }
     }
     LOG(INFO) << "Process trace file written, rank: " << rank << ", steps: " << firstStep << "-" << lastStep
               << ", step_count: " << stepCount << ", events: " << eventCount
               << ", format: " << (options_.format == TraceFormat::ChromeTrace ? "chrome_trace" : "mindstudio_db")
               << ", output_bytes: " << (sizeError ? "unknown" : std::to_string(outputBytes))
-              << ", write_us: " << traceUs.count() << ", path: " << directory.string();
+              << ", write_us: " << traceUs.count() << ", path: " << output.string();
 }
 }  // namespace msmonitor::process

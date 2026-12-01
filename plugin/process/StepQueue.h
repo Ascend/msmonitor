@@ -18,7 +18,9 @@ class StepQueue
    public:
     explicit StepQueue(std::size_t capacity) : capacity_(capacity) {}
 
-    bool Push(StepDataPtr step)
+    using Task = std::function<void()>;
+
+    bool Push(Task task)
     {
         std::unique_lock<std::mutex> lock(mutex_);
         changed_.wait(lock, [&] { return closed_ || items_.size() < capacity_; });
@@ -26,12 +28,12 @@ class StepQueue
         {
             return false;
         }
-        items_.push_back(std::move(step));
+        items_.push_back(std::move(task));
         changed_.notify_all();
         return true;
     }
 
-    StepDataPtr Pop()
+    Task Pop()
     {
         std::unique_lock<std::mutex> lock(mutex_);
         changed_.wait(lock, [&] { return closed_ || !items_.empty(); });
@@ -56,7 +58,7 @@ class StepQueue
     std::size_t capacity_;
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::deque<StepDataPtr> items_;
+    std::deque<Task> items_;
     bool closed_{false};
 };
 

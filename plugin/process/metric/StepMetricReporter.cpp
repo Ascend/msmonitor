@@ -75,6 +75,26 @@ void StepMetricReporter::ExportStep(const StepDataOutput &step)
               << ", remote_write_us: " << reportUs.count() << ", total_us: " << totalUs.count();
 }
 
+void StepMetricReporter::ExportGroups(std::int64_t rank, const GroupSnapshot &groups)
+{
+    std::vector<MetricSample> samples;
+    auto labels = StepLabels(job_, run_, rank);
+    for (const auto &[id, name] : groups.names)
+    {
+        labels["comm_group"] = id;
+        labels["group_name"] = name;
+        AppendSamples(samples, labels, groups.timestampMs, {{"comm_group_member", 1}});
+    }
+    try
+    {
+        transport_.Write(samples);
+    }
+    catch (const RemoteWriteError &error)
+    {
+        LOG(ERROR) << "Communication group export failed for rank " << rank << ": " << error.what();
+    }
+}
+
 void StepMetricReporter::AppendStep(const StepMetricData &step)
 {
     const auto &[id, start, end] = step.boundary;
@@ -127,6 +147,10 @@ void StepMetricReporter::AppendSummary(const StepSummary &summary)
                        {"operator_kind", key.kind},
                        {"operator_type", key.name},
                        {"execution_type", key.type}});
+        if (!key.commGroup.empty())
+        {
+            scoped["comm_group"] = key.commGroup;
+        }
         const auto &clusters = summary.kernels.at(key);
         AppendSamples(samples_, scoped, sampleTimestampMs_,
                       {{"operator_step_id", static_cast<double>(summary.stepId)},

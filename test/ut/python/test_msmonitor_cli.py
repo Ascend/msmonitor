@@ -503,12 +503,15 @@ class ProcessorMainTest(unittest.TestCase):
             # 主循环第一次 sleep 时触发 SIGTERM，验证退出后一定调用 process_stop
             handlers[signal.SIGTERM](signal.SIGTERM, None)
 
-        ipc = SimpleNamespace(process_start=fake_start, process_stop=fake_stop)
+        ipc = SimpleNamespace(process_start=fake_start, process_stop=fake_stop, process_poll_group_request=lambda: True)
         with (
             mock.patch.object(config.signal, "signal", side_effect=fake_signal),
             mock.patch.object(processor.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(processor, "_socket_path", return_value="/collector.sock"),
+            mock.patch.object(processor, "_send_ctrl", return_value=(True, "")) as send,
         ):
             self.assertEqual(self._run_main(ipc, ["--output-dir", "/data/x"]), 0)
+        send.assert_called_once_with("/collector.sock", {"group_request": True})
         self.assertEqual(called["input_dir"], "/data/x")
         self.assertTrue(called["stopped"])
 
@@ -528,6 +531,23 @@ class TerminateTest(unittest.TestCase):
 
 
 class CollectorTest(unittest.TestCase):
+    def test_group_request_preserves_start_and_stop_delivery(self):
+        state = {}
+        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        state["delivered"].add("worker")
+        self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
+        self.assertEqual(state["reply"], "start")
+        self.assertEqual(state["delivered"], {"worker"})
+        self.assertIn("NPU_MONITOR_START=false", state["group_reply"])
+        self.assertIn("MSMONITOR_GROUP_REQUEST=true", state["group_reply"])
+        state["group_delivered"].add("worker")
+        self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
+        self.assertFalse(state["group_delivered"])
+        collector.apply_ctrl(state, {"enabled": False})
+        self.assertFalse(collector.apply_ctrl(state, {"group_request": True}))
+        self.assertEqual(state["reply"], "stop")
+        self.assertFalse(state["group_reply"])
+
     def test_apply_ctrl_should_store_reply_when_started(self):
         state = {"reply": None, "stop_reply": None}
         ok = collector.apply_ctrl(

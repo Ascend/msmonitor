@@ -95,11 +95,39 @@ class DynamicMonitorProxyTest(unittest.TestCase):
         proxy.update_profiler_status({"on": True})
         self.assertEqual(_calls, [("init", 2), "poll", "finalize", ("status", {"on": True})])
 
-    def test_enable_stop_records_parallel_group_before_monitor(self):
-        with mock.patch("IPCMonitor.dynamic_monitor_proxy.get_parallel_group_info", return_value="group-json"):
-            self._proxy().enable_dyno_npu_monitor({"NPU_MONITOR_STOP": "True"})
-        self.assertEqual(_calls[0], ("cluster", {"parallel_group_info": "group-json"}))
-        self.assertEqual(_calls[1], ("enable", {"NPU_MONITOR_STOP": "True"}))
+    def test_group_request_records_current_groups_and_leaves_monitor_running(self):
+        request = {"NPU_MONITOR_START": "false", "MSMONITOR_GROUP_REQUEST": "true"}
+        with (
+            mock.patch(
+                "IPCMonitor.dynamic_monitor_proxy.get_parallel_group_info", side_effect=["", "groups", "updated-groups"]
+            ) as collect,
+            mock.patch(
+                "IPCMonitor.dynamic_monitor_proxy.ipcmonitor_C_module.record_parallel_groups",
+                create=True,
+            ) as record,
+        ):
+            for _ in range(3):
+                self._proxy().enable_dyno_npu_monitor(request)
+        self.assertEqual(collect.call_count, 3)
+        self.assertEqual(record.call_args_list, [mock.call("groups"), mock.call("updated-groups")])
+        self.assertEqual(_calls, [])
+
+    def test_stop_records_group_before_stopping_monitor(self):
+        with mock.patch("IPCMonitor.dynamic_monitor_proxy.get_parallel_group_info", return_value="final-groups"):
+            self._proxy().enable_dyno_npu_monitor({"NPU_MONITOR_STOP": "true"})
+        self.assertEqual(
+            _calls,
+            [
+                ("cluster", {"parallel_group_info": "final-groups"}),
+                ("enable", {"NPU_MONITOR_STOP": "true"}),
+            ],
+        )
+
+    def test_stop_takes_priority_over_group_request(self):
+        config = {"NPU_MONITOR_STOP": "true", "MSMONITOR_GROUP_REQUEST": "true"}
+        with mock.patch("IPCMonitor.dynamic_monitor_proxy.get_parallel_group_info", return_value="final-groups"):
+            self._proxy().enable_dyno_npu_monitor(config)
+        self.assertEqual(_calls, [("cluster", {"parallel_group_info": "final-groups"}), ("enable", config)])
 
     def test_enable_without_stop_skips_parallel_group(self):
         self._proxy().enable_dyno_npu_monitor({"NPU_MONITOR_STOP": "false"})

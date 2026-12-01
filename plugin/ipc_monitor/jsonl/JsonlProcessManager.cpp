@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <nlohmann/json.hpp>
 
+#include "JsonlDumpInterval.h"
 #include "MsptiMonitor.h"
 #include "singleton.h"
 
@@ -66,28 +67,6 @@ uint32_t GetRingBufferCapacity()
         }
     }
     return DEFAULT_CAPACITY;
-}
-
-uint32_t GetDataDumpMaxInterval()
-{
-    constexpr uint32_t DEFAULT_INTERVAL = 30000;  // 30s
-    constexpr uint32_t MIN_INTERVAL = 1000;       // 1s
-    const char *intervalEnvVal = std::getenv("MSMONITOR_JSONL_MAX_DUMP_INTERVAL");
-    std::string intervalStr = SafeCstrToString(intervalEnvVal);
-    uint32_t interval = DEFAULT_INTERVAL;
-    if (!intervalStr.empty())
-    {
-        if (Str2Uint32(interval, intervalStr) && interval >= MIN_INTERVAL)
-        {
-            return interval;
-        }
-        else
-        {
-            LOG(WARNING) << "Jsonl GetDataDumpMaxInterval invalid interval: " << intervalStr
-                         << " interval must >= " << MIN_INTERVAL << ", use default interval: " << DEFAULT_INTERVAL;
-        }
-    }
-    return DEFAULT_INTERVAL;
 }
 
 const std::string API_KIND = "API";
@@ -167,9 +146,24 @@ bool JsonlProcessManager::SaveParallelGroupData()
         LOG(WARNING) << "JsonlProcessManager SaveParallelGroupData parallel_group_info is not found";
         return true;
     }
-    nlohmann::json json = {{"kind", parallel_group_info_key}, {"value", iter->second}};
-    dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
+    RecordParallelGroups(iter->second);
     return true;
+}
+
+void JsonlProcessManager::RecordOnlineGroups(const std::string &groups)
+{
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    RecordParallelGroups(groups, getCurrentTimestamp64());
+}
+
+void JsonlProcessManager::RecordParallelGroups(const std::string &groups, uint64_t timestampNs)
+{
+    nlohmann::json record = {{"kind", "parallel_group_info"}, {"value", groups}};
+    if (timestampNs != 0)
+    {
+        record["timestamp_ns"] = timestampNs;
+    }
+    dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(record)));
 }
 
 bool JsonlProcessManager::SaveRankDeviceData()

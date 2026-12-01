@@ -251,28 +251,31 @@ struct StepDataAnalyser::Impl
 
     void EndBatch(const ReadBatch &batch, const EmitStepData &emit)
     {
-        bool hasTimedData = false;
         for (auto &lane : lanes_)
         {
             lane.batchIntervals = MergeIntervals(std::move(lane.batchIntervals));
-            hasTimedData |= !lane.batchIntervals.empty();
         }
-        if (batch.hasPartialLine || (batch.hasData && hasTimedData))
+        // Empty polls may fall between two writer flushes; allow a full flush interval before sealing.
+        const auto now = std::chrono::steady_clock::now();
+        const bool timed = !lanes_[Host].batchIntervals.empty() || !lanes_[Device].batchIntervals.empty();
+        if (timed || batch.hasPartialLine)
         {
-            for (auto &[id, step] : steps_)
+            lastInput_ = now;
+        }
+        const bool canConfirm = timed || now - lastInput_ >= options_.emptyPollGrace;
+        for (auto &[id, step] : steps_)
+        {
+            bool quiet = canConfirm && !batch.hasPartialLine && batchId_ > step.observedBatch;
+            for (std::size_t side = 0; side < SideCount && quiet; ++side)
             {
-                bool quiet = !batch.hasPartialLine && batchId_ > step.observedBatch;
-                for (std::size_t side = 0; side < SideCount && quiet; ++side)
-                {
-                    const auto &boundary = step.Boundary(side);
-                    const auto &intervals = lanes_[side].batchIntervals;
-                    const auto found = std::lower_bound(intervals.begin(), intervals.end(), boundary.startNs,
-                                                        [](const Interval &interval, std::uint64_t time)
-                                                        { return interval.second <= time; });
-                    quiet = found == intervals.end() || found->first >= boundary.endNs;
-                }
-                step.quietBatches = quiet ? step.quietBatches + 1 : 0;
+                const auto &boundary = step.Boundary(side);
+                const auto &intervals = lanes_[side].batchIntervals;
+                const auto found = std::lower_bound(intervals.begin(), intervals.end(), boundary.startNs,
+                                                    [](const Interval &interval, std::uint64_t time)
+                                                    { return interval.second <= time; });
+                quiet = found == intervals.end() || found->first >= boundary.endNs;
             }
+            step.quietBatches = quiet ? step.quietBatches + 1 : 0;
         }
         PublishSteps(StepCompletion::QuietBatch, emit);
         for (auto &lane : lanes_)
@@ -441,9 +444,13 @@ struct StepDataAnalyser::Impl
     std::optional<std::uint64_t> publishedStep_;
     std::size_t bufferedInputBytes_{0};
     std::uint64_t batchId_{0};
+    std::chrono::steady_clock::time_point lastInput_{};
 };
 
-StepDataAnalyser::StepDataAnalyser(Options options) : StepDataAnalyser(std::move(options), DecodeStepMarker) {}
+StepDataAnalyser::StepDataAnalyser(Options options, std::function<void(const nlohmann::json &)> metadataSink)
+    : StepDataAnalyser(std::move(options), DecodeStepMarker, std::move(metadataSink))
+{
+}
 
 StepDataAnalyser::StepDataAnalyser(Options options, StepMarkerDecoder decodeStep,
                                    std::function<void(const nlohmann::json &)> metadataSink)

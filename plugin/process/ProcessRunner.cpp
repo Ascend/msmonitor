@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -49,12 +50,57 @@ constexpr std::chrono::milliseconds MAX_SCAN_INTERVAL{60000};
 // 超过宽限期仍未恢复才按目录为空回收 worker。
 constexpr std::chrono::seconds MISSING_INPUT_DIR_GRACE{60};
 
+// One broadcast per node. The CLI thread sends IPC; rank readers only touch local state.
+class GroupRequests
+{
+   public:
+    void Need(std::int64_t rank)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        attemptsLeft_[rank] = 3;
+    }
+
+    void Clear(std::int64_t rank)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        attemptsLeft_.erase(rank);
+    }
+
+    bool Poll()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        if (attemptsLeft_.empty() || now < nextSend_)
+        {
+            return false;
+        }
+        for (auto it = attemptsLeft_.begin(); it != attemptsLeft_.end();)
+        {
+            if (--it->second == 0)
+            {
+                it = attemptsLeft_.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        nextSend_ = now + std::chrono::seconds(5);
+        return true;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::map<std::int64_t, unsigned> attemptsLeft_;
+    std::chrono::steady_clock::time_point nextSend_{};
+};
+
 // 每个 rank 一条流水线一个线程：任务长驻且数量固定，进程内不再二次池化。
 class RankWorker
 {
    public:
-    RankWorker(const RunnerConfig &config, const RankFile &rankFile, const std::string &runId)
-        : rank_(rankFile.rank), processId_(rankFile.processId)
+    RankWorker(const RunnerConfig &config, const RankFile &rankFile, const std::string &runId, GroupRequests &requests)
+        : rank_(rankFile.rank), processId_(rankFile.processId), requests_(requests)
     {
         LOG(INFO) << "rank worker init: rank=" << rank_ << " pid=" << processId_
                   << " input_dir=" << config.inputDir.string() << " job_id=" << config.jobId
@@ -65,9 +111,12 @@ class RankWorker
         options.rank = rank_;
         options.processId = processId_;
         options.pollInterval = config.pollInterval;
+        options.emptyPollGrace = config.jsonlDumpInterval + config.pollInterval;
         options.queueCapacity = config.queueCapacity;
         options.recursiveInput = false;
-        analyser_ = std::make_unique<process::StepDataAnalyser>(options);
+        options.onLiveStep = [this](const process::StepDataOutput &step) { ObserveStep(step); };
+        analyser_ = std::make_unique<process::StepDataAnalyser>(
+            options, [this](const nlohmann::json &record) { ReadGroups(record); });
         if (config.enableMetric)
         {
             metricExporter_ = std::make_unique<process::StepMetricReporter>(config.jobId, runId, config.remoteWriteUrl,
@@ -80,7 +129,7 @@ class RankWorker
         if (config.enableTrace)
         {
             process::TraceOptions traceOptions;
-            traceOptions.outputDir = config.inputDir / "trace" / runId / std::to_string(processId_);
+            traceOptions.outputDir = config.inputDir / "trace" / runId;
             traceOptions.keepFiles = static_cast<std::size_t>(config.traceKeepFiles);
             traceOptions.stepsPerFile = std::max(1, config.traceStepsPerFile);
             traceExporter_ = std::make_unique<process::StepTraceExporter>(std::move(traceOptions));
@@ -128,11 +177,95 @@ class RankWorker
         }
         processor_->RequestStop();
         thread_.join();
+        requests_.Clear(rank_);
     }
 
    private:
+    void ObserveStep(const process::StepDataOutput &step)
+    {
+        bool need = knownGroups_.empty();
+        for (const auto &event : step.ownedEvents)
+        {
+            auto name = event->data.find("commName");
+            if (name != event->data.end() && name->is_string() && !name->get_ref<const std::string &>().empty())
+            {
+                // Remember unmapped point-to-point names too, so they trigger only one refresh.
+                const auto &id = name->get_ref<const std::string &>();
+                if (!knownGroups_.count(id) && missingGroups_.insert(id).second)
+                {
+                    need = true;
+                }
+            }
+        }
+        if (need)
+        {
+            requests_.Need(rank_);
+        }
+    }
+
+    void ReadGroups(const nlohmann::json &record)
+    {
+        if (record.at("kind") != "parallel_group_info" || rank_ < 0)
+        {
+            return;
+        }
+        const auto value = record.find("value");
+        const auto timestamp = record.find("timestamp_ns");
+        if (value == record.end() || !value->is_string() ||
+            (timestamp != record.end() && !timestamp->is_number_unsigned()))
+        {
+            return;
+        }
+        auto groups = nlohmann::json::parse(value->get_ref<const std::string &>(), nullptr, false);
+        if (!groups.is_object() || groups.empty())
+        {
+            return;
+        }
+        process::GroupSnapshot snapshot{};
+        // Stop records have no capture timestamp. Use the observation time for their membership sample.
+        snapshot.timestampMs = timestamp == record.end() ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                               std::chrono::system_clock::now().time_since_epoch())
+                                                               .count()
+                                                         : timestamp->get<std::uint64_t>() / 1000000;
+        for (const auto &[id, group] : groups.items())
+        {
+            if (!group.is_object() || !group.contains("global_ranks") || !group.at("global_ranks").is_array() ||
+                !group.contains("group_name") || !group.at("group_name").is_string() ||
+                group.at("group_name").get_ref<const std::string &>().empty())
+            {
+                continue;
+            }
+            const auto &members = group.at("global_ranks");
+            if (std::find(members.begin(), members.end(), rank_) != members.end())
+            {
+                snapshot.names[id] = group.value("group_name", "");
+            }
+        }
+        if (snapshot.names.empty() || snapshot.timestampMs <= 0)
+        {
+            return;
+        }
+        for (const auto &entry : snapshot.names)
+        {
+            missingGroups_.erase(entry.first);
+        }
+        if (missingGroups_.empty())
+        {
+            requests_.Clear(rank_);
+        }
+        if (snapshot.names != knownGroups_)
+        {
+            LOG(INFO) << "Process received communication groups, rank: " << rank_;
+            knownGroups_ = snapshot.names;
+            processor_->PublishGroups(std::move(snapshot));
+        }
+    }
+
     std::int64_t rank_;
     std::uint64_t processId_;
+    GroupRequests &requests_;
+    std::map<std::string, std::string> knownGroups_;
+    std::set<std::string> missingGroups_;
     // stage 必须先于 processor_ 声明：Processor 只持有它们的引用。
     std::unique_ptr<process::StepDataAnalyser> analyser_;
     std::unique_ptr<process::MetricExporter> metricExporter_;
@@ -149,6 +282,8 @@ class RankSupervisor
           runId_(std::to_string(std::chrono::system_clock::now().time_since_epoch().count()))
     {
     }
+
+    bool PollGroupRequest() { return requests_.Poll(); }
 
     ~RankSupervisor() { Stop(); }
     RankSupervisor(const RankSupervisor &) = delete;
@@ -336,7 +471,7 @@ class RankSupervisor
                 found->second->Stop();
                 workers_.erase(found);
             }
-            auto worker = std::make_unique<RankWorker>(config_, entry.second, runId_);
+            auto worker = std::make_unique<RankWorker>(config_, entry.second, runId_, requests_);
             worker->Start();
             workers_[entry.first] = std::move(worker);
         }
@@ -356,6 +491,7 @@ class RankSupervisor
         }
     }
 
+    GroupRequests requests_;
     RunnerConfig config_;
     std::string runId_;
     std::atomic<bool> stopped_{false};
@@ -408,6 +544,12 @@ bool Start(const RunnerConfig &config)
     g_supervisor = std::make_unique<RankSupervisor>(std::move(resolved));
     g_supervisor->Start();
     return true;
+}
+
+bool PollGroupRequest()
+{
+    std::lock_guard<std::mutex> lock(g_runnerMutex);
+    return g_supervisor && g_supervisor->PollGroupRequest();
 }
 
 void Stop()

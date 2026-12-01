@@ -48,8 +48,12 @@ StepMetricData StepMetricExporter::CollectStepMetrics(const StepDataOutput &step
                 ++totals.count;
                 totals.sum += duration;
             }
-            const KernelKey key{data.at("deviceId").get<std::uint64_t>(), data.at("streamId").get<std::uint64_t>(),
-                                type, name, kind};
+            const KernelKey key{data.at("deviceId").get<std::uint64_t>(),
+                                data.at("streamId").get<std::uint64_t>(),
+                                type,
+                                name,
+                                kind,
+                                data.value("commName", "")};
             result.kernels[key].push_back(duration);
         }
         else if (kind == "Marker" && event->endNs > event->startNs)

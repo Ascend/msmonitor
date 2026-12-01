@@ -62,13 +62,13 @@ void MsptiMonitor::Start(const MsptiMonitorCfg &cmd)
     {
         return;
     }
-    if (dataProcessor_ == nullptr)
+    if (!GetDataProcessor())
     {
         if (savePath_.empty())
         {
             std::shared_ptr<metric::MetricManager> metricManager{nullptr};
             MakeSharedPtr(metricManager);
-            dataProcessor_ = metricManager;
+            SetDataProcessor(metricManager);
         }
         else
         {
@@ -76,13 +76,13 @@ void MsptiMonitor::Start(const MsptiMonitorCfg &cmd)
             {
                 std::shared_ptr<db::DBProcessManager> dbProcessManager{nullptr};
                 MakeSharedPtr(dbProcessManager, savePath_);
-                dataProcessor_ = dbProcessManager;
+                SetDataProcessor(dbProcessManager);
             }
             else if (exportType_ == MSPTI_EXPORT_TYPE_JSONL)
             {
                 std::shared_ptr<jsonl::JsonlProcessManager> jsonlProcessManager{nullptr};
                 MakeSharedPtr(jsonlProcessManager, savePath_, cmd.json_rotate_log_lines, cmd.json_rotate_log_files);
-                dataProcessor_ = jsonlProcessManager;
+                SetDataProcessor(jsonlProcessManager);
             }
             else
             {
@@ -90,7 +90,8 @@ void MsptiMonitor::Start(const MsptiMonitorCfg &cmd)
             }
         }
     }
-    if (dataProcessor_ == nullptr)
+    const auto processor = GetDataProcessor();
+    if (!processor)
     {
         LOG(ERROR) << "MsptiMonitor Start failed, dataProcessor init failed";
         return;
@@ -115,8 +116,8 @@ void MsptiMonitor::Start(const MsptiMonitorCfg &cmd)
         return;
     }
     start_.store(true);
-    dataProcessor_->SetReportInterval(flushInterval_);
-    dataProcessor_->Run();
+    processor->SetReportInterval(flushInterval_);
+    processor->Run();
     LOG(INFO) << "MsptiMonitor start successfully";
 }
 
@@ -140,10 +141,10 @@ void MsptiMonitor::Uninit()
     }
     start_.store(false);
     Thread::Stop();
-    if (dataProcessor_ != nullptr)
+    if (const auto processor = GetDataProcessor())
     {
-        dataProcessor_->Stop();
-        dataProcessor_ = nullptr;
+        processor->Stop();
+        SetDataProcessor(nullptr);
     }
     savePath_.clear();
     exportType_.clear();
@@ -192,9 +193,9 @@ void MsptiMonitor::EnableActivity(msptiActivityKind kind)
         {
             LOG(ERROR) << "MsptiMonitor enableActivity failed, kind: " << static_cast<int32_t>(kind);
         }
-        if (dataProcessor_ != nullptr)
+        if (const auto processor = GetDataProcessor())
         {
-            dataProcessor_->EnableKindSwitch(kind, true);
+            processor->EnableKindSwitch(kind, true);
         }
     }
 }
@@ -212,9 +213,9 @@ void MsptiMonitor::DisableActivity(msptiActivityKind kind)
         {
             LOG(ERROR) << "MsptiMonitor disableActivity failed, kind: " << static_cast<int32_t>(kind);
         }
-        if (dataProcessor_ != nullptr)
+        if (const auto processor = GetDataProcessor())
         {
-            dataProcessor_->EnableKindSwitch(kind, false);
+            processor->EnableKindSwitch(kind, false);
         }
     }
 }
@@ -222,9 +223,9 @@ void MsptiMonitor::DisableActivity(msptiActivityKind kind)
 void MsptiMonitor::SetFlushInterval(uint32_t interval)
 {
     flushInterval_.store(interval);
-    if (dataProcessor_ != nullptr)
+    if (const auto processor = GetDataProcessor())
     {
-        dataProcessor_->SetReportInterval(interval);
+        processor->SetReportInterval(interval);
     }
 }
 
@@ -379,10 +380,10 @@ void MsptiMonitor::Run()
     if (isDurationExpired)
     {
         start_.store(false);
-        if (dataProcessor_ != nullptr)
+        if (const auto processor = GetDataProcessor())
         {
-            dataProcessor_->Stop();
-            dataProcessor_ = nullptr;
+            processor->Stop();
+            SetDataProcessor(nullptr);
         }
         savePath_.clear();
         exportType_.clear();
@@ -464,13 +465,21 @@ void MsptiMonitor::BufferConsume(msptiActivity *record)
     {
         return;
     }
-    auto dataProcessor = GetDataProcessor();
+    auto dataProcessor = GetInstance()->GetDataProcessor();
     if (dataProcessor != nullptr)
     {
         dataProcessor->ConsumeMsptiData(record);
     }
 }
 
-std::shared_ptr<MsptiDataProcessBase> MsptiMonitor::GetDataProcessor() { return GetInstance()->dataProcessor_; }
+void MsptiMonitor::RecordOnlineGroups(const std::string &groups)
+{
+    auto manager = std::dynamic_pointer_cast<jsonl::JsonlProcessManager>(GetDataProcessor());
+    if (manager)
+    {
+        manager->RecordOnlineGroups(groups);
+    }
+}
+
 }  // namespace ipc_monitor
 }  // namespace dynolog_npu

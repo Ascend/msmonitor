@@ -41,12 +41,8 @@ struct Processor::Impl
         LOG(INFO) << "Process started, rank: " << options_.rank << ", input: " << options_.inputDir.string();
         try
         {
-            metricThread_ = StartExportWorker(
-                "metric export", metricQueue_, [this](const StepDataPtr &step) { metricExporter_.ExportStep(*step); },
-                [] {});
-            traceThread_ = StartExportWorker(
-                "trace export", traceQueue_, [this](const StepDataPtr &step) { traceExporter_.WriteStep(step); },
-                [this] { traceExporter_.Flush(); });
+            metricThread_ = StartExportWorker("metric export", metricQueue_, [] {});
+            traceThread_ = StartExportWorker("trace export", traceQueue_, [this] { traceExporter_.Flush(); });
             ReadJsonlAndPublishSteps();
         }
         catch (...)
@@ -59,6 +55,12 @@ struct Processor::Impl
             std::rethrow_exception(failure_);
         }
         LOG(INFO) << "Process finished, rank: " << options_.rank;
+    }
+
+    void PublishGroups(GroupSnapshot groups)
+    {
+        traceQueue_.Push([this, groups] { traceExporter_.UpdateGroups(groups); });
+        metricQueue_.Push([this, groups = std::move(groups)] { metricExporter_.ExportGroups(options_.rank, groups); });
     }
 
     // Change scheduling state without accessing stage objects from another thread.
@@ -74,27 +76,23 @@ struct Processor::Impl
 
    private:
     // Each consumer drains its own queue and reports failures with the current step.
-    template <typename ExportStep, typename FinishExport>
-    std::thread StartExportWorker(const char *stage, StepQueue &queue, ExportStep exportStep, FinishExport finish)
+    template <typename FinishExport>
+    std::thread StartExportWorker(const char *stage, StepQueue &queue, FinishExport finish)
     {
         return std::thread(
-            [this, stage, &queue, exportStep, finish]
+            [this, stage, &queue, finish]
             {
-                StepDataPtr step;
                 try
                 {
-                    while ((step = queue.Pop()))
+                    while (auto task = queue.Pop())
                     {
-                        exportStep(step);
-                        VLOG(1) << "Process step exported, rank: " << step->rank << ", step: " << step->boundary.stepId
-                                << ", stage: " << stage;
-                        step.reset();
+                        task();
                     }
                     finish();
                 }
                 catch (...)
                 {
-                    Fail(stage, std::current_exception(), step.get());
+                    Fail(stage, std::current_exception());
                 }
             });
     }
@@ -141,7 +139,12 @@ struct Processor::Impl
             throw std::invalid_argument("step analyser published a null step");
         }
         // Share immutable results. Either slow consumer applies backpressure without silently dropping steps.
-        if (!metricQueue_.Push(step) || !traceQueue_.Push(step))
+        if (options_.onLiveStep && step->completion == StepCompletion::QuietBatch)
+        {
+            options_.onLiveStep(*step);
+        }
+        if (!metricQueue_.Push([this, step] { metricExporter_.ExportStep(*step); }) ||
+            !traceQueue_.Push([this, step] { traceExporter_.WriteStep(step); }))
         {
             throw std::runtime_error("consumer queue closed");
         }
@@ -233,6 +236,8 @@ Processor::Processor(Options options, StepAnalyser &analyser, MetricExporter &me
 }
 
 Processor::~Processor() = default;
+
+void Processor::PublishGroups(GroupSnapshot groups) { impl_->PublishGroups(std::move(groups)); }
 
 void Processor::Run() { impl_->Run(); }
 

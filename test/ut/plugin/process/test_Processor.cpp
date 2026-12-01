@@ -119,6 +119,7 @@ class ProcessorTest : public ::testing::Test
         options.readChunkBytes = 8;
         options.queueCapacity = 1;
         options.pollInterval = 2ms;
+        options.emptyPollGrace = 0ms;
     }
 
     void TearDown() override
@@ -207,11 +208,11 @@ TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
     processor.Run();
 
     EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2, 3, 4, 5}));
-    const auto output = traceOptions.outputDir / "rank_2";
+    const auto &output = traceOptions.outputDir;
     for (const auto &[directory, expected] :
          std::map<std::string, std::vector<std::uint64_t>>{{"step_1_2", {1, 2}}, {"step_3_4", {3, 4}}, {"step_5", {5}}})
     {
-        std::ifstream file(output / directory / "trace.json");
+        std::ifstream file(output / directory / "rank_2" / "trace.json");
         ASSERT_TRUE(file.is_open());
         const auto document = nlohmann::json::parse(file);
         std::vector<std::uint64_t> ids;
@@ -220,18 +221,9 @@ TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
             ids.push_back(step.at("stepId").get<std::uint64_t>());
         }
         EXPECT_EQ(ids, expected);
-        std::vector<std::string> markers;
         for (const auto &event : document.at("traceEvents"))
         {
-            if (event.value("cat", "") == "Step")
-            {
-                markers.push_back(event.at("name").get<std::string>());
-            }
-        }
-        ASSERT_EQ(markers.size(), expected.size());
-        for (std::size_t i = 0; i < expected.size(); ++i)
-        {
-            EXPECT_EQ(markers[i], "step " + std::to_string(expected[i]));
+            EXPECT_NE(event.value("cat", ""), "Step");
         }
     }
     EXPECT_EQ(std::distance(std::filesystem::directory_iterator(output), std::filesystem::directory_iterator()), 3);
@@ -298,6 +290,26 @@ TEST_F(ProcessorTest, KeepsStepLikeUserRangeWithoutCreatingBoundary)
                             [](const auto &event) { return event->data.at("name") == "step warmup"; }));
 }
 
+TEST_F(ProcessorTest, EmptyPollBetweenWriterFlushesKeepsStepOpen)
+{
+    options.emptyPollGrace = 30s;
+    StepDataAnalyser analyser(options);
+    std::vector<StepDataPtr> steps;
+    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
+    analyser.ProcessLine(
+        {{},
+         1,
+         R"({"kind":"Marker","sourceKind":"Device","domain":"default","name":"step 1","startNs":100,"endNs":200})"});
+    analyser.EndBatch({true, false}, emit);
+    analyser.EndBatch({false, false}, emit);
+    EXPECT_TRUE(steps.empty());
+    analyser.ProcessLine({{}, 2, R"({"kind":"Kernel","deviceId":0,"startNs":120,"endNs":150})"});
+    analyser.EndBatch({true, false}, emit);
+    analyser.Finish(true, emit);
+    ASSERT_EQ(steps.size(), 1U);
+    EXPECT_EQ(steps.front()->analysis->devices.at(0).computing, (Intervals{{120, 150}}));
+}
+
 TEST_F(ProcessorTest, AcceptsLateRecordForPendingOverlappingStep)
 {
     StepDataAnalyser stepAnalyser(options);
@@ -335,8 +347,10 @@ TEST_F(ProcessorTest, KeepsProcessingAfterLateRecords)
     read(R"({"kind":"Marker","name":"step 2","sourceKind":"Host","domain":"default","startNs":198,"endNs":298})");
     read(R"({"kind":"Marker","name":"step 2","sourceKind":"Device","domain":"default","startNs":200,"endNs":300})");
     stepAnalyser.EndBatch({true, false}, emit);
-    read(R"({"kind":"Kernel","deviceId":0,"streamId":1,"startNs":310,"endNs":320})");
-    stepAnalyser.EndBatch({true, false}, emit);
+    ASSERT_EQ(steps.size(), 1U);
+    stepAnalyser.EndBatch({false, true}, emit);
+    ASSERT_EQ(steps.size(), 1U);
+    stepAnalyser.EndBatch({false, false}, emit);
     ASSERT_EQ(steps.size(), 2U);
     EXPECT_EQ(steps[1]->completion, StepCompletion::QuietBatch);
     EXPECT_EQ(steps[1]->boundary.stepId, 2U);
@@ -387,12 +401,9 @@ TEST_F(ProcessorTest, FallsBackToHostWindowWithoutDeviceMarker)
     std::vector<StepDataPtr> steps;
     const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
     stepAnalyser.EndBatch({true, false}, emit);
-    read(R"({"kind":"Marker","name":"after step","sourceKind":"Host","startNs":190,"endNs":195})");
-    stepAnalyser.EndBatch({true, false}, emit);
+    stepAnalyser.EndBatch({false, false}, emit);
     EXPECT_TRUE(steps.empty());
     stepAnalyser.EndBatch({false, false}, emit);
-    read(R"({"kind":"Marker","name":"later range","sourceKind":"Host","startNs":195,"endNs":199})");
-    stepAnalyser.EndBatch({true, false}, emit);
     ASSERT_EQ(steps.size(), 1U);
     EXPECT_EQ(steps[0]->boundary.startNs, 80U);
     EXPECT_EQ(steps[0]->boundary.endNs, 180U);
