@@ -310,6 +310,8 @@ PYBIND11_MODULE(IPCMonitor_C, m)
         py::arg("config_map"));
     m.def("finalize_dyno",
           []() -> void { dynolog_npu::ipc_monitor::PyDynamicMonitorProxy::GetInstance()->FinalizeDyno(); });
+    m.def("record_parallel_groups", [](const std::string& groups)
+          { dynolog_npu::ipc_monitor::MsptiMonitor::GetInstance()->RecordOnlineGroups(groups); });
     m.def(
         "set_cluster_config_data", [](const std::unordered_map<std::string, std::string>& cluster_config) -> void
         { dynolog_npu::ipc_monitor::MsptiMonitor::GetInstance()->SetClusterConfigData(cluster_config); },
@@ -385,5 +387,6 @@ PYBIND11_MODULE(IPCMonitor_C, m)
             return msmonitor::process_runner::Start(cfg);
         },
         py::arg("config"));
+    m.def("process_poll_group_request", &msmonitor::process_runner::PollGroupRequest);
     m.def("process_stop", []() -> void { msmonitor::process_runner::Stop(); });
 }

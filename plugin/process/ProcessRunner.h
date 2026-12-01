@@ -33,10 +33,12 @@ struct RunnerConfig
     std::chrono::milliseconds pollInterval{process::ProcessConstants::PollInterval};
     std::size_t queueCapacity{process::ProcessConstants::QueueCapacity};
     std::chrono::milliseconds scanInterval{ScanInterval};
+    std::chrono::milliseconds jsonlDumpInterval{std::chrono::seconds{30}};
 };
 
 // 非阻塞：起 supervisor 线程后立即返回；重复调用返回 false。
 bool Start(const RunnerConfig &config);
+bool PollGroupRequest();
 
 // 置停止位，等待 supervisor 与各 rank 线程退出；可重复调用。
 void Stop();

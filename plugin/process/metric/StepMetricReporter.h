@@ -13,6 +13,7 @@ class StepMetricReporter final : public MetricExporter
 {
    public:
     StepMetricReporter(std::string job, std::string run, std::string url, std::string token, std::string caFile);
+    void ExportGroups(std::int64_t rank, const GroupSnapshot &groups) override;
     void ExportStep(const StepDataOutput &step) override;
 
    private:

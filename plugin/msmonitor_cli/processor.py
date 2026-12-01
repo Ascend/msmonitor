@@ -37,7 +37,8 @@ import sys
 import time
 from typing import List, Optional
 
-from .config import MonitorConfig, install_stop_signals, normalize_monitor_target
+from .commands import _send_ctrl, _socket_path
+from .config import DEFAULT_STATE_DIR, MonitorConfig, install_stop_signals, normalize_monitor_target
 
 POLL_INTERVAL_S = 1.0
 # 默认值只存于 MonitorConfig，避免 CLI / 子进程两处漂移
@@ -134,7 +135,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
         flush=True,
     )
+    control = MonitorConfig(state_dir=os.path.expanduser(DEFAULT_STATE_DIR))
     while not stop_signal.is_set():
+        if ipc.process_poll_group_request():
+            path = _socket_path(control)
+            ok, reason = _send_ctrl(path, {"group_request": True}) if path else (False, "collector unavailable")
+            print("group request:", "sent" if ok else reason, flush=True)
         # 信号处理在主线程执行，用短 sleep 保证及时响应 SIGTERM
         time.sleep(POLL_INTERVAL_S)
 

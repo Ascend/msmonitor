@@ -57,11 +57,12 @@ struct KernelKey
     std::string type;
     std::string name;
     std::string kind{"Kernel"};
+    std::string commGroup{};
 
     bool operator<(const KernelKey &other) const
     {
-        return std::tie(device, stream, type, name, kind) <
-               std::tie(other.device, other.stream, other.type, other.name, other.kind);
+        return std::tie(device, stream, type, name, kind, commGroup) <
+               std::tie(other.device, other.stream, other.type, other.name, other.kind, other.commGroup);
     }
 };
 

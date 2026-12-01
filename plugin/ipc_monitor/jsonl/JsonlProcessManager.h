@@ -59,6 +59,7 @@ class JsonlProcessManager : public MsptiDataProcessBase
     void RunPreTask() override;
     void ExecuteTask() override;
     void RunPostTask() override;
+    void RecordOnlineGroups(const std::string &groups);
 
    private:
     void ProcessApiData(msptiActivityApi *record, const std::string &kind);
@@ -69,6 +70,7 @@ class JsonlProcessManager : public MsptiDataProcessBase
     void ProcessMstxDeviceData(msptiActivityMarker *record);
     bool SaveData();
     bool SaveParallelGroupData();
+    void RecordParallelGroups(const std::string &groups, uint64_t timestampNs = 0);
     bool SaveRankDeviceData();
 
    private:

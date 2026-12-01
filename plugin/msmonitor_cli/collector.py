@@ -61,6 +61,12 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
     """把 CLI 下发的控制消息应用到内存状态；返回是否已生效。"""
     if not isinstance(doc, dict):
         return False
+    if "group_request" in doc:
+        if not state.get("enabled") or doc["group_request"] is not True:
+            return False
+        state["group_reply"] = "is_valid=true\nNPU_MONITOR_START=false\nMSMONITOR_GROUP_REQUEST=true"
+        state["group_delivered"] = set()
+        return True
     if doc.get("enabled"):
         reply = doc.get("reply")
         if not reply:
@@ -70,6 +76,9 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
     elif state.get("stop_reply"):
         # stop：沿用 start 时下发的 stop_reply，保证 rank 收到的是完整停止配置
         state["reply"] = state["stop_reply"]
+    state["group_reply"] = ""
+    state["group_delivered"] = set()
+    state["enabled"] = bool(doc.get("enabled"))
     # 配置切换后，所有 rank 需要重新取一次
     state.setdefault("delivered", set()).clear()
     return True
@@ -137,17 +146,14 @@ def main() -> int:
                 )
                 continue
 
-            delivered = state["delivered"]
             if msg_type == MSG_REQ:
-                if not state["reply"] or src in delivered:
-                    # 未下发配置或已投递过：回空 payload 而不是不回，否则
-                    # PTA 的 PollRecvMessage 重试到超时后打 WARNING，仍然拿不到配置。
-                    # 回空后 dyno_str_to_json 得到空 dict，训练侧直接 continue。
+                # Deliver start/stop before a metadata request, including to late joiners.
+                reply, delivered = state["reply"], state["delivered"]
+                if src in delivered:
+                    reply, delivered = state.get("group_reply"), state.get("group_delivered", set())
+                if not reply or src in delivered:
                     ipc.serve_reply(src, msg_type, "")
-                elif ipc.serve_reply(src, msg_type, state["reply"]):
-                    if src not in delivered:
-                        # 每个训练进程只记首次投递，避免同一进程重复请求刷屏
-                        print("req from {}: config delivered".format(src), flush=True)
+                elif ipc.serve_reply(src, msg_type, reply):
                     delivered.add(src)
     finally:
         ipc.serve_stop()

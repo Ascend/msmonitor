@@ -51,7 +51,11 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
     bool CheckAndSetSavePath(const std::string& path);
     bool IsMetricMode() const { return savePath_.empty(); }
     void SetExportType(const std::string& type) { exportType_ = type; }
-    void SetDataProcessor(std::shared_ptr<MsptiDataProcessBase> dataProcessor) { dataProcessor_ = dataProcessor; }
+    void SetDataProcessor(std::shared_ptr<MsptiDataProcessBase> dataProcessor)
+    {
+        std::atomic_store(&dataProcessor_, std::move(dataProcessor));
+    }
+    void RecordOnlineGroups(const std::string& groups);
     void SetClusterConfigData(const std::unordered_map<std::string, std::string>& configData)
     {
         clusterConfigData_ = configData;
@@ -64,7 +68,7 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
     static void BufferRequest(uint8_t** buffer, size_t* size, size_t* maxNumRecords);
     static void BufferComplete(uint8_t* buffer, size_t size, size_t validSize);
     static void BufferConsume(msptiActivity* record);
-    static std::shared_ptr<MsptiDataProcessBase> GetDataProcessor();
+    std::shared_ptr<MsptiDataProcessBase> GetDataProcessor() const { return std::atomic_load(&dataProcessor_); }
     static std::atomic<uint32_t> allocCnt;
 
    private:

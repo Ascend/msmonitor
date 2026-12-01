@@ -17,7 +17,7 @@ namespace msmonitor::process
 class StepDataAnalyser final : public StepAnalyser
 {
    public:
-    explicit StepDataAnalyser(Options options);
+    explicit StepDataAnalyser(Options options, std::function<void(const nlohmann::json &)> metadataSink = {});
     StepDataAnalyser(Options options, StepMarkerDecoder decodeStep,
                      std::function<void(const nlohmann::json &)> metadataSink = {});
     ~StepDataAnalyser() override;

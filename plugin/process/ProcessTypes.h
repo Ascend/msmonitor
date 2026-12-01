@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -17,6 +18,14 @@
 
 namespace msmonitor::process
 {
+
+struct StepDataOutput;
+
+struct GroupSnapshot
+{
+    std::map<std::string, std::string> names;  // HCCL commName -> framework group name for this rank.
+    std::int64_t timestampMs{0};
+};
 
 struct Options
 {
@@ -31,7 +40,9 @@ struct Options
     // Budget for serialized records retained by the analyser.
     std::size_t maxBufferedInputBytes{ProcessConstants::MaxBufferedInputBytes};
     std::size_t quietBatches{ProcessConstants::QuietBatches};
+    std::chrono::milliseconds emptyPollGrace{std::chrono::seconds{30}};
     bool recursiveInput{true};
+    std::function<void(const StepDataOutput &)> onLiveStep{};
 };
 
 struct JsonlLine
