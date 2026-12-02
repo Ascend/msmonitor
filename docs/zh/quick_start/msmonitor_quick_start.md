@@ -3,7 +3,7 @@
 下面通过msMonitor常见的使用场景介绍msMonitor工具快速入门：
 
 1. 先使用npu-monitor功能获取关键算子耗时。
-2. 当发现监测到关键算子耗时劣化，使用nputrace功能采集详细性能数据做分析。
+2. 当监测到关键算子耗时劣化，使用nputrace功能采集详细性能数据做分析。
 
 **前置条件**
 
@@ -20,7 +20,7 @@
    dynolog --certs-dir NO_CERTS --enable-ipc-monitor
 
    # 如需使用TensorBoard展示数据，传入参数--metric_log_dir用于指定TensorBoard文件落盘路径
-   dynolog --certs-dir NO_CERTS --enable-ipc-monitor --metric_log_dir /tmp/metric_log_dir    # dynolog daemon的日志路径为：/var/log/dynolog.log
+   dynolog --certs-dir NO_CERTS --enable-ipc-monitor --metric_log_dir /tmp/metric_log_dir    # dynolog daemon的日志路径为：/var/log/dynolog.log（仅当通过 systemd 方式启动时生效；以命令行方式启动时日志输出到当前终端）
    ```
 
    > [!NOTE] Note

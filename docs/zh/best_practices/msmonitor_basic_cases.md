@@ -64,11 +64,11 @@ dyno --certs-dir NO_CERTS nputrace --start-step -1 --iterations 2 --activities C
 
 ![nputrace](../figures/nputrace_collect.png)
 
-采集结果，落盘的数据格式和交付件介绍请参见 [Ascend PyTorch Profiler 输出结果文件说明](https://gitcode.com/Ascend/pytorch/blob/master/docs/zh/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E)。
+采集结果，落盘的数据格式和交付件介绍请参见 [Ascend PyTorch Profiler 输出结果文件说明](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/zh/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E)。
 
 ![nputrace_result](../figures/nputrace_result.png)
 
-使用 [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/master/docs/zh/user_guide/overview.md) 工具进行性能数据的查看和分析。
+使用 [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/26.3.0/docs/zh/user_guide/overview.md) 工具进行性能数据的查看和分析。
 
 ![mindstudio insight](../figures/nputrace_insight.png)
 
@@ -124,7 +124,7 @@ Communication 数据，包含通信算子在 Device 上的执行耗时、传输�
 
 推理场景通常只有模型的前向执行，没有优化器的调用，因此用户需要在推理的迭代中，通常是每次模型前向调用，手动执行 `torch_npu.profiler.dynamic_profile.step` 方法，才能完成推理迭代的区间界定。在 vLLM 0.11.0 及之后版本中，msMonitor 支持在模型的 forward 方法中，自动调用 `torch_npu.profiler.dynamic_profile.step` 方法，无需用户手动调用。之前的版本则需要用户手动执行。
 
-参考 vllm-ascend 修改pr：https://github.com/vllm-project/vllm-ascend/pull/3123
+参考 vllm-ascend 修改pr：[vllm-ascend PR #3123](https://github.com/vllm-project/vllm-ascend/pull/3123)
 
 ```python
 # 加载dynamic_profile模块
@@ -229,9 +229,9 @@ dyno --certs-dir NO_CERTS nputrace --start-step -1 --iterations 10 --with-module
 python -c "import torch_npu; torch_npu.profiler.profiler.analyse('/tmp/profile_data_vllm/81ca290a1462_2429_20260529070008441_ascend_pt')"
 ```
 
-解析完成后，生成的数据格式和交付件介绍请参见 [Ascend PyTorch Profiler 输出结果文件说明](https://gitcode.com/Ascend/pytorch/blob/master/docs/zh/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E)。
+解析完成后，生成的数据格式和交付件介绍请参见 [Ascend PyTorch Profiler 输出结果文件说明](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/zh/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E)。
 
-使用 [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/master/docs/zh/user_guide/overview.md) 工具进行性能数据的查看和分析。
+使用 [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/26.3.0/docs/zh/user_guide/overview.md) 工具进行性能数据的查看和分析。
 
 ![nputrace_vllm_insight](../figures/nputrace_vllm_insight.png)
 
@@ -310,7 +310,7 @@ torch_npu.npu.mstx.range_end(id)
 
 用户在模型脚本中完成自定义打点后，即可通过 msMonitor 的 nputrace 和 npu-monitor 子命令采集打点信息。
 
-nputrace 子命令需要设置 `msprof-tx` 参数，以及 mstx_domain_include 或 mstx_domain_exclude 参数对打点数据的 domain 进行过滤，示例如下：
+nputrace 子命令需要设置 `--msprof-tx` 参数，以及 `--mstx-domain-include` 或 `--mstx-domain-exclude` 参数对打点数据的 domain 进行过滤，示例如下：
 
 ```bash
 dyno --certs-dir NO_CERTS nputrace --msprof-tx ...
