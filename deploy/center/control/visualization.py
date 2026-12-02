@@ -26,13 +26,14 @@ def query_proxy(config, auth_address):
         account = next(iter(tenants))
     if account not in tenants:
         raise ValueError("MSMONITOR_GRAFANA_TENANT must identify a tenant in center.json")
-    token = tenants[account]["read_token"]
+    token = tenants[account].get("read_token")
+    header = f'set-header Authorization "Bearer {token}"' if token else "del-header Authorization"
     paths = " ".join(f"^/api/v1/{endpoint}$" for endpoint in READ_ENDPOINTS)
     return f"""
 frontend grafana_query
   bind {QUERY_ADDRESS}
   http-request deny deny_status 404 unless {{ path_reg {paths} }}
-  http-request set-header Authorization "Bearer {token}"
+  http-request {header}
   http-request set-path /select/{account}/prometheus%[path]
   default_backend grafana_query_auth
 
@@ -41,10 +42,15 @@ backend grafana_query_auth
 """
 
 
-def start(processes):
+def start(processes, *, require_password=True):
     password_file = Path("/etc/msmonitor/grafana-admin-password")
-    password = password_file.read_text(encoding="utf-8").strip()
-    if len(password) < 12:
+    try:
+        password = password_file.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        if require_password:
+            raise
+        password = None
+    if password is not None and len(password) < 12:
         raise ValueError("Grafana administrator password must contain at least 12 characters")
     GRAFANA_DATA.mkdir(exist_ok=True)
     query_env = {
@@ -66,8 +72,9 @@ def start(processes):
         "GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS": "msmonitor-step-panel,msmonitor-summary-datasource",
         "GF_AUTH_ANONYMOUS_ENABLED": "false",
         "GF_USERS_ALLOW_SIGN_UP": "false",
-        "GF_SECURITY_ADMIN_PASSWORD": password,
     }
+    if password is not None:
+        grafana_env["GF_SECURITY_ADMIN_PASSWORD"] = password
     processes.start(
         [str(GRAFANA_HOME / "bin/grafana"), "server", "--homepath", str(GRAFANA_HOME)],
         grafana_env,

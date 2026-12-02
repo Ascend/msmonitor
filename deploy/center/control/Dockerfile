@@ -64,10 +64,9 @@ COPY --from=vmauth /vmauth-prod /usr/local/bin/vmauth
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 UVICORN_HOST=0.0.0.0
 WORKDIR /app
 COPY --from=i8-deps /install/ /usr/local/
-COPY app.py registry.py center.py center_config.py visualization.py standalone-haproxy.cfg ./
+COPY app.py registry.py center.py center_config.py enrollment.py visualization.py standalone-haproxy.cfg ./
 
 USER 10001:10001
 EXPOSE 8443
 HEALTHCHECK --interval=10s --timeout=15s --start-period=120s CMD ["python", "/app/center.py", "healthcheck"]
 ENTRYPOINT ["/usr/bin/tini", "--", "python", "/app/center.py"]
-CMD ["uvicorn", "app:app", "--port", "8080", "--no-access-log", "--no-proxy-headers", "--ws", "none", "--limit-concurrency", "256", "--timeout-keep-alive", "5", "--timeout-graceful-shutdown", "15"]

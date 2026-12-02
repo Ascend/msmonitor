@@ -205,6 +205,16 @@ class ValidateTest(unittest.TestCase):
             ca_file="/ca",
         )
 
+    def test_metric_accepts_dedicated_center_without_credentials(self):
+        for url in (
+            "http://center:8443",
+            "http://center:8443/",
+            "http://center:8443/insert/10/prometheus/api/v1/write",
+        ):
+            cfg = commands.load_config(_args(monitor_target="metric", remote_write_url=url))
+            commands._validate(cfg)
+            self.assertEqual(cfg.remote_write_url, "http://center:8443/insert/10/prometheus/api/v1/write")
+
     def test_validate_should_allow_metric_with_system_trust(self):
         self._validate(monitor_target="metric", remote_write_url="https://center/api/write", token_file="/t")
 
@@ -269,6 +279,8 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(saved["output_dir"], os.path.abspath(tmp))
         self.assertEqual(saved["job_id"], "job-1")
         self.assertEqual(saved["monitor_target"], "metric")
+        self.assertNotIn("control_token_file", saved)
+        self.assertNotIn("token", saved)
 
     def test_start_should_reject_output_dir_change_when_running(self):
         # 已在运行时换 output_dir 会让 processor 扫错目录，必须在拉起前拒绝
@@ -355,6 +367,63 @@ class ProcessorTest(unittest.TestCase):
     def test_argv_should_reuse_python_process_when_built(self):
         argv = commands._processor_argv(self._cfg())
         self.assertEqual(argv[:3], [sys.executable, "-m", "msmonitor_cli.processor"])
+
+    def test_start_reads_shared_credentials_using_only_center_address(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            origin = "https://center.example:8443"
+            write_url = origin + "/insert/10/prometheus/api/v1/write"
+            (directory / "client.json").write_text(
+                json.dumps(
+                    {"version": 1, "origin": origin, "tenant": "10", "remote_write_url": write_url, "has_ca": False}
+                ),
+                encoding="utf-8",
+            )
+            (directory / "write.token").touch()
+            cfg = self._cfg(remote_write_url=write_url, monitor_target="metric")
+            with mock.patch.object(config, "ENROLLMENT_DIR", directory):
+                with self.assertRaisesRegex(ConfigError, "check the mounted files and HTTPS address"):
+                    config.apply_shared_enrollment(
+                        self._cfg(remote_write_url="https://elsewhere.example", monitor_target="metric")
+                    )
+                config.apply_shared_enrollment(cfg)
+                address_only = self._cfg(remote_write_url=origin, monitor_target="metric")
+                config.apply_shared_enrollment(address_only)
+                self.assertEqual(address_only.remote_write_url, write_url)
+                self.assertEqual(address_only.token_file, cfg.token_file)
+                with self.assertRaisesRegex(ConfigError, "check the mounted files and HTTPS address"):
+                    config.apply_shared_enrollment(
+                        self._cfg(remote_write_url=write_url.replace("/10/", "/20/"), monitor_target="metric")
+                    )
+                dedicated = self._cfg(
+                    remote_write_url=write_url.replace("https://", "http://"), monitor_target="metric"
+                )
+                config.apply_shared_enrollment(dedicated)
+                self.assertFalse(dedicated.token_file)
+            args = processor._build_parser().parse_args(commands._processor_argv(cfg)[3:])
+            native = processor._config(args)
+            self.assertEqual(native["remote_write_url"], write_url)
+            self.assertEqual(native["token_file"], str(directory / "write.token"))
+            self.assertEqual(native["ca_file"], "")
+
+    def test_shared_enrollment_rejects_non_string_url_fields(self):
+        origin = "https://center.example:8443"
+        descriptor = {
+            "version": 1,
+            "origin": origin,
+            "tenant": "10",
+            "remote_write_url": origin + "/insert/10/prometheus/api/v1/write",
+            "has_ca": False,
+        }
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(config, "ENROLLMENT_DIR", Path(folder)):
+            manifest = Path(folder) / "client.json"
+            for field in ("origin", "remote_write_url"):
+                for value in (42, True, ["https://center.example"], {"host": "center.example"}, None):
+                    with self.subTest(field=field, value=value):
+                        manifest.write_text(json.dumps({**descriptor, field: value}), encoding="utf-8")
+                        cfg = MonitorConfig(remote_write_url=origin, monitor_target=["metric"])
+                        with self.assertRaisesRegex(ConfigError, "check the mounted files and HTTPS address"):
+                            config.apply_shared_enrollment(cfg)
 
     def test_argv_should_pass_start_params_when_built(self):
         cfg = self._cfg(

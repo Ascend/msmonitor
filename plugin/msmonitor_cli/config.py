@@ -16,14 +16,16 @@
 
 """Configuration model and shared runtime paths for the msmonitor CLI.
 
-配置只来自命令行参数，未显式指定的项使用内置默认值。状态目录下的运行时
+配置来自命令行参数和可选的共享接入目录。状态目录下的运行时
 文件名常量与路径工具也放在这里，供 CLI 与 collector/processor 子进程共用。
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import re
 import signal
 import threading
 from dataclasses import dataclass, field
@@ -55,6 +57,7 @@ READY_FILE = ".ready"
 SOCKET_FILE = ".socket"
 CONFIG_FILE = ".config.json"
 PROCESSOR_PID_FILE = ".processor.pid"
+ENROLLMENT_DIR = Path("/etc/msmonitor/enrollment")
 
 
 def state_file(state_dir: str, name: str) -> Path:
@@ -190,29 +193,86 @@ def validate_collector(cfg: MonitorConfig) -> None:
     if cfg.token and cfg.token_file:
         raise ConfigError("--token and --token-file are mutually exclusive; specify only one")
     if "metric" in cfg.monitor_target:
-        missing = [
-            name
-            for name, value in (
-                ("--remote-write-url", cfg.remote_write_url),
-                ("--token or --token-file", cfg.token or cfg.token_file),
-            )
-            if not value
-        ]
+        missing = [name for name, value in (("--remote-write-url", cfg.remote_write_url),) if not value]
         if missing:
             raise ConfigError("--monitor-target metric requires: {}".format(", ".join(missing)))
         try:
             endpoint = urlsplit(cfg.remote_write_url)
-            valid_endpoint = endpoint.scheme == "https" and endpoint.hostname and endpoint.username is None
+            valid_endpoint = endpoint.scheme in ("https", "http") and endpoint.hostname and endpoint.username is None
             port = endpoint.port
+            if endpoint.scheme == "http" and (cfg.token or cfg.token_file or cfg.ca_file):
+                raise ConfigError("Use HTTPS when providing a token or CA file")
         except ValueError:
             valid_endpoint = False
             port = None
         if not valid_endpoint or port == 0 or any(ch.isspace() for ch in cfg.remote_write_url):
-            raise ConfigError("--remote-write-url must be an HTTPS URL without embedded credentials")
+            raise ConfigError("--remote-write-url must be an HTTP or HTTPS URL without embedded credentials")
+        if endpoint.path in ("", "/") and not (cfg.token or cfg.token_file):
+            if "?" in cfg.remote_write_url or "#" in cfg.remote_write_url:
+                raise ConfigError("A dedicated center address cannot include a query or fragment")
+            cfg.remote_write_url = cfg.remote_write_url.rstrip("/") + "/insert/10/prometheus/api/v1/write"
     if cfg.trace_steps_per_file < 0:
         raise ConfigError("--trace-steps-per-file must not be negative")
     if cfg.trace_keep_files < 0:
         raise ConfigError("--trace-keep-files must not be negative")
+
+
+def _https_host_port(url: str) -> tuple[str, int]:
+    if not isinstance(url, str):
+        raise ValueError("Expected an HTTPS URL string")
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.port == 0:
+        raise ValueError("Expected an HTTPS endpoint")
+    if parsed.query or parsed.fragment or "?" in url or "#" in url:
+        raise ValueError("Unexpected URL query or fragment")
+    return parsed.hostname, parsed.port or 443
+
+
+def apply_shared_enrollment(cfg: MonitorConfig) -> None:
+    """Fill the center settings for an address-only metric startup."""
+    if "metric" not in cfg.monitor_target or cfg.token or cfg.token_file:
+        return
+    manifest_path = ENROLLMENT_DIR / "client.json"
+    address = cfg.remote_write_url
+    if not address.startswith("https://") or not manifest_path.is_file():
+        return
+
+    try:
+        endpoint = _https_host_port(address)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        origin = manifest["origin"]
+        tenant = manifest["tenant"]
+        write_url = manifest["remote_write_url"]
+        if manifest["version"] != 1 or not isinstance(manifest["has_ca"], bool):
+            raise ValueError("Unsupported enrollment manifest")
+        if urlsplit(address).path not in ("", "/") and address != write_url:
+            raise ValueError("Enrollment does not match --remote-write-url")
+        if (
+            _https_host_port(origin) != endpoint
+            or urlsplit(origin).path not in ("", "/")
+            or _https_host_port(write_url) != endpoint
+            or not re.fullmatch(r"0|[1-9][0-9]{0,9}", tenant)
+            or urlsplit(write_url).path != f"/insert/{tenant}/prometheus/api/v1/write"
+        ):
+            raise ValueError("Enrollment does not match the requested center or write tenant")
+    except (OSError, ValueError, TypeError, KeyError):
+        raise ConfigError(
+            f"Cannot use shared enrollment at {ENROLLMENT_DIR}: check the mounted files and HTTPS address"
+        ) from None
+
+    write_token = ENROLLMENT_DIR / "write.token"
+    ca_file = ENROLLMENT_DIR / "ca.pem"
+    required = [write_token]
+    if manifest["has_ca"] and not cfg.ca_file:
+        required.append(ca_file)
+    for path in required:
+        if not path.is_file() or not os.access(path, os.R_OK):
+            raise ConfigError(f"Shared enrollment file is missing or unreadable: {path}")
+
+    cfg.remote_write_url = write_url
+    cfg.token_file = str(write_token)
+    if manifest["has_ca"] and not cfg.ca_file:
+        cfg.ca_file = str(ca_file)
 
 
 def validate_collect(cfg: MonitorConfig) -> None:

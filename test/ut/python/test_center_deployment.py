@@ -1,6 +1,7 @@
 """Unit tests for center tenant configuration and Kubernetes migration ordering."""
 
 import json
+import os
 import re
 import subprocess  # nosec B404  # Simulate kubectl's migration error.
 import sys
@@ -12,10 +13,163 @@ from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center/control"), *sys.path]):
     import center_config
+    import enrollment
     import install_k8s
 
 
 class CenterDeploymentTest(unittest.TestCase):
+    def test_dedicated_routes_and_volume_guard(self):
+        self.path.unlink()
+        url = "http://center:8080/insert/10/prometheus/api/v1/write"
+        with patch.object(enrollment, "DIRECTORY", str(self.directory / "shared")):
+            config, urls, shared, secure, tls = enrollment.standalone_access(
+                self.directory, self.directory, remote_write_url=url
+            )
+            self.assertEqual(urls, {"default": "http://center:8080/insert/10/prometheus/api/v1/write"})
+            self.assertEqual((shared, secure, tls), (None, False, False))
+            routes = json.loads(
+                center_config.auth_config(config["tenants"], "http://write", "http://read", anonymous=True)
+            )
+            self.assertIn("/insert/10/prometheus/api/v1/write", routes["unauthorized_user"]["url_map"][0]["src_paths"])
+            self.assertFalse((self.directory / "center.generated.json").exists())
+            with self.assertRaisesRegex(ValueError, "tls.pem"):
+                enrollment.standalone_access(self.directory, self.directory, remote_write_url=url, enable_auth=True)
+            with self.assertRaisesRegex(ValueError, "tenant 10"):
+                enrollment.standalone_access(
+                    self.directory, self.directory, remote_write_url=url.replace("/10/", "/20/")
+                )
+            short = enrollment.standalone_access(self.directory, self.directory, remote_write_url="http://center:8080/")
+            self.assertEqual(short[1], urls)
+            (self.directory / "center.access").write_text("authenticated")
+            with self.assertRaisesRegex(ValueError, "tls.pem"):
+                enrollment.standalone_access(self.directory, self.directory, remote_write_url=url)
+
+    def test_tenant_id_range(self):
+        for account in ("0", "4294967295"):
+            url = f"https://center/insert/{account}/prometheus/api/v1/write"
+            self.assertEqual(enrollment.remote_write_address(url), ("https://center", account))
+        for account in ("01", "-1", "team-a", "4294967296"):
+            with self.subTest(account=account), self.assertRaises(ValueError):
+                enrollment.remote_write_address(f"https://center/insert/{account}/prometheus/api/v1/write")
+
+    def test_shared_enrollment_preserves_credentials_across_restart(self):
+        self.path.unlink()
+        shared = self.directory / "shared"
+        shared.mkdir()
+        origin = "https://center.example:8443"
+        url = origin + "/insert/4294967295/prometheus/api/v1/write"
+        (self.directory / "tls.pem").touch()
+        with patch.object(enrollment, "DIRECTORY", str(shared)):
+            config, urls, _, secure, _ = enrollment.standalone_access(
+                self.directory, self.directory, remote_write_url=url, enable_auth=True
+            )
+            self.assertTrue(secure)
+            self.assertEqual(urls, {"default": url})
+            with self.assertRaisesRegex(ValueError, "scope_accounts"):
+                enrollment.standalone_access(
+                    self.directory,
+                    self.directory,
+                    remote_write_url=url.replace("/4294967295/", "/20/"),
+                    enable_auth=True,
+                )
+        self.assertEqual(enrollment.center_config(self.directory, self.directory, shared, origin=origin), config)
+        enrollment.publish(config, self.directory, shared)
+        descriptor = json.loads((shared / "client.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            descriptor["remote_write_url"], "https://center.example:8443/insert/4294967295/prometheus/api/v1/write"
+        )
+        self.assertFalse(descriptor["has_ca"])
+        self.assertEqual((shared / "control.token").read_text(encoding="utf-8").strip(), config["i8_tokens"]["default"])
+        self.assertEqual(
+            (shared / "write.token").read_text(encoding="utf-8").strip(), config["tenants"]["4294967295"]["write_token"]
+        )
+        self.assertEqual({p.name for p in shared.iterdir()}, {"client.json", "control.token", "write.token"})
+        if os.name == "posix":
+            self.assertEqual((shared / "write.token").stat().st_mode & 0o777, 0o640)
+            self.assertEqual((self.directory / "center.generated.json").stat().st_mode & 0o777, 0o600)
+
+    def test_shared_address_migration_retries_after_volume_update(self):
+        self.path.unlink()
+        shared = self.directory / "shared"
+        shared.mkdir()
+        (self.directory / "tls.pem").touch()
+        origin = "https://center.example:8443"
+        new_origin = "https://center.example:18443"
+        route = "/insert/20/prometheus/api/v1/write"
+        with patch.object(enrollment, "DIRECTORY", str(shared)):
+            original, *_ = enrollment.standalone_access(
+                self.directory, self.directory, remote_write_url=origin + route, enable_auth=True
+            )
+            enrollment.publish(original, self.directory, shared)
+            with self.assertRaisesRegex(ValueError, "address saved"):
+                enrollment.standalone_access(self.directory, self.directory, remote_write_url=new_origin + route)
+            with self.assertRaisesRegex(ValueError, "saved center address"):
+                enrollment.standalone_access(
+                    self.directory,
+                    self.directory,
+                    remote_write_url=new_origin + route,
+                    migrate_from="https://other.example:8443",
+                )
+            manifest = shared / "client.json"
+            original_manifest = manifest.read_bytes()
+            manifest.write_text(json.dumps({**json.loads(original_manifest), "scope": "other"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "another center, tenant or scope"):
+                enrollment.standalone_access(
+                    self.directory, self.directory, remote_write_url=new_origin + route, migrate_from=origin
+                )
+            manifest.write_bytes(original_manifest)
+            write_token = shared / "write.token"
+            original_token = write_token.read_bytes()
+            write_token.write_bytes(b"other-token")
+            with self.assertRaisesRegex(ValueError, "original shared credentials"):
+                enrollment.standalone_access(
+                    self.directory, self.directory, remote_write_url=new_origin + route, migrate_from=origin
+                )
+            write_token.write_bytes(original_token)
+            for _ in range(2):
+                migrated, urls, *_ = enrollment.standalone_access(
+                    self.directory, self.directory, remote_write_url=new_origin + route, migrate_from=origin
+                )
+                self.assertEqual(migrated, {**original, "public_write_origin": new_origin})
+                self.assertEqual(urls, {"default": new_origin + route})
+                self.assertEqual(manifest.read_bytes(), original_manifest)
+            enrollment.publish(migrated, self.directory, shared, migrate_from=origin)
+            self.assertEqual(json.loads(manifest.read_bytes())["remote_write_url"], new_origin + route)
+            self.assertEqual(
+                enrollment.standalone_access(self.directory, self.directory, remote_write_url=new_origin + route)[0],
+                migrated,
+            )
+
+    def test_shared_enrollment_requires_write_url(self):
+        shared = self.directory / "shared"
+        shared.mkdir()
+        with patch.object(enrollment, "DIRECTORY", str(shared)):
+            with self.assertRaisesRegex(ValueError, "Shared enrollment requires --remote-write-url"):
+                enrollment.standalone_access(self.directory, self.directory, remote_write_url="")
+
+    def test_shared_publish_removes_old_ca_and_publishes_new_control_token(self):
+        shared = self.directory / "shared"
+        shared.mkdir()
+        self.config.update(public_write_origin="https://center.example:8443", scope_accounts={"demo-job": "20"})
+        self.config["i8_tokens"]["demo-job"] = ["o" * 32, "n" * 32]
+        descriptor = enrollment.enrollment_descriptor(self.config)
+        (shared / "client.json").write_text(json.dumps({**descriptor, "has_ca": True}), encoding="utf-8")
+        (shared / "ca.pem").write_text("old CA", encoding="ascii")
+        enrollment.publish(self.config, self.directory, shared)
+        self.assertFalse((shared / "ca.pem").exists())
+        self.assertFalse(json.loads((shared / "client.json").read_bytes())["has_ca"])
+        self.assertEqual((shared / "control.token").read_text(encoding="utf-8").strip(), "n" * 32)
+
+    def test_shared_enrollment_rejects_private_key_in_ca_source(self):
+        self.path.unlink()
+        shared = self.directory / "shared"
+        shared.mkdir()
+        config = enrollment.center_config(self.directory, self.directory, shared, origin="https://center.example:8443")
+        (self.directory / "ca.pem").write_text("-----BEGIN " + "PRIVATE KEY-----", encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "only public PEM certificates"):
+            enrollment.publish(config, self.directory, shared)
+        self.assertEqual(list(shared.iterdir()), [])
+
     @patch.object(install_k8s.time, "sleep")
     def test_wait_ondelete_requires_ready_replicas_at_current_revision(self, sleep):
         obj = {
