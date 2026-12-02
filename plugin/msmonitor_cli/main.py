@@ -404,8 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
             ),
             (
                 "Start with a Remote Write URL and the shared enrollment directory",
-                "msmonitor start --output-dir /data/msmonitor "
-                "--remote-write-url https://center.example:8443",
+                "msmonitor start --output-dir /data/msmonitor --remote-write-url https://center.example:8443",
             ),
             (
                 "Start and report trace and metrics to the data center",
