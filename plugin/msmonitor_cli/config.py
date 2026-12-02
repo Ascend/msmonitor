@@ -232,10 +232,12 @@ def apply_shared_enrollment(cfg: MonitorConfig) -> None:
     """Fill the center settings for an address-only metric startup."""
     if "metric" not in cfg.monitor_target or cfg.token or cfg.token_file:
         return
-    manifest_path = ENROLLMENT_DIR / "client.json"
-    address = cfg.remote_write_url
-    if not address.startswith("https://") or not manifest_path.is_file():
+    if not ENROLLMENT_DIR.exists():
         return
+    manifest_path = ENROLLMENT_DIR / "client.json"
+    if not manifest_path.is_file():
+        raise ConfigError(f"Shared enrollment requires {manifest_path}. Check the mount and start the center first")
+    address = cfg.remote_write_url
 
     try:
         endpoint = _https_host_port(address)

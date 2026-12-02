@@ -44,6 +44,35 @@ class CenterDeploymentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "tls.pem"):
                 enrollment.standalone_access(self.directory, self.directory, remote_write_url=url)
 
+    def test_dedicated_scheme_must_match_tls(self):
+        self.path.unlink()
+        directory = self.directory
+        with patch.object(enrollment, "DIRECTORY", str(directory / "shared")):
+            with self.assertRaisesRegex(ValueError, "HTTPS --remote-write-url requires"):
+                enrollment.standalone_access(directory, directory, remote_write_url="https://center:8443")
+            self.assertFalse((directory / "center.access").exists())
+            (directory / "tls.pem").touch()
+            with self.assertRaisesRegex(ValueError, "Use an HTTPS --remote-write-url"):
+                enrollment.standalone_access(directory, directory, remote_write_url="http://center:8443")
+            _, _, _, secure, tls = enrollment.standalone_access(
+                directory, directory, remote_write_url="https://center:8443"
+            )
+            self.assertEqual((secure, tls), (False, True))
+
+    def test_shared_directory_must_be_writable_before_startup(self):
+        directory = self.directory
+        shared = directory / "enrollment"
+        shared.mkdir()
+        with (
+            patch.object(enrollment, "DIRECTORY", str(shared)),
+            patch.object(enrollment.os, "access", return_value=False),
+        ):
+            with self.assertRaisesRegex(ValueError, "Mount the shared directory read-write"):
+                enrollment.standalone_access(
+                    directory, directory, remote_write_url="https://center:8443/insert/20/prometheus/api/v1/write"
+                )
+        self.assertFalse((directory / "center.access").exists())
+
     def test_tenant_id_range(self):
         for account in ("0", "4294967295"):
             url = f"https://center/insert/{account}/prometheus/api/v1/write"

@@ -63,8 +63,11 @@ def standalone_access(config_dir, data_dir, *, remote_write_url, enable_auth=Fal
         or previous == "authenticated"
         or (previous is None and (data_dir / "postgres").exists())
     )
-    if shared.is_dir() and not remote_write_url:
-        raise ValueError("Shared enrollment requires --remote-write-url with the full HTTPS write URL")
+    if shared.is_dir():
+        if not os.access(shared, os.W_OK | os.X_OK):
+            raise ValueError(f"Detected {shared} but it is not writable. Mount the shared directory read-write there")
+        if not remote_write_url:
+            raise ValueError("Shared enrollment requires --remote-write-url with the full HTTPS write URL")
     secure = existing or enable_auth
     origin, account = remote_write_address(remote_write_url, dedicated=not secure) if remote_write_url else ("", None)
     if migrate_from is not None and (not shared.is_dir() or not origin):
@@ -85,6 +88,10 @@ def standalone_access(config_dir, data_dir, *, remote_write_url, enable_auth=Fal
             raise ValueError("Use tenant 10 in --remote-write-url for a dedicated center")
         if tls and not origin.startswith("https://"):
             raise ValueError("Use an HTTPS --remote-write-url with tls.pem")
+        if not tls and origin.startswith("https://"):
+            raise ValueError(
+                "HTTPS --remote-write-url requires /etc/msmonitor/tls.pem. Use HTTP for a plaintext center"
+            )
         shared = None
         config = {"tenants": {"10": {}}, "i8_tokens": {}}
         urls = {"default": f"{origin}/insert/{account}/prometheus/api/v1/write"}

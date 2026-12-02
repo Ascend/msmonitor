@@ -398,13 +398,25 @@ class ProcessorTest(unittest.TestCase):
                 dedicated = self._cfg(
                     remote_write_url=write_url.replace("https://", "http://"), monitor_target="metric"
                 )
-                config.apply_shared_enrollment(dedicated)
-                self.assertFalse(dedicated.token_file)
+                with self.assertRaisesRegex(ConfigError, "check the mounted files and HTTPS address"):
+                    config.apply_shared_enrollment(dedicated)
             args = processor._build_parser().parse_args(commands._processor_argv(cfg)[3:])
             native = processor._config(args)
             self.assertEqual(native["remote_write_url"], write_url)
             self.assertEqual(native["token_file"], str(directory / "write.token"))
             self.assertEqual(native["ca_file"], "")
+
+    def test_shared_enrollment_does_not_fallback_when_manifest_is_missing(self):
+        origin = "https://center.example:8443"
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder) / "enrollment"
+            cfg = MonitorConfig(remote_write_url=origin, monitor_target=["metric"])
+            with mock.patch.object(config, "ENROLLMENT_DIR", directory):
+                config.apply_shared_enrollment(cfg)
+                self.assertEqual(cfg.remote_write_url, origin)
+                directory.mkdir()
+                with self.assertRaisesRegex(ConfigError, "Shared enrollment requires .*client.json"):
+                    config.apply_shared_enrollment(cfg)
 
     def test_shared_enrollment_rejects_non_string_url_fields(self):
         origin = "https://center.example:8443"

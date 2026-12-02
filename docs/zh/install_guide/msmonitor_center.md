@@ -119,6 +119,7 @@ chmod 0640 "$STATE/config/tls.pem"
 
 ```bash
 SHARED=/mnt/share/team-a/msmonitor
+# 仅共享接入需要此挂载点，同时挂载下方指定的可写共享目录。
 mkdir -p "$STATE/config/enrollment"
 ACCESS=(--mount "type=bind,src=$SHARED,dst=/etc/msmonitor/enrollment")
 ARGS=(--enable-auth --remote-write-url "$WRITE_URL")
