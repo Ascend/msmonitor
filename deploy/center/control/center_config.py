@@ -82,19 +82,28 @@ def retention_period(config):
     return retention
 
 
-def auth_config(tenants, write_origin, read_origin):
+def auth_config(tenants, write_origin, read_origin, *, anonymous=False):
     users = []
+    anonymous_routes = []
+    if anonymous and tenants != {"10": {}}:
+        raise ValueError("Anonymous access requires the dedicated tenant 10")
     for account, credentials in sorted(tenants.items()):
         routes = (
             ("write", f"/insert/{account}/prometheus/api/v1", ("write",), write_origin),
             ("read", f"/select/{account}/prometheus/api/v1", READ_ENDPOINTS, read_origin),
         )
         for role, prefix, endpoints, origin in routes:
+            route = {"src_paths": [f"{prefix}/{name}" for name in endpoints], "url_prefix": origin}
+            if anonymous:
+                anonymous_routes.append(route)
+                continue
             users.append(
                 {
                     "name": f"tenant-{account}-{role}",
                     "bearer_token": credentials[f"{role}_token"],
-                    "url_map": [{"src_paths": [f"{prefix}/{name}" for name in endpoints], "url_prefix": origin}],
+                    "url_map": [route],
                 }
             )
+    if anonymous:
+        return json.dumps({"unauthorized_user": {"url_map": anonymous_routes}})
     return json.dumps({"users": users})

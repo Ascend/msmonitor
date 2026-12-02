@@ -53,6 +53,7 @@ from .config import (
     validate,
     validate_collect,
     validate_collector,
+    apply_shared_enrollment,
     validate_output,
 )
 
@@ -502,6 +503,7 @@ def cmd_start(args) -> int:
         print("collector log: {}".format(_latest_log_path(cfg, "collector")))
         return EXIT_OK
 
+    apply_shared_enrollment(cfg)
     validate_collector(cfg)
     _ensure_dir(cfg.state_dir)
     _ensure_dir(cfg.output_dir)

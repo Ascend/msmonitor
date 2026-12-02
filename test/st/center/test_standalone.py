@@ -1,6 +1,7 @@
 """Run the release image on loopback, recreate it on the same volume and verify persisted state."""
 
 import argparse
+import base64
 import json
 import os
 import secrets
@@ -11,9 +12,10 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 from urllib.request import HTTPSHandler, build_opener
 
-from daemon_smoke import NoRedirect, request, verify_write
+from daemon_smoke import NoRedirect, request, verify_control, verify_write
 
 
 def docker(*args):
@@ -222,8 +224,6 @@ def exercise(image, root, *, with_visualization=False):
                 assert post("heartbeat", {"session_id": session, "status_seq": 1, "collect_state": "running"})[
                     "accepted"
                 ]
-                from urllib.parse import urlencode
-
                 query = urlencode(
                     {
                         "query": f'last_over_time(msmonitor_smoke_alert{{run_id="{run_id}"}}[5m])',
@@ -246,13 +246,70 @@ def exercise(image, root, *, with_visualization=False):
         docker("volume", "rm", volume)
 
 
+def exercise_dedicated(image):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    host_port = origin.rsplit(":", 1)[1]
+    container = docker(
+        "run",
+        "--rm",
+        "-d",
+        "-p",
+        f"127.0.0.1:{host_port}:8443",
+        "-p",
+        "127.0.0.1::3000",
+        image,
+        "--remote-write-url",
+        origin,
+    )
+    try:
+        wait_for_visualization(container, "http://127.0.0.1:3000/api/health")
+        if not any(line.endswith(f"--remote-write-url {origin}") for line in docker("logs", container).splitlines()):
+            raise RuntimeError("Center startup did not advertise the expected write URL")
+        opener = build_opener(NoRedirect())
+        run_id = secrets.token_hex(8)
+        verify_control(opener, origin, None, run_id)
+        verify_write(opener, origin, 10, None, run_id)
+        for path in ("/select/20/prometheus/api/v1/query?query=vector(1)", "/api/v1/commands"):
+            request(opener, origin, path, expected=400 if path.startswith("/select/") else 404)
+        credentials = b"admin:admin"
+        grafana = "http://" + docker("port", container, "3000/tcp")
+        route = "/api/datasources/proxy/uid/msmonitor-prometheus/api/v1/query?"
+        query = urlencode(
+            {
+                "query": f'last_over_time(msmonitor_smoke_alert{{run_id="{run_id}"}}[1m])',
+                "latency_offset": "1ms",
+                "nocache": "1",
+            }
+        )
+        rows = json.loads(
+            request(
+                opener,
+                grafana,
+                route + query,
+                headers={"Authorization": "Basic " + base64.b64encode(credentials).decode()},
+            )
+        )["data"]["result"]
+        assert len(rows) == 1 and float(rows[0]["value"][1]) == 3
+        print(
+            "PASS: dedicated HTTP center, daemon control, tenant allowlist and Grafana readback without training credentials"
+        )
+    finally:
+        docker("stop", "-t", "45", container)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
     parser.add_argument(
         "--with-visualization", action="store_true", help="Verify recovery from Grafana process failures"
     )
+    parser.add_argument("--dedicated", action="store_true", help="Verify the default standalone HTTP mode")
     options = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir=Path.home(), prefix=".msmonitor-standalone-") as folder:
-        exercise(options.image, Path(folder), with_visualization=options.with_visualization)
+        if options.dedicated:
+            exercise_dedicated(options.image)
+        else:
+            exercise(options.image, Path(folder), with_visualization=options.with_visualization)

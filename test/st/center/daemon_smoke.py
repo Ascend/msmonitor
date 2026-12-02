@@ -48,7 +48,7 @@ def verify_control(opener, base, token, run_id):
         )
 
     identity = {"daemon_id": "smoke-" + run_id, "instance_id": "boot-1"}
-    post("register", identity, None, expected=401)
+    post("register", identity, None if token else "x" * 32, expected=401)
     registration = json.loads(post("register", identity, token))
     session = registration["session_id"]
     if json.loads(post("register", identity, token))["session_id"] != session:

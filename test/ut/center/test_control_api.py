@@ -23,7 +23,7 @@ class ControlTest(unittest.IsolatedAsyncioTestCase):
             with patch.object(sys, "path", [str(CONTROL), *sys.path]):
                 import center
         proxy = Template((CONTROL / "standalone-haproxy.cfg").read_text()).substitute(
-            center.ADDRESSES, public_port=center.PUBLIC_PORT
+            center.ADDRESSES, public_port=center.PUBLIC_PORT, public_tls=" ssl crt /etc/msmonitor/tls.pem"
         )
         self.assertIn(f"bind :{center.PUBLIC_PORT} ssl", proxy)
         self.assertIn(f'server i8 {center.ADDRESSES["control"]}', proxy)
@@ -32,8 +32,25 @@ class ControlTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"EXPOSE {center.PUBLIC_PORT}\n", dockerfile)
         commands = [json.loads(line[4:]) for line in dockerfile.splitlines() if line.startswith("CMD ")]
         self.assertTrue(commands)
-        for command in commands:
+        for command in [*commands, list(center.CONTROL_COMMAND)]:
             self.assertEqual(command[command.index("--port") + 1], center.ADDRESSES["control"].split(":")[1])
+        url = "https://center:8443/insert/10/prometheus/api/v1/write"
+        options, command = center.standalone_args(["--remote-write-url", url, "--enable-auth"])
+        self.assertEqual(options.remote_write_url, url)
+        self.assertTrue(options.enable_auth)
+        self.assertEqual(command, list(center.CONTROL_COMMAND))
+        custom = ["uvicorn", "app:app", "--port", "8080"]
+        self.assertEqual(center.standalone_args(custom)[1], custom)
+
+    def test_dedicated_control_requires_no_bearer(self):
+        request = MagicMock()
+        request.app.state.dedicated = True
+        request.app.state.credentials = {}
+        request.headers.getlist.return_value = []
+        self.assertEqual(app.authorized_scope(request), "default")
+        request.headers.getlist.return_value = ["Bearer " + "a" * 32]
+        with self.assertRaises(app.RequestError):
+            app.authorized_scope(request)
 
     def test_token_rotation_preserves_scope(self):
         with tempfile.TemporaryDirectory() as directory:

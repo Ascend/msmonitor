@@ -36,6 +36,18 @@ bash deploy/center/control/lab.sh test --verify-metadata
 
 确认旧请求的响应兼容，扩展元数据校验、重复/乱序和跨范围拒绝符合预期。用输出的 `metadata_daemon_id` 按 [I8 验证说明](msmonitor_center_control.md)查询持久化结果。
 
+## 单镜像共享接入
+
+在 Linux 执行以下命令构建并验证中心和 Grafana 统一镜像。测试使用隔离的数据卷和目录，验证首次生成凭据、发布 CA 公共证书、用发布的凭据注册和心跳、写入回查，以及重建容器后复用原凭据和会话。
+
+```bash
+bash deploy/center/build_image.sh msmonitor-center:enrollment-test
+python3 test/st/center/test_shared_enrollment.py --image msmonitor-center:enrollment-test
+python3 test/st/center/test_standalone.py --image msmonitor-center:enrollment-test --dedicated
+```
+
+训练侧读取与传参由 `test_msmonitor_cli.py` 的单元测试覆盖。真实 daemon 的指标发送和控制交互还需随对应实现联调。
+
 ## 跨机 HTTPS
 
 在已有的 Linux I3、I8 测试环境启动临时入口。填写测试客户端可达的中心 IPv4。脚本复用现有 HAProxy 镜像，为 I3 写入和查询、I8 注册和心跳提供同一个 HTTPS 地址。

@@ -1,5 +1,6 @@
 """Run the center image in standalone mode or hand off to the I8 command in cluster mode."""
 
+import argparse
 import fcntl
 import json
 import logging
@@ -16,7 +17,8 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
 import visualization
-from center_config import auth_config, load_config, retention_period, registration_urls
+import enrollment
+from center_config import auth_config, retention_period
 
 APP = Path(__file__).resolve().parent
 CONFIG = Path("/etc/msmonitor")
@@ -34,6 +36,22 @@ ADDRESSES = {
     "auth": "127.0.0.1:8427",
 }
 PUBLIC_PORT = 8443
+CONTROL_COMMAND = (
+    "uvicorn",
+    "app:app",
+    "--port",
+    "8080",
+    "--no-access-log",
+    "--no-proxy-headers",
+    "--ws",
+    "none",
+    "--limit-concurrency",
+    "256",
+    "--timeout-keep-alive",
+    "5",
+    "--timeout-graceful-shutdown",
+    "15",
+)
 CHECK_URLS = {
     "gateway_health": f"http://{ADDRESSES['gateway_health']}/readyz",
     "control": f"http://{ADDRESSES['control']}/readyz",
@@ -256,27 +274,34 @@ def visualization_enabled():
     return os.getenv("MSMONITOR_VISUALIZATION") == "1"
 
 
-def standalone(command):
-    config = load_config(CONFIG / "center.json")
-    retention = retention_period(config)
-
+def standalone(command, *, remote_write_url, enable_auth, migrate_from=None):
     processes = Processes()
     signal.signal(signal.SIGTERM, processes.request_stop)
     signal.signal(signal.SIGINT, processes.request_stop)
     with (DATA / ".center.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        config, urls, shared, secure, tls = enrollment.standalone_access(
+            CONFIG, DATA, remote_write_url=remote_write_url, enable_auth=enable_auth, migrate_from=migrate_from
+        )
+        retention = retention_period(config)
         with tempfile.TemporaryDirectory(prefix="msmonitor-") as directory:
             work = Path(directory)
             proxy = work / "haproxy.cfg"
             template = Template((APP / "standalone-haproxy.cfg").read_text(encoding="utf-8"))
-            proxy_config = template.substitute(ADDRESSES, public_port=PUBLIC_PORT)
+            public_tls = " ssl crt /etc/msmonitor/tls.pem alpn h2,http/1.1" if tls else ""
+            proxy_config = template.substitute(ADDRESSES, public_port=PUBLIC_PORT, public_tls=public_tls)
             if visualization_enabled():
                 proxy_config += visualization.query_proxy(config, ADDRESSES["auth"])
             proxy.write_text(proxy_config, encoding="utf-8")
             run_once(["/usr/sbin/haproxy", "-c", "-f", str(proxy)])
             auth_file = work / "auth.yaml"
             auth_file.write_text(
-                auth_config(config["tenants"], f"http://{ADDRESSES['insert']}", f"http://{ADDRESSES['select']}"),
+                auth_config(
+                    config["tenants"],
+                    f"http://{ADDRESSES['insert']}",
+                    f"http://{ADDRESSES['select']}",
+                    anonymous=not secure,
+                ),
                 encoding="utf-8",
             )
             tokens = work / "tokens.json"
@@ -285,7 +310,8 @@ def standalone(command):
             try:
                 env = start_postgres(processes, work)
                 env["I8_TOKENS_FILE"] = str(tokens)
-                env["I8_WRITE_URLS"] = json.dumps(registration_urls(config))
+                env["I8_WRITE_URLS"] = json.dumps(urls)
+                env["I8_DEDICATED_ACCESS"] = "0" if secure else "1"
                 run_once([sys.executable, "-m", "registry", "migrate"], env)
                 processes.start(command, env)
                 start_metrics(processes, auth_file, retention)
@@ -293,9 +319,17 @@ def standalone(command):
                     lambda: all(healthy(url) for name, url in CHECK_URLS.items() if name != "gateway_health"),
                     "internal services",
                 )
+                if shared is not None:
+                    enrollment.publish(config, CONFIG, shared, migrate_from=migrate_from)
                 processes.start(["/usr/sbin/haproxy", "-db", "-f", str(proxy)])
+                processes.wait_for(lambda: healthy(CHECK_URLS["gateway_health"]), "public gateway")
+                auth_status = "enabled" if secure else "off"
+                print(f"Center ready on container port {PUBLIC_PORT} (authentication {auth_status})", flush=True)
+                for scope, url in urls.items():
+                    address = url if secure else remote_write_url.partition("/insert/")[0].rstrip("/")
+                    print(f"Training ({scope}): --remote-write-url {address}", flush=True)
                 if visualization_enabled():
-                    visualization.start(processes)
+                    visualization.start(processes, require_password=secure)
                     processes.wait_for_visualization()
                 while True:
                     processes.check()
@@ -304,6 +338,23 @@ def standalone(command):
                 return
             finally:
                 processes.close()
+
+
+def standalone_args(argv):
+    parser = argparse.ArgumentParser(description="Start the standalone msMonitor center", allow_abbrev=False)
+    parser.add_argument(
+        "--remote-write-url",
+        default="",
+        help="Dedicated center address or full Remote Write URL reachable from training nodes",
+    )
+    parser.add_argument("--enable-auth", action="store_true", help="Require Bearer authentication")
+    parser.add_argument("--migrate-shared-origin-from", metavar="HTTPS_ORIGIN", help="Previous shared center address")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Override the bundled control server command")
+    options = parser.parse_args(argv)
+    command = options.command
+    if command[:1] == ["--"]:
+        command = command[1:]
+    return options, command or list(CONTROL_COMMAND)
 
 
 def main():
@@ -318,13 +369,20 @@ def main():
     if sys.argv[1:] == ["healthcheck"]:
         urls = (CHECK_URLS["control"],) if mode == "cluster" else CHECK_URLS.values()
         return 0 if all(map(healthy, urls)) else 1
-    if mode not in ("standalone", "cluster") or len(sys.argv) < 2:
-        raise ValueError("Expected standalone or cluster mode and an I8 command")
     if mode == "cluster":
-        os.execvp(sys.argv[1], sys.argv[1:])  # nosec B606  # Docker CMD, controlled by the deployer.
+        command = sys.argv[1:] or list(CONTROL_COMMAND)
+        os.execvp(command[0], command)  # nosec B606  # Docker CMD, controlled by the deployer.
+    if mode != "standalone":
+        raise ValueError("Expected standalone or cluster mode")
 
     os.umask(0o077)
-    standalone(sys.argv[1:])
+    options, command = standalone_args(sys.argv[1:])
+    standalone(
+        command,
+        remote_write_url=options.remote_write_url,
+        enable_auth=options.enable_auth,
+        migrate_from=options.migrate_shared_origin_from,
+    )
     return 0
 
 

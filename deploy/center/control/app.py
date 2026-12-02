@@ -57,6 +57,8 @@ def load_credentials(path):
 
 def authorized_scope(request):
     values = request.headers.getlist("authorization")
+    if getattr(request.app.state, "dedicated", False) is True and not values:
+        return "default"
     if len(values) == 1 and len(values[0]) <= 263:
         scheme, _, token = values[0].partition(" ")
         if scheme.lower() == "bearer" and TOKEN_PATTERN.fullmatch(token):
@@ -300,7 +302,10 @@ class PoolMetrics:
 
 @asynccontextmanager
 async def lifespan(service):
-    service.state.credentials = load_credentials(Path(os.environ["I8_TOKENS_FILE"]))
+    service.state.dedicated = (
+        os.getenv("MSMONITOR_MODE", "standalone") == "standalone" and os.getenv("I8_DEDICATED_ACCESS") == "1"
+    )
+    service.state.credentials = {} if service.state.dedicated else load_credentials(Path(os.environ["I8_TOKENS_FILE"]))
     service.state.write_urls = json.loads(os.getenv("I8_WRITE_URLS", "{}"))
     max_size = int(os.getenv("I8_DB_POOL_SIZE", "16"))
     if not 1 <= max_size <= 128:

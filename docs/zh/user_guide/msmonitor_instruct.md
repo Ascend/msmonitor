@@ -73,11 +73,12 @@ MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/<
 
 ### 3. 启动监控和训练
 
-先在训练节点启动监控服务。以下示例使用默认输出，同时上报指标和导出本地 Trace。请将地址和 Token 文件路径替换为实际值。
+先在训练节点启动监控服务。以下示例使用默认输出，同时上报指标和导出本地 Trace。以下命令以显式鉴权为例，请替换地址、租户编号和 Token 文件路径。独占部署和共享目录鉴权的填法见[启动服务](#启动服务)。
 
 ```bash
+TENANT_ID=10  # 替换为中心分配的租户编号
 msmonitor start --output-dir /data/msmonitor/job-42 --job-id job-42 \
-    --remote-write-url https://monitor.example.com/insert/10/prometheus/api/v1/write \
+    --remote-write-url "https://monitor.example.com/insert/$TENANT_ID/prometheus/api/v1/write" \
     --token-file /run/secrets/msmonitor-write-token
 ```
 
@@ -147,11 +148,11 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | `--job-id` | 可选 | 作业标识，供数据中心区分任务；后续 `collect start` 复用该值。 |
 | `--trace-steps-per-file` | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
 | `--trace-keep-files` | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
-| `--remote-write-url` | metric 必填 | 上报指标的完整 HTTPS URL，含租户写入路径。 |
-| `--token-file` | 可选 | 认证 token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
-| `--token` | 可选 | 明文认证 token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
+| `--remote-write-url` | metric 必填 | 独占部署填中心 HTTP(S) 地址，共享接入填中心 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
+| `--token-file` | 可选 | Remote Write 写入 Token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
+| `--token` | 可选 | 直接提供 Remote Write 写入 Token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
-| `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。启用时提供 `--remote-write-url`，以及 `--token-file` 或 `--token`。 |
+| `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需提供显式 Token 或挂载共享接入目录。 |
 
 命令执行成功后会打印 collector 的 pid、采集结果目录与日志路径。
 
@@ -159,6 +160,25 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 >
 > - `start` 只执行一次：实例已在运行时再次执行只打印现有 pid 与日志路径，不会拉起或补齐任何进程；若传入的 `--output-dir` 与运行时不一致，会提示先执行 `msmonitor stop`。
 > - `--output-dir` 不能包含 `=` 或换行，也不能与状态目录 `~/.msmonitor` 相同。
+
+团队独占部署时，把启动中心时填写的中心地址原样传给训练侧的 `--remote-write-url`，例如 `http://192.0.2.10:8443`。该模式无需共享目录或 Token。部署命令和连接问题排查见[中心安装指南](../install_guide/msmonitor_center.md#单-docker-团队独占部署)。
+
+### 使用共享目录接入中心
+
+中心按[单 Docker 部署说明](../install_guide/msmonitor_center.md#单-docker-使用共享接入目录)发布接入文件。训练作业模板将同一个共享目录只读挂载到 `/etc/msmonitor/enrollment`。用 Docker 时，向训练容器启动命令加入下述参数。
+
+```bash
+--mount type=bind,src=/mnt/share/team-a/msmonitor,dst=/etc/msmonitor/enrollment,readonly
+```
+
+运行 `msmonitor start` 时，将中心的 HTTPS 地址填入 `--remote-write-url`。CLI 从共享目录读取租户和写入路径。填写完整的 HTTPS 写入 URL 时，该 URL 须与清单一致。
+
+```bash
+msmonitor start --output-dir /path/to/output \
+  --remote-write-url https://monitor.example.com:8443
+```
+
+CLI 根据中心地址校验共享配置，然后将写入凭据和可选 CA 的文件路径传给指标处理组件。共享目录中的 `control.token` 供实现了注册和心跳的客户端读取，指标上报只使用写入 Token。共享目录已挂载但缺少 `client.json` 时，CLI 会提示先检查挂载并启动中心。独占作业使用无需凭据的启动方式时，请省略该目录挂载。凭据文件权限不足或地址不符时，检查共享配置和中心部署地址。作业模板只需配置一次，所有节点共用。
 
 ### 下发采集配置
 

@@ -114,7 +114,7 @@ bash deploy/center/control/lab.sh test --verify-commands
 
 ## 注册发现与结构化摘要
 
-平台配置 `public_write_origin`（外部 HTTPS origin）及 `scope_accounts`（例如 `{"demo-job":"10"}`）后，注册响应附加该 scope 的 `remote_write_url`。未绑定的 scope 沿用显式写入 URL；daemon 显式配置优先。控制与写入 Token 分别由平台挂载到节点并告知 daemon 各自的文件路径。中心注册响应不分发 Token。心跳周期由响应字段 heartbeat_interval_s 指定，CA 由部署方提供。长轮询满额时中心即时检查任务，空队列可随 command:null 返回 retry_after_s，客户端应等待并加随机抖动。
+平台配置 `public_write_origin`（外部 HTTPS origin）及 `scope_accounts`（例如 `{"demo-job":"10"}`）后，注册响应附加该 scope 的 `remote_write_url`。未绑定的 scope 沿用显式写入 URL，daemon 显式配置优先。显式部署由平台挂载写入和控制凭据。单 Docker 也可[通过共享目录发布凭据](../install_guide/msmonitor_center.md#单-docker-使用共享接入目录)，训练侧 CLI 将写入凭据和可选 CA 路径传给指标处理组件。实现注册和心跳的客户端从共享目录读取 `control.token`。中心注册响应不分发 Token。心跳周期由响应字段 heartbeat_interval_s 指定。长轮询满额时中心即时检查任务，空队列可随 command:null 返回 retry_after_s，客户端应等待并加随机抖动。
 
 `POST /api/v1/daemon/submit-summary` 使用当前会话及控制 Bearer Token。请求示例：
 

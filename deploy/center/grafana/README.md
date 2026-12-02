@@ -1,56 +1,16 @@
 # MSMonitor Grafana 看板（beta）
 
-单容器交付包含中心、Grafana 和摘要服务。当 `center.json` 只有一个租户时，Grafana 启动后自动查询该租户的数据。配置多个租户时，在启动命令中加 `-e MSMONITOR_GRAFANA_TENANT=10`，将 `10` 换成要展示的租户 ID。两个查询链路自动使用选中租户的读权限。
+统一镜像已包含 Grafana。首次部署请按[中心安装指南](../../../docs/zh/install_guide/msmonitor_center.md)启动容器。单租户部署自动选中该租户，多租户部署在启动中心时选择看板展示的租户。
 
-## 构建与启动
+## 登录和查看训练作业
 
-使用预构建镜像时跳过构建。发布方在仓库根目录执行：
-
-```bash
-bash deploy/center/build_image.sh msmonitor-center:beta
-```
-
-网络较慢时，可以分别指定 Debian 软件源和 PyPI 源。可选的 `PIP_FALLBACK_INDEX_URL` 在首选源无法解析或下载依赖时，从指定的备用源重新解析整套依赖。已有完整 `deploy/center/control/wheelhouse/` 时，构建直接离线安装其中的 wheel。
+1. 独占部署首次登录使用默认密码 `admin`。鉴权部署在中心服务器执行 `cat "$HOME/msmonitor-center/config/grafana-admin-password"` 查看初始密码。沿用已有数据卷时，使用原来的 Grafana 密码。
+2. 在中心服务器可直接打开看板。从个人电脑访问时，在个人电脑执行下面的 SSH 命令并保持终端打开。如果修改了 Grafana 的宿主机端口，将命令中最右侧的 `3000` 换成实际端口。
+3. 打开 [L1 step 耗时分析](http://localhost:3000/d/msmonitor-l1)，使用账号 `admin` 登录，选择训练作业、运行批次和覆盖该次训练的时间范围。
 
 ```bash
-DEBIAN_MIRROR_URL=https://mirrors.huaweicloud.com \
-PIP_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple/ \
-PIP_FALLBACK_INDEX_URL=https://pypi.org/simple \
-  bash deploy/center/build_image.sh msmonitor-center:beta
+ssh -N -L 3000:127.0.0.1:3000 用户名@中心服务器IP
 ```
-
-先按[中心部署指南](../../../docs/zh/install_guide/msmonitor_center.md)准备 `center.json` 和 `tls.pem`。
-以下示例使用默认配置目录和租户 10，在新安装时生成 Grafana 管理员初始密码。
-
-```bash
-STATE="$HOME/msmonitor-center"
-( set -C; openssl rand -hex 24 > "$STATE/config/grafana-admin-password" ) &&
-chmod 0644 "$STATE/config/grafana-admin-password" &&
-docker run -d --name msmonitor-center-grafana \
-  -p 8443:8443 -p 127.0.0.1:3000:3000 \
-  --mount "type=bind,src=$STATE/config,dst=/etc/msmonitor,readonly" \
-  --mount type=volume,src=msmonitor-center-grafana-data,dst=/data \
-  msmonitor-center:beta
-```
-
-通过 SSH 转发访问服务器上的 Grafana。
-
-```bash
-ssh -N -L 3000:127.0.0.1:3000 用户名@服务器IP
-```
-
-打开 [L1 step 耗时分析](http://localhost:3000/d/msmonitor-l1)，使用账号 `admin` 与生成的初始密码登录。训练节点继续向中心 HTTPS 端口上报，页面选择实际训练作业和时间范围。重建容器时复用数据卷以保留时序数据与 Grafana 状态。
-
-### 宿主机端口已占用
-
-如果 `docker run` 报 `port is already allocated` 或 `address already in use`，在上面的启动命令中更换报错的**宿主机端口**。端口映射最右侧的容器内端口保持原值。
-
-| 报错端口 | 启动命令中的修改示例 | 同步修改 |
-| --- | --- | --- |
-| 中心 HTTPS `8443` | 将 `-p 8443:8443` 改为 `-p 18443:8443` | 训练节点使用的上报和控制地址改用 `18443`。如果 `center.json` 配置了 `public_write_origin`，也改用 `18443`。 |
-| Grafana `3000` | 将 `-p 127.0.0.1:3000:3000` 改为 `-p 127.0.0.1:13000:3000` | SSH 转发改为 `ssh -N -L 3000:127.0.0.1:13000 用户名@服务器IP`。浏览器仍访问 `http://localhost:3000`。 |
-
-首次启动失败后，若留下本次创建的 `msmonitor-center-grafana` 容器，先用 `docker inspect --format '{{.State.Status}}' msmonitor-center-grafana` 确认状态为 `created`，再执行 `docker rm msmonitor-center-grafana`。重试时只需重新执行修改后的 `docker run`，沿用原管理员密码文件和数据卷即可。
 
 ### 看板故障与健康检查
 
@@ -59,7 +19,7 @@ ssh -N -L 3000:127.0.0.1:3000 用户名@服务器IP
 Docker 健康检查监控中心服务。可用以下命令单独检查两个看板组件。输出包含各组件的健康状态，任一组件不可用时返回退出码 1。
 
 ```bash
-docker exec msmonitor-center-grafana python /app/center.py visualization-healthcheck
+docker exec msmonitor-center python /app/center.py visualization-healthcheck
 ```
 
 ## 生产指标接入

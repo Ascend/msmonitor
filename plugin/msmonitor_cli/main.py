@@ -285,7 +285,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         type=_bounded_text,
         metavar="<URL>",
-        help="full HTTPS URL used to write processed metrics to the data center",
+        help="center address for dedicated or shared enrollment, or full HTTP(S) Remote Write URL",
     )
     _add_option(
         parser,
@@ -403,7 +403,11 @@ def build_parser() -> argparse.ArgumentParser:
                 "msmonitor start --output-dir /data/msmonitor --monitor-target trace",
             ),
             (
-                "Write traces locally and send metrics to the data center",
+                "Start with a Remote Write URL and the shared enrollment directory",
+                "msmonitor start --output-dir /data/msmonitor --remote-write-url https://center.example:8443",
+            ),
+            (
+                "Start and report trace and metrics to the data center",
                 "msmonitor start --output-dir /data/msmonitor --monitor-target trace,metric "
                 "--remote-write-url https://center/api/write "
                 "--token-file /etc/msmonitor/token --ca-file /etc/msmonitor/ca.pem",

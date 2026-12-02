@@ -116,8 +116,21 @@ void PrometheusRemoteWrite::Connection::Post(const std::string &request)
         }
         if ((result == CURLE_OK && status != 429 && status < 500) || attempt + 1 == TransportConstants::Attempts)
         {
+            std::string hint;
+            if (status == 401 || status == 403)
+            {
+                hint = "; check write permissions and the tenant in the URL";
+            }
+            else if (result == CURLE_PEER_FAILED_VERIFICATION)
+            {
+                hint = "; verify the certificate hostname and chain; supply --ca-file for a private CA";
+            }
+            else if (result == CURLE_COULDNT_CONNECT || result == CURLE_OPERATION_TIMEDOUT)
+            {
+                hint = "; check the center address, published port and network from the training node";
+            }
             throw RemoteWriteError("Remote Write failed: HTTP " + std::to_string(status) + ", " +
-                                   curl_easy_strerror(result));
+                                   curl_easy_strerror(result) + hint);
         }
         std::this_thread::sleep_for(std::chrono::seconds(attempt + 1));
     }

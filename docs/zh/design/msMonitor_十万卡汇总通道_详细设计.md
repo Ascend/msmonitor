@@ -89,6 +89,8 @@ K8s 写入池按 `GET /-/healthy` 判断后端健康，业务流量保持 TCP �
 
 单 Docker 由部署人依据模板填写 `center.json` 并准备证书链与私钥 `tls.pem`。统一容器通过 HAProxy 在 8443 终止 TLS，分别转发 I8 和 vmauth；容器内各运行一个 vminsert、vmstorage、vmselect 和 I8 服务，PostgreSQL 与时序数据使用 `/data` 卷。重建测试须复用原卷。I8 Compose 仅用于控制服务实验。
 
+单 Docker 可选共享接入。中心用 `/data` 持久化首次生成的凭据，已有显式配置时沿用该配置。共享目录每个授权范围只发布一份 `client.json`、写入和控制凭据文件及可选的 CA 公共证书，训练作业只读挂载。CLI 校验请求的 HTTPS origin 与写入路径后，将写入凭据和可选 CA 的文件路径传给指标处理组件。控制凭据由实现注册和心跳的客户端读取。读凭据、服务端私钥和指标数据留在各自的中心或上报链路中。配置分发细节见[共享目录部署](../install_guide/msmonitor_center.md#单-docker-使用共享接入目录)。
+
 K8s 使用 `center.json` 安装器和平台 Ingress TLS Secret。I8 基础清单为两个副本；启用 `cluster.i8_large_scale` 后生成四副本，每副本 CPU 上限 2 核、数据库池上限 16、Uvicorn 并发上限 1024。写入副本按宿主机分散。目标环境需要 VM Operator、支持 NetworkPolicy 的 CNI、StorageClass、HTTPS 域名与证书、租户凭据和高可用 PostgreSQL。监控配置使用平台现有采集器，按受控命名空间和 Pod 标签放行内部抓取。VM 原生健康和指标共用业务监听端口，采集端仅使用受控账号和信任域，不发布这些端口供外部访问。
 
 ## 7. 会话状态与请求关联

@@ -6,6 +6,7 @@
 !center.py
 !visualization.py
 !center_config.py
+!enrollment.py
 !standalone-haproxy.cfg
 !wheelhouse/
 wheelhouse/*
