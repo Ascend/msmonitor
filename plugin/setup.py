@@ -72,6 +72,7 @@ setup(
     name="mindstudio_monitor",
     version=os.getenv("WHL_VERSION", "26.0.0"),
     description="mindstudio monitor",
+    license="MulanPSL-2.0",
     packages=find_namespace_packages(include=["IPCMonitor*", "msmonitor_cli*"]),
     include_package_data=True,
     ext_modules=[CMakeExtension('IPCMonitor')],

@@ -1,32 +1,32 @@
 /*
- * Copyright (C) 2025-2025. Huawei Technologies Co., Ltd. All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2025 Huawei Technologies Co.,Ltd.
+ * MindStudio is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
  */
 
 #ifndef MSMONITOR_RING_BUFFER_H
 #define MSMONITOR_RING_BUFFER_H
 
-#include <atomic>
-#include <vector>
-#include <deque>
 #include <glog/logging.h>
 
-namespace dynolog_npu {
-namespace ipc_monitor {
+#include <atomic>
+#include <deque>
+#include <vector>
+
+namespace dynolog_npu
+{
+namespace ipc_monitor
+{
 template <typename T>
-class RingBuffer {
-public:
+class RingBuffer
+{
+   public:
     RingBuffer()
         : is_inited_(false),
           is_quit_(false),
@@ -37,12 +37,10 @@ public:
           mask_(0),
           cycles_exceed_cnt_(0),
           full_cnt_(0)
-    {}
-
-    ~RingBuffer()
     {
-        UnInit();
     }
+
+    ~RingBuffer() { UnInit(); }
 
     void Init(size_t capacity)
     {
@@ -55,7 +53,8 @@ public:
 
     void UnInit()
     {
-        if (is_inited_) {
+        if (is_inited_)
+        {
             data_queue_.clear();
             read_index_ = 0;
             write_index_ = 0;
@@ -65,12 +64,14 @@ public:
             is_quit_ = true;
             is_inited_ = false;
             auto final_cycles_exceed_cnt = cycles_exceed_cnt_.load(std::memory_order_relaxed);
-            if (final_cycles_exceed_cnt > 0) {
+            if (final_cycles_exceed_cnt > 0)
+            {
                 LOG(ERROR) << "RingBuffer cycles exceed " << final_cycles_exceed_cnt << " times";
                 cycles_exceed_cnt_ = 0;
             }
             auto final_full_cnt = full_cnt_.load(std::memory_order_relaxed);
-            if (final_full_cnt > 0) {
+            if (final_full_cnt > 0)
+            {
                 LOG(ERROR) << "RingBuffer full " << final_full_cnt << " times";
                 full_cnt_ = 0;
             }
@@ -84,19 +85,23 @@ public:
         size_t next_write_index = 0;
         size_t cycles = 0;
         static const size_t cycle_limit = 1024;
-        do {
-            if (!is_inited_ || is_quit_) {
+        do
+        {
+            if (!is_inited_ || is_quit_)
+            {
                 return false;
             }
             cycles++;
-            if (cycles >= cycle_limit) {
+            if (cycles >= cycle_limit)
+            {
                 cycles_exceed_cnt_.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
             curr_read_index = read_index_.load(std::memory_order_relaxed);
             curr_write_index = idle_write_index_.load(std::memory_order_relaxed);
             next_write_index = curr_write_index + 1;
-            if ((next_write_index & mask_) == (curr_read_index & mask_)) {
+            if ((next_write_index & mask_) == (curr_read_index & mask_))
+            {
                 full_cnt_.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
@@ -109,12 +114,14 @@ public:
 
     bool Pop(T &data)
     {
-        if (!is_inited_) {
+        if (!is_inited_)
+        {
             return false;
         }
         size_t curr_read_index = read_index_.load(std::memory_order_relaxed);
         size_t curr_write_index = write_index_.load(std::memory_order_relaxed);
-        if ((curr_read_index & mask_) == (curr_write_index & mask_) && !is_quit_) {
+        if ((curr_read_index & mask_) == (curr_write_index & mask_) && !is_quit_)
+        {
             return false;
         }
         size_t index = curr_read_index & mask_;
@@ -127,13 +134,14 @@ public:
     {
         size_t curr_read_index = read_index_.load(std::memory_order_relaxed);
         size_t curr_write_index = write_index_.load(std::memory_order_relaxed);
-        if (curr_read_index > curr_write_index) {
+        if (curr_read_index > curr_write_index)
+        {
             return capacity_ - (curr_read_index & mask_) + (curr_write_index & mask_);
         }
         return curr_write_index - curr_read_index;
     }
 
-private:
+   private:
     bool is_inited_;
     volatile bool is_quit_;
     std::atomic<size_t> read_index_;
@@ -147,7 +155,7 @@ private:
     std::atomic<size_t> cycles_exceed_cnt_;
     std::atomic<size_t> full_cnt_;
 };
-} // ipc_monitor
-} // dynolog_npu
+}  // namespace ipc_monitor
+}  // namespace dynolog_npu
 
-#endif // MSMONITOR_RING_BUFFER_H
+#endif  // MSMONITOR_RING_BUFFER_H

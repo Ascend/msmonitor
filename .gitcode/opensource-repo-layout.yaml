@@ -1,0 +1,54 @@
+project: Ascend/msmonitor
+version: "1.0"
+
+directories:
+  - path: "./.devcontainer/"
+    type: build
+  - path: "./.gitcode/"
+    type: build
+  - path: "./.vscode/"
+    type: build
+  - path: "./pre-commit/"
+    type: build
+  - path: "./docs/"
+    type: docs
+  - path: "./test/"
+    type: test
+  - path: "./scripts/"
+    type: scripts
+  - path: "./deploy/"
+    type: source
+  - path: "./deploy/center/poc/"
+    type: scripts
+  - path: "./deploy/center/metrics/"
+    type: scripts
+  - path: "./dynolog_npu/"
+    type: upstream
+  - path: "./dynolog_npu/cmake/"
+    type: build
+  - path: "./dynolog_npu/scripts/"
+    type: packaging
+  - path: "./plugin/"
+    type: source
+  - path: "./plugin/cmake/"
+    type: build
+  - path: "./plugin/stub/"
+    type: build
+  - path: "./plugin/third_party/"
+    type: third_party
+  - path: "./third_party/"
+    type: third_party
+
+files:
+  - path: "./LICENSE"
+    type: license
+  - path: "./build.py"
+    type: build-manifest
+  - path: "./plugin/setup.py"
+    type: build-manifest
+  - path: "./plugin/build.sh"
+    type: build-manifest
+  - path: "./deploy/center/build_image.sh"
+    type: build-manifest
+  - path: "./Third_Party_Open_Source_Software_Notice"
+    type: notice
