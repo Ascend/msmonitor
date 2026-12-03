@@ -34,6 +34,7 @@ namespace ipc_monitor
 {
 constexpr int MaxParentPids = 5;
 int32_t GetProcessId();
+bool ParseProcStat(const std::string& line, std::string& command, int& parentPid);
 std::string GenerateUuidV4();
 std::vector<int32_t> GetPids();
 std::pair<int32_t, std::string> GetParentPidAndCommand(int32_t pid);
