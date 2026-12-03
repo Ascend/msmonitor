@@ -9,6 +9,7 @@
 #include <glog/logging.h>
 
 #include <cstring>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
 
@@ -194,7 +195,13 @@ nlohmann::json SimpleJsonServer<TServiceHandler>::handleSetKinetOnDemandRequest(
         std::vector<int> pids = request.at("pids").get<std::vector<int>>();
         std::set<int> pids_set{pids.begin(), pids.end()};
         int job_id = request.value("job_id", 0);
-        int process_limit = request.value("process_limit", 1000);
+        const auto limit = request.value("process_limit", json(1000));
+        if (!limit.is_number_integer() || limit < 0 || limit > std::numeric_limits<int>::max())
+        {
+            response["status"] = "failed";
+            return response;
+        }
+        int process_limit = limit.get<int>();
         auto commandStatus = GetCommandStatus(config);
         if (commandStatus == "effective")
         {
