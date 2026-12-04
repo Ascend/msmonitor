@@ -8,13 +8,13 @@ Monitor 是集成在MindStudio Monitor中的一套接口，用户可以通过调
 
 ## 使用前准备
 
-安装msMonitor工具。详情请参见《[msMonitor工具安装指南](../install_guide/msmonitor_install_guide.md)》，推荐使用下载软件包安装。
+安装msMonitor工具。详情请参见《[msMonitor工具安装指南](../install_guide/msmonitor_install_guide.md)》。
 
 ## Monitor功能介绍
 
 **功能说明**
 
-提供简单易用接口，采集计算类算子、通信类算子、API、Runtime API、mstx等性能数据，用户可以根据需要选择采集的指标。此外，支持通过 DCMI 接口采集 NPU 卡的设备级指标（Power、Temp）与各硬件层指标（AICore 频率/利用率、AICPU 最大/当前频率与利用率、HBM 片上内存频率/容量/用量/带宽/温度等），并支持将结果以 Chrome Trace JSON 格式导出，便于在 `chrome://tracing` 或 Perfetto 中以时间轴条形图（算子耗时）+ 曲线（设备指标变化趋势）方式按硬件层可视化分析。
+提供简单易用接口，采集计算类算子、通信类算子、API、Runtime API、mstx等性能数据，用户可以根据需要选择采集的指标。此外，支持通过 DCMI 接口采集 NPU 卡的设备级指标（Power、Temp）与各硬件层指标（AI Core 频率/利用率、AI CPU 最大/当前频率与利用率、HBM 片上内存频率/容量/用量/带宽/温度等），并支持将结果以 Chrome Trace JSON 格式导出，便于在 `chrome://tracing` 或 Perfetto 中以时间轴条形图（算子耗时）+ 曲线（设备指标变化趋势）方式按硬件层可视化分析。
 
 **接口说明**
 

@@ -60,7 +60,7 @@ python3 build.py -e dynolog=true
 ```bash
 cd ~/msmonitor/artifacts
 # Debian/Ubuntu 等系统
-dpkg -i --force-overwrite dynolog*.deb --ignore-depends
+dpkg -i --force-overwrite --force-depends dynolog*.deb
 # RedHat/Fedora/openSUSE 等系统
 rpm -ivh dynolog*.rpm --nodeps
 ```
@@ -122,10 +122,10 @@ python3 -c "import msmonitor; print('All is OK')"
 2. 执行卸载。
 
    ```bash
-   python ms_install.py uninstall {tools_name}
+   python3 ms_install.py uninstall {tools_name}
    ```
 
-   其中{tools_name}配置为需卸载的工具名称，可通过`python ms_install.py help`命令查询，在打印信息中的Available Tools字段下显示工具名称。
+   其中{tools_name}配置为需卸载的工具名称，可通过`python3 ms_install.py help`命令查询，在打印信息中的Available Tools字段下显示工具名称。
 
    卸载成功打印如下信息：
 

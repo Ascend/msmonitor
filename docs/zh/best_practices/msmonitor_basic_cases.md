@@ -240,7 +240,7 @@ python -c "import torch_npu; torch_npu.profiler.profiler.analyse('/tmp/profile_d
 ### npu-monitor 子命令
 
 > [!NOTE]
-> 
+>
 > npu-monitor 子命令底层依赖 [msPTI](https://gitcode.com/Ascend/mspti) 接口，实现轻量化数据采集，由于 msPTI 实现机制的变更，CANN 9.0.0 之前的版本，在拉起推理服务前，需要设置 LD_PRELOAD 环境变量，指向 msPTI 库的路径，示例如下，CANN 9.0.0 及之后版本无需设置。
 
 ```bash
@@ -313,7 +313,7 @@ torch_npu.npu.mstx.range_end(id)
 
 用户在模型脚本中完成自定义打点后，即可通过 msMonitor 的 nputrace 和 npu-monitor 子命令采集打点信息。
 
-nputrace 子命令需要设置 `mstx` 参数，以及 `mstx_domain_include` 或 `mstx_domain_exclude` 参数对打点数据的 domain 进行过滤，示例如下：
+nputrace 子命令需要设置 `--msprof-tx` 参数，以及 `--mstx-domain-include` 或 `--mstx-domain-exclude` 参数对打点数据的 domain 进行过滤，示例如下：
 
 ```bash
 dyno --certs-dir NO_CERTS nputrace --msprof-tx ...

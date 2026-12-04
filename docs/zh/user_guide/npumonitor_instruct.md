@@ -114,7 +114,7 @@ npu-monitor的options功能参数如下：
    dyno --certs-dir /home/ssl_certs npu-monitor --npu-monitor-start --report-interval-s 25 --mspti-activity-kind Marker,Kernel --filter Kernel:Relu
 
    # 示例5：性能监测开启时配置采集参数，开启数据采集落盘，落盘格式为默认值DB格式
-   # 数据落盘路径为/tmp/msmonitor_db，落盘周期为30s，采集数据类型为Marker，Kernel，Communication
+   # 数据落盘路径为/tmp/msmonitor_db，上报周期为30s，采集数据类型为Marker，Kernel，Communication
    dyno --certs-dir /home/ssl_certs npu-monitor --npu-monitor-start --report-interval-s 30 --mspti-activity-kind Marker,Kernel,Communication --log-file /tmp/msmonitor_db
 
    # 示例6：以 Jsonl 格式落盘，并通过命令行参数设置 Jsonl 文件轮转配置
