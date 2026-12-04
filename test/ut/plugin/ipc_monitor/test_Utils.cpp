@@ -65,6 +65,24 @@ class TempDir
     std::string path_;
 };
 
+bool IsLowerHex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
+
+bool IsAllDigits(const std::string &str)
+{
+    if (str.empty())
+    {
+        return false;
+    }
+    for (char c : str)
+    {
+        if (c < '0' || c > '9')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 TEST(UtilsTest, StringConverters)
@@ -140,6 +158,47 @@ TEST(UtilsTest, IdsTimestampMallocAndTypeName)
     MsptiFree(ptr);
     MsptiFree(nullptr);
     EXPECT_EQ(MsptiMalloc(8, 0), nullptr);
+}
+
+TEST(UtilsTest, TestTimestampAndUuidFormatShouldKeepFixedLayoutWhenFormatted)
+{
+    // 旧实现下 stringstream 静默返回空串，但分隔符仍会拼接，长度断言无法发现；这里校验完整格式。
+    const std::string timestamp = getCurrentTimestamp();
+    EXPECT_EQ(timestamp.size(), 17u);
+    EXPECT_TRUE(IsAllDigits(timestamp));
+
+    const std::string uuid = GenerateUuidV4();
+    ASSERT_EQ(uuid.size(), 36u);
+    EXPECT_EQ(uuid[8], '-');
+    EXPECT_EQ(uuid[13], '-');
+    EXPECT_EQ(uuid[18], '-');
+    EXPECT_EQ(uuid[23], '-');
+    EXPECT_EQ(uuid[14], '4');
+    EXPECT_NE(std::string("89ab").find(uuid[19]), std::string::npos) << "uuid[19]=" << uuid[19];
+    for (size_t i = 0; i < uuid.size(); ++i)
+    {
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+        {
+            continue;
+        }
+        EXPECT_TRUE(IsLowerHex(uuid[i])) << "index=" << i << " char=" << uuid[i];
+    }
+}
+
+TEST(UtilsTest, TestParseProcStatShouldRejectLineWhenFieldsMissing)
+{
+    std::string command;
+    int parentPid = -1;
+    EXPECT_TRUE(ParseProcStat("123 (my cmd) S 456 789", command, parentPid));
+    EXPECT_EQ(command, "my cmd");
+    EXPECT_EQ(parentPid, 456);
+
+    command.clear();
+    parentPid = -1;
+    EXPECT_FALSE(ParseProcStat("123 (cmd)", command, parentPid));
+    EXPECT_FALSE(ParseProcStat("123 (cmd) S", command, parentPid));
+    EXPECT_FALSE(ParseProcStat("123 () S 456", command, parentPid));
+    EXPECT_FALSE(ParseProcStat("no parentheses", command, parentPid));
 }
 
 TEST(UtilsTest, PathHelpers)

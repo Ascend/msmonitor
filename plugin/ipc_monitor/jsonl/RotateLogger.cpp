@@ -22,10 +22,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
-#include <iomanip>
-#include <sstream>
 
 #include "utils.h"
 
@@ -50,15 +50,19 @@ std::string FormatTimeStampMs(uint64_t ms)
     auto time = std::chrono::system_clock::time_point(std::chrono::milliseconds(ms));
     std::time_t timeT = std::chrono::system_clock::to_time_t(time);
     std::tm tm{};
-    std::stringstream ss;
-    if (localtime_r(&timeT, &tm) != nullptr)
+    if (localtime_r(&timeT, &tm) == nullptr)
     {
-        ss << std::put_time(&tm, "%Y%m%d%H%M%S");
-        constexpr int kMilliTimeWidth = 3;
-        constexpr int kMilliTimeDivisor = 1000;
-        ss << std::setw(kMilliTimeWidth) << std::setfill('0') << (ms % kMilliTimeDivisor);
+        return std::string();
     }
-    return ss.str();
+
+    // 使用 C 运行时的 strftime/snprintf：不受进程内多份 libstdc++ 的 locale facet 影响。
+    char buffer[32] = {0};
+    std::strftime(buffer, sizeof(buffer), "%Y%m%d%H%M%S", &tm);
+    constexpr uint64_t kMilliTimeDivisor = 1000;
+    size_t length = std::strlen(buffer);
+    std::snprintf(buffer + length, sizeof(buffer) - length, "%03llu",
+                  static_cast<unsigned long long>(ms % kMilliTimeDivisor));
+    return std::string(buffer);
 }
 
 std::string GetMsmonitorJsonlName(uint64_t ms, const std::string &outputPath)

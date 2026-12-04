@@ -35,10 +35,11 @@
 #include <cctype>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <random>
 #include <sstream>
 #include <unordered_map>
@@ -54,9 +55,12 @@ namespace
 template <typename T>
 std::string IntToHexStr(T number)
 {
-    std::stringstream strStream;
-    strStream << std::hex << number;
-    return strStream.str();
+    // 不使用 std::stringstream：动态库静态链接 libstdc++ 时，stringstream 的数字格式化依赖
+    // locale facet，可能被进程内另一份 libstdc++ 抢占而静默返回空串。snprintf 只依赖 C 运行时，
+    // 输出格式与 std::hex 一致（小写十六进制、无前导零、无 0x 前缀）。
+    char buffer[32] = {0};
+    std::snprintf(buffer, sizeof(buffer), "%llx", static_cast<unsigned long long>(number));
+    return std::string(buffer);
 }
 }  // namespace
 
@@ -84,21 +88,20 @@ std::string getCurrentTimestamp()
 {
     auto now = std::chrono::system_clock::now();
     auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch());
-
-    std::ostringstream oss;
     std::time_t currentTime = std::chrono::system_clock::to_time_t(now);
     std::tm timeInfo;
-    if (localtime_r(&currentTime, &timeInfo) != nullptr)
+    if (localtime_r(&currentTime, &timeInfo) == nullptr)
     {
-        auto milli_time = std::chrono::duration_cast<std::chrono::milliseconds>(micros).count() % 1000;
-        auto micro_time = micros.count() % 1000;
-
-        oss << std::put_time(&timeInfo, "%Y%m%d%H%M%S");
-        constexpr int kMilliTimeWidth = 3;
-        oss << std::setw(kMilliTimeWidth) << std::setfill('0') << milli_time;
+        return std::string();
     }
 
-    return oss.str();
+    // 使用 C 运行时的 strftime/snprintf：不受进程内多份 libstdc++ 的 locale facet 影响。
+    char buffer[32] = {0};
+    std::strftime(buffer, sizeof(buffer), "%Y%m%d%H%M%S", &timeInfo);
+    auto milliTime = std::chrono::duration_cast<std::chrono::milliseconds>(micros).count() % 1000;
+    size_t length = std::strlen(buffer);
+    std::snprintf(buffer + length, sizeof(buffer) - length, "%03lld", static_cast<long long>(milliTime));
+    return std::string(buffer);
 }
 
 uint64_t getCurrentTimestamp64()
@@ -110,12 +113,11 @@ uint64_t getCurrentTimestamp64()
 
 std::string formatErrorCode(SubModule submodule, ErrCode errorCode)
 {
-    std::ostringstream oss;
-    oss << "\n[ERROR] " << getCurrentTimestamp() << " (PID:" << getpid() << ")";
-    oss << "ERR" << std::setw(2) << std::setfill('0') << static_cast<int>(submodule);  // 2: 字段宽度
-    oss << std::setw(3) << std::setfill('0') << static_cast<int>(errorCode);           // 3: 字段宽度
-    oss << " " << submoduleMap[submodule] << " " << errCodeMap[errorCode];
-    return oss.str();
+    char buffer[128] = {0};
+    std::snprintf(buffer, sizeof(buffer), "\n[ERROR] %s (PID:%d)ERR%02d%03d %s %s", getCurrentTimestamp().c_str(),
+                  static_cast<int>(getpid()), static_cast<int>(submodule), static_cast<int>(errorCode),
+                  submoduleMap[submodule].c_str(), errCodeMap[errorCode].c_str());
+    return std::string(buffer);
 };
 
 int32_t GetProcessId()
@@ -136,15 +138,12 @@ bool ParseProcStat(const std::string &line, std::string &command, int &parentPid
     command = line.substr(lparen + 1, rparen - lparen - 1);
 
     std::string afterCmd = line.substr(rparen + 1);
-    std::istringstream iss(afterCmd);
-    std::string state;
-    int ppid;
-    if (!(iss >> state >> ppid))
+    char state[2] = {0};
+    if (std::sscanf(afterCmd.c_str(), " %1s %d", state, &parentPid) != 2)
     {
         LOG(WARNING) << "Failed to parse state/ppid from: " << afterCmd;
         return false;
     }
-    parentPid = ppid;
     return true;
 }
 
@@ -205,34 +204,36 @@ std::string GenerateUuidV4()
     static std::uniform_int_distribution<> dis(0, 15);   // range (0, 15)
     static std::uniform_int_distribution<> dis2(8, 11);  // range (8, 11)
 
-    std::stringstream stringStream;
-    stringStream << std::hex;
+    // 用固定十六进制字符表拼装，避免 stringstream 的 num_put facet 跨 libstdc++ 副本失效。
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string uuid;
+    uuid.reserve(36);
     for (int i = 0; i < 8; i++)
     {  // 8 times
-        stringStream << dis(gen);
+        uuid.push_back(kHexDigits[dis(gen)]);
     }
-    stringStream << "-";
+    uuid.push_back('-');
     for (int j = 0; j < 4; j++)
     {  // 4 times
-        stringStream << dis(gen);
+        uuid.push_back(kHexDigits[dis(gen)]);
     }
-    stringStream << "-4";  // add -4
+    uuid += "-4";  // add -4
     for (int k = 0; k < 3; k++)
     {  // 3 times
-        stringStream << dis(gen);
+        uuid.push_back(kHexDigits[dis(gen)]);
     }
-    stringStream << "-";
-    stringStream << dis2(gen);
+    uuid.push_back('-');
+    uuid.push_back(kHexDigits[dis2(gen)]);
     for (int m = 0; m < 3; m++)
     {  // 3 times
-        stringStream << dis(gen);
+        uuid.push_back(kHexDigits[dis(gen)]);
     }
-    stringStream << "-";
+    uuid.push_back('-');
     for (int n = 0; n < 12; n++)
     {  // 12 times
-        stringStream << dis(gen);
+        uuid.push_back(kHexDigits[dis(gen)]);
     }
-    return stringStream.str();
+    return uuid;
 }
 
 bool Str2Uint32(uint32_t &dest, const std::string &str)
