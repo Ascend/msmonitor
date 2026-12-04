@@ -45,6 +45,7 @@ from .config import (
     ConfigError,
     MonitorConfig,
 )
+from .version import print_version
 
 # 帮助正文的折行宽度：示例命令保持单行，仅描述按此宽度折行
 _HELP_WIDTH = 100
@@ -96,6 +97,17 @@ def _bounded_text(value: str) -> str:
     if len(value) > STRING_MAX_LEN:
         raise argparse.ArgumentTypeError("must not exceed {} characters".format(STRING_MAX_LEN))
     return value
+
+
+class _VersionAction(argparse.Action):
+    """Print the MindStudio banner and build info, then exit."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, **kwargs):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print_version()
+        parser.exit()
 
 
 class UnifiedHelpParser(argparse.ArgumentParser):
@@ -390,6 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         hint="use 'msmonitor start --help' or 'msmonitor collect --help' for details",
     )
+    parser.add_argument("-V", "--version", action=_VersionAction, help="Show version and exit.")
     subparsers = parser.add_subparsers(dest="command", required=True, help="Subcommand to run")
 
     start = subparsers.add_parser(

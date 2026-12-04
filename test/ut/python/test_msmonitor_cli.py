@@ -43,6 +43,7 @@ from msmonitor_cli import main  # noqa: E402
 from msmonitor_cli import collector  # noqa: E402
 from msmonitor_cli import config  # noqa: E402
 from msmonitor_cli import processor  # noqa: E402
+from msmonitor_cli import version  # noqa: E402
 from msmonitor_cli.config import ConfigError, MonitorConfig  # noqa: E402
 
 
@@ -254,6 +255,85 @@ class ParserTest(unittest.TestCase):
         with mock.patch("sys.stderr", new=io.StringIO()):
             with self.assertRaises(SystemExit):
                 main.build_parser().parse_args(["start"])
+
+    def test_version_should_print_banner_and_exit_when_requested(self):
+        # -V 不需要子命令，打印 MindStudio 横幅与构建信息后以 0 退出
+        for flag in ("-V", "--version"):
+            with self.subTest(flag=flag):
+                stream = io.StringIO()
+                with mock.patch("sys.stdout", new=stream):
+                    with self.assertRaises(SystemExit) as raised:
+                        main.build_parser().parse_args([flag])
+                self.assertEqual(raised.exception.code, 0)
+                output = stream.getvalue()
+                self.assertIn("MindStudio", output)
+                self.assertIn("Build Info:", output)
+
+    def test_version_text_should_contain_license_and_repository_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info_path = Path(tmp) / "version.info"
+            info_path.write_text(
+                "[PACKAGE]\n"
+                "Version = 27.0.0\n"
+                "Commit = abc1234\n"
+                "Date = 2026-12-03T00:00:00Z\n"
+                "Repo = https://gitcode.com/Ascend/msmonitor\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(version, "VERSION_INFO_PATH", info_path):
+                text = version.build_version_text()
+        self.assertIn("License: Mulan PSL v2.", text)
+        self.assertIn("Repo : https://gitcode.com/Ascend/msmonitor", text)
+        self.assertIn("msmonitor 27.0.0 (abc1234)", text)
+
+    def test_version_text_should_fall_back_to_installed_metadata_when_missing(self):
+        missing = Path(tempfile.gettempdir()) / "missing-msmonitor-version.info"
+        with (
+            mock.patch.object(version, "VERSION_INFO_PATH", missing),
+            mock.patch.object(version, "_installed_version", return_value="9.9.9"),
+        ):
+            text = version.build_version_text()
+        self.assertIn("msmonitor 9.9.9 (unknown)", text)
+
+    def test_generated_version_info_should_round_trip_when_built(self):
+        # 覆盖真实链路：构建期写入 version.info，运行时读取
+        with tempfile.TemporaryDirectory() as tmp:
+            info_path = version.write_version_info(tmp, "27.0.0", commit="abc1234")
+            with mock.patch.object(version, "VERSION_INFO_PATH", info_path):
+                text = version.build_version_text()
+        self.assertIn("msmonitor 27.0.0 (abc1234)", text)
+        self.assertIn("Repo : https://gitcode.com/Ascend/msmonitor", text)
+        self.assertIn("Build Info:", text)
+
+    def test_version_text_should_fall_back_when_file_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info_path = Path(tmp) / "version.info"
+            info_path.write_bytes(b"[PACKAGE]\nVersion = \xff\xfe\n")
+            with (
+                mock.patch.object(version, "VERSION_INFO_PATH", info_path),
+                mock.patch.object(version, "_installed_version", return_value="9.9.9"),
+            ):
+                text = version.build_version_text()
+        self.assertIn("msmonitor 9.9.9 (unknown)", text)
+
+    def test_version_text_should_tolerate_percent_sign_when_built(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info_path = Path(tmp) / "version.info"
+            info_path.write_text("[PACKAGE]\nVersion = 27.0.0\nCommit = 100%build\n", encoding="utf-8")
+            with mock.patch.object(version, "VERSION_INFO_PATH", info_path):
+                text = version.build_version_text()
+        self.assertIn("msmonitor 27.0.0 (100%build)", text)
+
+    def test_version_text_should_fall_back_when_version_field_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info_path = Path(tmp) / "version.info"
+            info_path.write_text("[PACKAGE]\nCommit = abc1234\n", encoding="utf-8")
+            with (
+                mock.patch.object(version, "VERSION_INFO_PATH", info_path),
+                mock.patch.object(version, "_installed_version", return_value="9.9.9"),
+            ):
+                text = version.build_version_text()
+        self.assertIn("msmonitor 9.9.9 (abc1234)", text)
 
     def test_collect_start_should_reject_when_not_started(self):
         # 未落盘 start 配置时，在拉起 collector 之前就应报错
