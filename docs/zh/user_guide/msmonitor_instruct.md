@@ -135,6 +135,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | `collect stop` | 可选 | 下发停止配置，collector 保持运行，详细介绍请参见[停止采集](#停止采集)。 |
 | `stop` | 可选 | 停止 processor 与 collector，详细介绍请参见[停止服务](#停止服务)。 |
 | `-h, --help` | 可选 | 获取 `msmonitor` 命令的使用帮助。 |
+| `-V, --version` | 可选 | 显示 MindStudio 横幅、msmonitor 版本、构建时间与源码仓库信息。 |
 
 ### 启动服务
 

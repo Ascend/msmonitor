@@ -23,6 +23,30 @@ from setuptools import setup, Extension, find_namespace_packages
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 
+from msmonitor_cli.version import write_version_info
+
+
+DEFAULT_VERSION = '27.0.0'
+SETUP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _git_commit():
+    try:
+        git_path = shutil.which('git')
+        if git_path is None:
+            return ''
+        return (
+            subprocess.check_output(  # nosec B603
+                [git_path, 'rev-parse', '--short=7', 'HEAD'],
+                cwd=SETUP_DIR,
+                stderr=subprocess.DEVNULL,
+            )
+            .decode('utf-8', errors='replace')
+            .strip()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return ''
+
 
 class CMakeExtension(Extension):
     def __init__(self, name, sourcedir=""):
@@ -60,6 +84,7 @@ class CMakeBuild(build_ext):
 class CustomBuildPy(build_py):
     def run(self):
         super().run()
+        write_version_info(self.build_lib, _version, commit=_git_commit())
 
         source_dir = os.path.join(os.path.dirname(__file__), 'IPCMonitor')
         target_dir = os.path.join(self.build_lib, 'msmonitor')
@@ -68,9 +93,11 @@ class CustomBuildPy(build_py):
         shutil.copytree(source_dir, target_dir, dirs_exist_ok=True)
 
 
+_version = os.getenv('WHL_VERSION', '').strip() or DEFAULT_VERSION
+
 setup(
     name="mindstudio_monitor",
-    version=os.getenv("WHL_VERSION", "26.0.0"),
+    version=_version,
     description="mindstudio monitor",
     packages=find_namespace_packages(include=["IPCMonitor*", "msmonitor_cli*"]),
     include_package_data=True,
