@@ -1,17 +1,13 @@
 /*
- * Copyright (C) 2025-2025. Huawei Technologies Co., Ltd. All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2025 Huawei Technologies Co.,Ltd.
+ * MindStudio is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
  */
 #ifndef IPC_MONITOR_DB_PROCESS_MANAGER_H
 #define IPC_MONITOR_DB_PROCESS_MANAGER_H
@@ -19,34 +15,41 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_set>
+
 #include "MsptiDataProcessBase.h"
 #include "db/DBInfo.h"
 
-namespace dynolog_npu {
-namespace ipc_monitor {
-namespace db {
+namespace dynolog_npu
+{
+namespace ipc_monitor
+{
+namespace db
+{
 // STRING_IDS: id, value
 using StringIdFormat = std::vector<std::tuple<uint64_t, std::string>>;
 // CANN_API: startNs, endNs, type, globalTid, connectionId, name
 using APIFormat = std::vector<std::tuple<uint64_t, uint64_t, uint16_t, uint64_t, uint64_t, uint64_t>>;
 // COMMUNICATION_OP: opName, startNs, endNs, connectionId, groupName,
 //      opId, relay, retry, dataType, algType, count, opType, deviceId
-using CommunicationOpFormat = std::vector<std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-        uint32_t, int32_t, int32_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t>>;
+using CommunicationOpFormat =
+    std::vector<std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, int32_t, int32_t, uint16_t,
+                           uint64_t, uint64_t, uint64_t, uint32_t>>;
 // COMPUTE_TASK_INFO: name, globalTaskId, blockNum, mixBlockNum, taskType, opType, inputFormats, inputDataTypes,
 //      inputShapes, outputFormats, outputDataTypes, outputShapes, attrInfo, opState, hf32Eligible
-using ComputeTaskInfoFormat = std::vector<std::tuple<uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t,
-        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t>>;
+using ComputeTaskInfoFormat =
+    std::vector<std::tuple<uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                           uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t>>;
 // TASK: startNs, endNs, deviceId, connectionId, globalTaskId,
 //      globalPid, taskType, contextId, streamId, taskId, modelId
-using TaskFormat = std::vector<std::tuple<uint64_t, uint64_t, uint32_t, int64_t, uint64_t,
-        uint32_t, uint64_t, uint32_t, int32_t, uint32_t, uint32_t>>;
+using TaskFormat = std::vector<std::tuple<uint64_t, uint64_t, uint32_t, int64_t, uint64_t, uint32_t, uint64_t, uint32_t,
+                                          int32_t, uint32_t, uint32_t>>;
 // MSTX: startNs, endNs, eventType, rangeId, category,
 //      message, globalTid, endGlobalTid, domainId, connectionId
-using MstxFormat = std::vector<std::tuple<uint64_t, uint64_t, uint16_t, uint32_t, uint32_t,
-        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t>>;
+using MstxFormat = std::vector<
+    std::tuple<uint64_t, uint64_t, uint16_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t>>;
 
-struct MstxHostData {
+struct MstxHostData
+{
     uint64_t connectionId;
     uint64_t timestamp;
     uint64_t globalTid;
@@ -54,16 +57,17 @@ struct MstxHostData {
     uint64_t message;
 };
 
-struct MstxDeviceData {
+struct MstxDeviceData
+{
     uint64_t connectionId;
     uint64_t timestamp;
     uint64_t globalTaskId;
 };
 
-class DBProcessManager : public MsptiDataProcessBase {
-public:
-    DBProcessManager(std::string savePath)
-        : MsptiDataProcessBase("DBProcessManager"), savePath_(std::move(savePath)) {}
+class DBProcessManager : public MsptiDataProcessBase
+{
+   public:
+    DBProcessManager(std::string savePath) : MsptiDataProcessBase("DBProcessManager"), savePath_(std::move(savePath)) {}
     ~DBProcessManager() = default;
     ErrCode ConsumeMsptiData(msptiActivity *record) override;
     void SetReportInterval(uint32_t interval) override;
@@ -71,7 +75,7 @@ public:
     void ExecuteTask() override;
     void RunPostTask() override;
 
-private:
+   private:
     void ProcessApiData(msptiActivityApi *record, const uint16_t apiLevel);
     void ProcessCommunicationData(msptiActivityCommunication *record);
     void ProcessKernelData(msptiActivityKernel *record);
@@ -85,10 +89,10 @@ private:
     bool SaveRankDeviceData();
     bool SaveNpuInfoData();
     std::string ConstructCommOpName(const std::string &opName, const std::string &groupName);
-    template<typename... Args>
+    template <typename... Args>
     bool SaveIncDataToDB(const std::vector<std::tuple<Args...>> &data, const std::string &tableName);
 
-private:
+   private:
     uint64_t sessionStartTime_{0};
     std::string savePath_;
     std::mutex dbMutex_;
@@ -116,37 +120,43 @@ private:
     MstxFormat mstxData_;
 };
 
-template<typename... Args>
+template <typename... Args>
 bool InsertDataToDB(const std::vector<std::tuple<Args...>> &data, const std::string &tableName, DBInfo &msMonitorDB)
 {
     LOG(INFO) << "InsertDataToDB tableName: " << tableName;
-    if (data.empty()) {
+    if (data.empty())
+    {
         LOG(WARNING) << tableName << " is empty";
         return true;
     }
-    if (msMonitorDB.dbRunner == nullptr) {
+    if (msMonitorDB.dbRunner == nullptr)
+    {
         LOG(ERROR) << "msMonitorDB dbRunner is null";
         return false;
     }
-    if (msMonitorDB.database == nullptr) {
+    if (msMonitorDB.database == nullptr)
+    {
         LOG(ERROR) << "msMonitorDB database is null";
         return false;
     }
-    if (!msMonitorDB.dbRunner->CreateTable(tableName, msMonitorDB.database->GetTableCols(tableName))) {
+    if (!msMonitorDB.dbRunner->CreateTable(tableName, msMonitorDB.database->GetTableCols(tableName)))
+    {
         LOG(ERROR) << "msMonitorDB " << tableName << " CreateTable failed";
         return false;
     }
-    if (!msMonitorDB.dbRunner->InsertData(tableName, data)) {
+    if (!msMonitorDB.dbRunner->InsertData(tableName, data))
+    {
         LOG(ERROR) << "msMonitorDB " << tableName << " InsertData failed";
         return false;
     }
     return true;
 }
 
-template<typename... Args>
+template <typename... Args>
 bool DBProcessManager::SaveIncDataToDB(const std::vector<std::tuple<Args...>> &data, const std::string &tableName)
 {
-    if (data.empty()) {
+    if (data.empty())
+    {
         LOG(WARNING) << tableName << " is empty";
         return true;
     }
@@ -154,7 +164,7 @@ bool DBProcessManager::SaveIncDataToDB(const std::vector<std::tuple<Args...>> &d
     hasSavedData_ = hasSavedData_ || ret;
     return ret;
 }
-} // namespace db
-} // namespace ipc_monitor
-} // namespace dynolog_npu
-#endif // IPC_MONITOR_DB_PROCESS_MANAGER_H
+}  // namespace db
+}  // namespace ipc_monitor
+}  // namespace dynolog_npu
+#endif  // IPC_MONITOR_DB_PROCESS_MANAGER_H

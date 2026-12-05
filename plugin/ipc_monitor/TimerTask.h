@@ -1,43 +1,43 @@
 /*
- * Copyright (C) 2025-2025. Huawei Technologies Co., Ltd. All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright (c) 2025 Huawei Technologies Co.,Ltd.
+ * MindStudio is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
  */
 #ifndef TIMER_TASK_H
 #define TIMER_TASK_H
 
-#include <thread>
-#include <chrono>
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
 #include <glog/logging.h>
 
-namespace dynolog_npu {
-namespace ipc_monitor {
-class TimerTask {
-public:
-    TimerTask(const std::string& name, int interval)
-        : interval(interval), name(name), manual_trigger(false), running(false) {}
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
-    virtual ~TimerTask()
+namespace dynolog_npu
+{
+namespace ipc_monitor
+{
+class TimerTask
+{
+   public:
+    TimerTask(const std::string& name, int interval)
+        : interval(interval), name(name), manual_trigger(false), running(false)
     {
-        Stop();
     }
+
+    virtual ~TimerTask() { Stop(); }
 
     void Run()
     {
-        if (running) {
+        if (running)
+        {
             LOG(ERROR) << name << " Timer task is already running.";
             return;
         }
@@ -49,7 +49,8 @@ public:
     {
         std::unique_lock<std::mutex> lock(cv_mutex);
         manual_trigger = true;
-        if (running.load()) {
+        if (running.load())
+        {
             cv.notify_one();
         }
     }
@@ -57,47 +58,54 @@ public:
     // 停止定时任务
     void Stop()
     {
-        if (!running) {
+        if (!running)
+        {
             LOG(WARNING) << name << " Timer task is not running.";
             return;
         }
 
         running = false;
         cv.notify_one();
-        if (taskThread.joinable()) {
+        if (taskThread.joinable())
+        {
             taskThread.join();
         }
     }
 
-    void SetInterval(int intervalTimes)
-    {
-        interval.store(intervalTimes);
-    }
+    void SetInterval(int intervalTimes) { interval.store(intervalTimes); }
 
     virtual void RunPreTask() {};
     virtual void RunPostTask() {};
     virtual void ExecuteTask() = 0;
     bool IsRunning() { return running.load(); }
-private:
+
+   private:
     // 定时任务线程函数
     void TaskRun()
     {
         LOG(INFO) << name << " Timer task started.";
         RunPreTask();
-        while (running) {
+        while (running)
+        {
             std::unique_lock<std::mutex> lock(cv_mutex);
-            if (interval.load()) {
-                cv.wait_for(lock, std::chrono::seconds(interval.load()), [&] {return manual_trigger || !running;});
-            } else {
-                cv.wait(lock, [&] {return manual_trigger || !running;});
+            if (interval.load())
+            {
+                cv.wait_for(lock, std::chrono::seconds(interval.load()), [&] { return manual_trigger || !running; });
             }
-            if (!running) {
+            else
+            {
+                cv.wait(lock, [&] { return manual_trigger || !running; });
+            }
+            if (!running)
+            {
                 break;
             }
-            if (manual_trigger) {
+            if (manual_trigger)
+            {
                 manual_trigger = false;
             }
-            if (running) {
+            if (running)
+            {
                 ExecuteTask();
             }
         }
@@ -113,6 +121,6 @@ private:
     std::atomic<bool> running;
     std::thread taskThread;
 };
-} // namespace ipc_monitor
-} // namespace dynolog_npu
-#endif // TIMER_TASK_H
+}  // namespace ipc_monitor
+}  // namespace dynolog_npu
+#endif  // TIMER_TASK_H
