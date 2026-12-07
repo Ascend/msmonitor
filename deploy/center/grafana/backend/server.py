@@ -91,8 +91,9 @@ def operator_rank_request(summary, path, arg, scope, start, end, history):
         return summary.operator_ranks.search(
             scope, start, end, step, mode, view, arg("framework", None), arg("q").strip(), limit, history
         )
+    ranges = rank_intervals(arg("ranks"))
     if path == "operator-rank-options":
-        return summary.operator_ranks.options(scope, start, end, step, view, history)
+        return summary.operator_ranks.options(scope, start, end, step, view, ranges, history)
     ops = selected_operators(arg("operators", "{}"))
     field = arg("sort", "rank")
     sort = None if field == "rank" else tuple(field.split(":", 1))
@@ -105,7 +106,7 @@ def operator_rank_request(summary, path, arg, scope, start, end, history):
         end,
         step,
         view,
-        rank_intervals(arg("ranks")),
+        ranges,
         ops,
         sort,
         descending,

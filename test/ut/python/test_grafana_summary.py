@@ -675,6 +675,23 @@ class OperatorDomainTrendTest(unittest.TestCase):
         self.summary.group_history.assert_not_called()
         self.prom.vector.assert_not_called()
 
+    def test_day_trend_limits_hourly_reads_for_ten_thousand_ranks(self):
+        self.prom.labels.return_value = [str(rank) for rank in range(10000)]
+        self.prom.labels.side_effect = None
+        reads = 0
+
+        def matrix(*_):
+            nonlocal reads
+            reads += 1
+            return []
+
+        self.prom.windows.side_effect = partial(Prometheus.windows, self.prom)
+        self.prom.rows.side_effect = matrix
+        params = dict(self.base, selections=["[{}]"], operators=['["AllReduce"]'], to=[str(DAY)])
+        self.assertEqual(dispatch(self.summary, "operator-trends", params)["rows"], [])
+        self.assertLessEqual(reads, 3800)
+        self.assertGreater(reads, 0)
+
     def test_empty_domain_reads_no_operator_samples(self):
         params = dict(self.base, selections=['[{"group":"absent"}]'])
         self.assertEqual(dispatch(self.summary, "operator-trends", params), {"unit": "ms", "rows": []})
@@ -803,24 +820,32 @@ class OperatorRankComparisonTest(unittest.TestCase):
         self.assertEqual(r, {"items": [{"id": "64"}], "more": True})
         self.assertEqual(self.query("group-search", list="ranks", selections='[{"group":"absent"}]')["items"], [])
 
-    def test_chart_type_options_read_two_bounded_indexes_and_keep_empty_domains_empty(self):
-        self.prom.labels.side_effect = lambda metric, name, filters, *_: [filters["operator_kind"] + "Op"]
-        small = self.query("operator-rank-options", selections='[{"group":"group_32"}]')
-        self.assertEqual(small["candidate_scope"], "members")
-        self.assertEqual(small["operators"]["Communication"], ["CommunicationOp"])
-        self.assertEqual(len(self.prom.labels.call_args_list), 2)
-        self.assertEqual(self.prom.labels.call_args.args[2]["rank=~"], "0*(64|65)")
-        self.prom.labels.reset_mock()
-        none = self.query("operator-rank-options", selections='[{"group":"absent"}]')
-        self.assertEqual(none, {"operators": {"Kernel": [], "Communication": []}, "candidate_scope": "members"})
-        self.prom.labels.assert_not_called()
-        with patch.object(
-            self.summary.operator_ranks, "group_index", return_value=({}, {"dp": set(range(100000))}, {})
-        ):
-            huge = self.query("operator-rank-options", selections='[{"framework":"dp"}]')
-        self.assertEqual(huge["candidate_scope"], "job")
-        self.assertEqual(self.prom.labels.call_count, 2)
-        self.assertEqual(self.prom.labels.call_args.args[2]["rank=~"], "[0-9]+")
+    def test_type_options_only_include_reported_step_and_selected_members(self):
+        def samples(metrics, filters, left, right):
+            if filters["operator_kind"] != "Kernel":
+                return []
+            rows = []
+            for rank, stamp, step, name in [
+                (0, 10, 7, "MatMulV2"),
+                (0, 12, 8, "Current"),
+                (0, 60, 8, "AfterLeaving"),
+                (1, 12, 8, "OtherRank"),
+            ]:
+                if rank not in OperatorDomainTrendTest.batch(filters):
+                    continue
+                labels = {"rank": str(rank), "operator_kind": "Kernel", "operator_type": name}
+                rows.extend([(OP_STEP, labels, stamp, step), (OP_TOTAL, labels, stamp, 0.0)])
+            return rows
+
+        self.prom.rows.side_effect = samples
+        args = {"selections": '[{"framework":"dp"}]', "ranks": "0"}
+        options = self.query("operator-rank-options", **args)["operators"]
+        self.assertEqual(options, {"Kernel": ["Current"], "Communication": []})
+        self.assertEqual(self.query("operator-rank-options", step=7, **args)["operators"]["Kernel"], ["MatMulV2"])
+        self.assertEqual(self.query("operator-rank-options", ranks="1")["operators"]["Kernel"], ["OtherRank"])
+        self.assertEqual(
+            self.query("operator-rank-options", selections='[{"group":"absent"}]')["operators"]["Kernel"], []
+        )
 
     def test_member_transitions_cache_is_reused_across_sort_operator_or_rank_selection(self):
         from l2 import selection_plan

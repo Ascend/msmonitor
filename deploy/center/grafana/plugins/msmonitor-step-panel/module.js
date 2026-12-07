@@ -866,8 +866,9 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
     const [page, setPage] = React.useState(1);
     const [zoom, setZoom] = React.useState(null);
     const selections = JSON.stringify([group ? { group: group.value } : framework ? { framework: framework.value } : {}]);
-    const types = useRemote('operator-rank-options', scope, { selections });
-    const options = types.data?.operators;
+    const members = rankIntervals(ranks.map((r) => r.value), zoom);
+    const types = useRemote('operator-rank-options', scope, { selections, ranks: members }, !zoom || members !== '');
+    const options = types.step === scope.step ? types.data?.operators : undefined;
     const kernel = useOperatorNames(options?.Kernel ?? [], 'MatMulV2');
     const comm = useOperatorNames(options?.Communication ?? [], 'hcom_allReduce_');
     const operators = { Kernel: kernel.selected, Communication: comm.selected };
@@ -875,7 +876,6 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
       key: kind + ':' + name, kind, name, label: (kind === 'Kernel' ? '计算 · ' : '通信 · ') + name,
     }))).map((s, i) => ({ ...s, color: i < PALETTE.length ? PALETTE[i] : 'hsl(' + (i * 137.5 % 360) + ', 62%, 52%)' }));
     const activeSort = series.some((s) => s.key === sort) ? sort : 'rank';
-    const members = rankIntervals(ranks.map((r) => r.value), zoom);
     const query = useRemote('operator-ranks', scope, { selections, ranks: members, operators: JSON.stringify(operators),
       sort: activeSort, order, page, page_size: RANK_PAGE_SIZE }, series.length > 0 && (!zoom || members !== ''));
     const resetPage = () => { setPage(1); setZoom(null); };
@@ -892,8 +892,6 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         h(ComparisonPicker, { scope, list: 'ranks', selection: selections, label: 'Rank 子集', placeholder: '全部成员，可输入 1,3-7',
           value: ranks, change: (next) => { setRanks(next); resetPage(); } }),
         pickNames('计算算子类型', kernel), pickNames('通信算子类型', comm)),
-      (group || framework) && types.data?.candidate_scope === 'job' && h('span', { className: 'msm-muted' },
-        '算子候选来自整个作业，柱值按所选通信域统计。'),
       h(State, { query: types }, () => series.length
         ? h(State, { query }, (data) => h(RankBars, { data, series, sort: activeSort, order, setSort: changeSort,
           setOrder: changeOrder, setPage, zoom, setZoom: (next) => { setZoom(next); setPage(1); } }))

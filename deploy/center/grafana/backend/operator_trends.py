@@ -63,7 +63,7 @@ def trend_filters(scope, kind, operators):
     filters = {**scope, "operator_scope": "stream", "operator_kind": kind}
     if len(operators) == 1:
         filters["operator_type"] = operators[0]
-    else:
+    elif operators:
         filters["operator_type=~"] = "|".join(map(escape, operators))
     return filters
 
@@ -132,7 +132,9 @@ class DomainOperatorTrends:
     def trends(self, scope, start, end, defaults, changes, candidates, view_count, kind, operators):
         filters = trend_filters(scope, kind, operators)
         result = {}
-        for batch in operator_batches(candidates, start, end, len(operators) * view_count):
+        # Size each read for the hourly slice; keep retries across slices in the same rank batch.
+        window_end = min(end, start + HOUR - 1)
+        for batch in operator_batches(candidates, start, window_end, len(operators) * view_count):
             active = {rank: (*defaults, *changes.get(rank, ())) for rank in batch}
             matchers = {**filters, **rank_match(batch)}
             windows = self.prom.windows([OP_STEP, OP_TOTAL], matchers, start, end, width=HOUR)
