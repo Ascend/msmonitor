@@ -397,7 +397,7 @@ class JobStatusTest(unittest.TestCase):
             labels = {"job_name": "train", "rank": rank}
             samples.extend([(STEP, labels, stamp, 4.0), (DURATION, labels, stamp, duration)])
         prom.windows.side_effect = lambda _, labels, *args, **kwargs: [samples] if "rank!=" in labels else []
-        samples.append((STEP, {"job_name": "train", "rank": "1"}, 93, 120))
+        samples.append((STEP, {"job_name": "train", "rank": "1"}, 93, 120.0))
         summary = Summary(prom)
         result = dispatch(summary, "overview", {"job": ["train"], "from": ["90"], "to": ["130"]})
         row = result["rows"][0]
