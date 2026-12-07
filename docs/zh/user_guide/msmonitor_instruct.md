@@ -84,12 +84,11 @@ msmonitor start --output-dir /data/msmonitor/job-42 --job-id job-42 \
 
 中心使用私有 CA 时，启动命令需加上 `--ca-file /path/to/ca.pem`。如只需要一种输出，可指定 `--monitor-target trace` 或 `--monitor-target metric`。
 
-然后运行训练脚本。以下示例展示训练进程启动前的环境配置。请按实际安装位置调整 MSPTI 路径，并用作业已有的启动命令替换最后一行。
+然后运行训练脚本。以下示例展示训练进程启动前的环境配置，并用作业已有的启动命令替换最后一行。
 
 ```bash
 #!/usr/bin/env bash
 export MSMONITOR_USE_DAEMON=1
-export LD_PRELOAD="/usr/local/Ascend/cann/lib64/libmspti.so${LD_PRELOAD:+:${LD_PRELOAD}}"
 
 torchrun ... train.py ...
 ```

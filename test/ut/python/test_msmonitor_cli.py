@@ -624,8 +624,7 @@ class ProcessorMainTest(unittest.TestCase):
         self.assertTrue(doc["enable_metric"])
 
     def _run_main(self, fake_ipc, argv=None):
-        fake_pkg = SimpleNamespace(ipcmonitor_C_module=fake_ipc)
-        with mock.patch.dict(sys.modules, {"IPCMonitor": fake_pkg}):
+        with mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": fake_ipc}):
             with (
                 mock.patch("sys.stdout", new_callable=io.StringIO),
                 mock.patch("sys.stderr", new_callable=io.StringIO),
