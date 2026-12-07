@@ -28,16 +28,12 @@ def selector(metrics, labels):
         matchers["__name__"] = metrics[0]
     else:
         matchers["__name__=~"] = "|".join(metrics)
-    return (
-        "{"
-        + ",".join(
-            f'{name}={json.dumps(value, ensure_ascii=False)}'
-            if not name.endswith(("=~", "!="))
-            else f'{name}{json.dumps(value, ensure_ascii=False)}'
-            for name, value in matchers.items()
-        )
-        + "}"
-    )
+    parts = []
+    for name, value in matchers.items():
+        if not name.endswith(("=~", "!=")):
+            name += "="
+        parts.append(f"{name}{json.dumps(value, ensure_ascii=False)}")
+    return "{" + ",".join(parts) + "}"
 
 
 class PrometheusError(Exception):
@@ -79,25 +75,26 @@ class Prometheus:
         return self.request("query", {"query": expression, "time": end / 1000})["result"]
 
     def rows(self, metrics, labels, start, end):
+        for row in self.matrix(metrics, labels, start, end):
+            series = dict(row["metric"])
+            metric = series.pop("__name__")
+            for timestamp, value in row["values"]:
+                number = float(value)
+                if math.isfinite(number):
+                    yield metric, series, round(timestamp * 1000), number
+
+    def matrix(self, metrics, labels, start, end):
         if end < start or not metrics:
             return
         expression = selector(metrics, labels) + f"[{end - start + 1}ms]"
         try:
-            rows = self.vector(expression, end)
+            yield from self.vector(expression, end)
         except PrometheusError as error:
             if end - start < 1000 or "too many samples" not in str(error):
                 raise
             middle = (start + end) // 2
-            yield from self.rows(metrics, labels, start, middle)
-            yield from self.rows(metrics, labels, middle + 1, end)
-            return
-        for row in rows:
-            labels = dict(row["metric"])
-            metric = labels.pop("__name__")
-            for timestamp, value in row["values"]:
-                number = float(value)
-                if math.isfinite(number):
-                    yield metric, labels, round(timestamp * 1000), number
+            yield from self.matrix(metrics, labels, start, middle)
+            yield from self.matrix(metrics, labels, middle + 1, end)
 
     def windows(self, metrics, labels, start, end, width=HOUR):
         for since in range(start, end + 1, width):

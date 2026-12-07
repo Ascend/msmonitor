@@ -10,25 +10,25 @@
 
 """Step-based aggregations shared by the three dashboards."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from functools import lru_cache
 from math import floor
 from re import escape
-from statistics import median
 from threading import Lock
 from time import time
 
+from l2 import DURATION, STEP, L2Queries, ResultCache, numeric_ranks, rank_match
+from l2_ranks import CoverageRanks
+from operator_ranks import OperatorRanks
+from operator_trends import OP_STEP, DomainOperatorTrends, newer, rank_id, step_id
 from prometheus import DAY, HOUR, PREFIX, selector
 
-STEP = PREFIX + "step_index"
-DURATION = PREFIX + "iteration_duration_seconds"
+STEP_END = PREFIX + "step_end_timestamp_seconds"
+NODE_HEARTBEAT = PREFIX + "process_heartbeat"
+RANK_HEARTBEAT = PREFIX + "rank_heartbeat"
+HEARTBEAT_TIMEOUT_SECONDS = 60
 VALID = PREFIX + "step_summary_valid"
 GROUP = PREFIX + "comm_group_member"
-COVERAGE = PREFIX + "activity_coverage_ratio"
-RANGE_SUM = PREFIX + "range_time_sum_seconds"
-RANGE_CALLS = PREFIX + "range_calls"
-OP_STEP = PREFIX + "operator_step_id"
-OP_TOTAL = PREFIX + "operator_duration_total_seconds"
 OP_CALLS = PREFIX + "operator_calls"
 CLUSTER = PREFIX + "operator_cluster_"
 CLUSTER_FIELDS = {
@@ -38,45 +38,6 @@ CLUSTER_FIELDS = {
     "p50_seconds": "p50",
     "p99_seconds": "p99",
 }
-DOMAIN_TYPES = {"dp", "pp", "tp"}
-OPERATOR_KINDS = ("Kernel", "Communication")
-
-
-def rank_id(labels):
-    rank = labels.get("rank", "")
-    return int(rank) if rank.isascii() and rank.isdecimal() else None
-
-
-def operator_samples(operators, operator):
-    for identity, (_, duration) in operators.items():
-        labels = dict(identity)
-        if not operator or labels.get("operator_type") == operator:
-            yield labels, duration
-
-
-def rank_totals(samples):
-    totals = Counter()
-    for labels, duration in samples:
-        totals[rank_id(labels)] += duration
-    return totals
-
-
-def step_id(value):
-    return int(value) if value >= 0 and value.is_integer() else None
-
-
-def aligned_operator_durations(rows):
-    steps = {
-        (frozenset(labels.items()), stamp): step
-        for metric, labels, stamp, value in rows
-        if metric == OP_STEP and (step := step_id(float(value))) is not None
-    }
-    for metric, labels, stamp, value in rows:
-        if metric != OP_TOTAL or value < 0 or rank_id(labels) is None:
-            continue
-        step = steps.get((frozenset(labels.items()), stamp))
-        if step is not None:
-            yield step, labels, stamp, value * 1000
 
 
 def step_keys(rows):
@@ -97,18 +58,8 @@ def durations(rows, keys):
             yield keys[key], rank, stamp, value * 1000
 
 
-def newer(mapping, key, stamp, value):
-    if key not in mapping or stamp >= mapping[key][0]:
-        mapping[key] = stamp, value
-
-
 def fresh_bucket():
-    return {"count": 0, "_sum": 0.0, "fast": None, "slow": None, "_from": None, "_to": None}
-
-
-def observe_stamp(bucket, stamp):
-    bucket["_from"] = stamp if bucket["_from"] is None else min(bucket["_from"], stamp)
-    bucket["_to"] = stamp if bucket["_to"] is None else max(bucket["_to"], stamp)
+    return {"count": 0, "_sum": 0.0, "fast": None, "slow": None}
 
 
 def add_rank(bucket, rank, duration):
@@ -147,31 +98,14 @@ def summarize_reporting(bucket, expected, received, wait_seconds, now):
     }
 
 
-def comparable_baselines(rows):
-    """Use each peer domain once and exclude the domain under evaluation."""
-    cohorts = defaultdict(list)
-    for row in rows:
-        if row["cohort"] is not None:
-            cohorts[row["cohort"]].append((row["median"], row["group"]))
-    result = {}
-    for values in cohorts.values():
-        values.sort()
-        remaining = len(values) - 1
-        if not remaining:
-            continue
-
-        lower = (remaining - 1) // 2
-        upper = remaining // 2
-        for removed, (_, group) in enumerate(values):
-            low_value = values[lower + (lower >= removed)][0]
-            high_value = values[upper + (upper >= removed)][0]
-            result[group] = (low_value + high_value) / 2
-    return result
-
-
 class Summary:
     def __init__(self, prom, expected_metric="", received_metric="", state_metric="", wait_seconds=None):
         self.prom = prom
+        self.l2_queries = L2Queries(prom)
+        self.coverage_ranks = CoverageRanks(prom)
+        self.domain_trends = DomainOperatorTrends(prom)
+        self.operator_ranks = OperatorRanks(prom, self.coverage_ranks)
+        self.rank_lookup = ResultCache(128)
         self.expected_metric = expected_metric
         self.received_metric = received_metric
         self.state_metric = state_metric
@@ -180,13 +114,13 @@ class Summary:
 
     def partitions(self, scope, start, end):
         ranks = self.prom.labels(STEP, "rank", scope, start, end)
-        concrete = sorted({int(rank) for rank in ranks if rank.isascii() and rank.isdecimal()})
+        concrete = sorted(numeric_ranks(ranks))
         if len(concrete) <= 2048:
             yield {**scope, "rank!=": "all"}
             return
         for index in range(0, len(concrete), 2048):
             batch = concrete[index : index + 2048]
-            yield {**scope, "rank=~": "0*(" + "|".join(map(str, batch)) + ")"}
+            yield {**scope, **rank_match(batch)}
 
     @lru_cache(maxsize=24)
     def _overview(self, scope_key, start, end, version):
@@ -201,8 +135,9 @@ class Summary:
             by_step = defaultdict(dict)
             for rows in self.prom.windows(rank_metrics, partition, start, end):
                 keys = step_keys(rows)
-                for (_, stamp), step in keys.items():
-                    observe_stamp(buckets[step], stamp)
+                for (rank, stamp), step in keys.items():
+                    if rank is not None and rank.isascii() and rank.isdecimal():
+                        newer(by_step[step], int(rank), stamp, None)
                 for step, rank, stamp, duration in durations(rows, keys):
                     newer(by_step[step], rank, stamp, duration)
                 for metric, labels, stamp, value in rows:
@@ -211,16 +146,17 @@ class Summary:
                         step = keys[key]
                         received[step] = min(value, received.get(step, value))
             for step, ranks in by_step.items():
+                bucket = buckets[step]
                 for rank, (_, duration) in ranks.items():
-                    add_rank(buckets[step], rank, duration)
+                    if duration is not None:
+                        add_rank(bucket, rank, duration)
 
         extras = [metric for metric in (self.expected_metric, self.received_metric) if metric]
         matchers = {**scope, "rank=~": "all|"}
         for rows in self.prom.windows([STEP, *extras], matchers, start, end, width=12 * HOUR):
             keys = {stamp: step for (_, stamp), step in step_keys(rows).items()}
-            for stamp, step in keys.items():
-                if step not in buckets:
-                    observe_stamp(buckets[step], stamp)
+            for step in set(keys.values()) - buckets.keys():
+                buckets[step] = fresh_bucket()
             for metric, labels, stamp, value in rows:
                 if metric == STEP:
                     continue
@@ -229,7 +165,7 @@ class Summary:
                 if step is None:
                     continue
                 if step not in buckets:
-                    observe_stamp(buckets[step], stamp)
+                    buckets[step] = fresh_bucket()
                 if metric == self.expected_metric and value >= 0 and value.is_integer():
                     newer(expected, step, stamp, int(value))
                 elif metric == self.received_metric and value > 0:
@@ -256,7 +192,23 @@ class Summary:
 
     def recent(self, scope):
         now = round(time() * 1000)
-        data = {"received": None, "state": None}
+        data = {"received": None, "source": None, "step": None, "state": None}
+        ranks = {**scope, "rank=~": "[0-9]+"}
+        # The largest step ID can belong to an older execution of the same job.
+        # Select the rank with the newest step timestamp, then read its matching index.
+        series = selector([STEP_END], ranks)
+        for window in ("5m", "7d"):
+            latest = self.prom.vector(f"topk(1, last_over_time({series}[{window}]))", now)
+            if latest:
+                row = latest[0]
+                seconds = float(row["value"][1])
+                if 0 < seconds <= now / 1000:
+                    data.update(received=seconds, source="step")
+                    identity = {**scope, **{k: v for k, v in row["metric"].items() if k != "__name__"}}
+                    indices = self.prom.vector(f"last_over_time({selector([STEP], identity)}[{window}])", now)
+                    if indices:
+                        data["step"] = step_id(float(indices[0]["value"][1]))
+                break
         for metric, field in ((self.received_metric, "received"), (self.state_metric, "state")):
             if not metric:
                 continue
@@ -264,11 +216,63 @@ class Summary:
             rows = self.prom.vector(expression, now)
             if rows:
                 value = float(rows[0]["value"][1])
-                if field == "received" and 0 < value <= now / 1000:
-                    data[field] = value
+                if field == "received" and 0 < value <= now / 1000 and value >= (data["received"] or 0):
+                    data.update(received=value, source="receiver")
                 if field == "state":
                     data[field] = {0: "已结束", 1: "运行中", 2: "失败"}.get(value)
         return data
+
+    def nodes(self, scope):
+        now = time()
+        result = {"asOf": now, "timeoutSeconds": HEARTBEAT_TIMEOUT_SECONDS, "nodes": []}
+        at = int(now * 1000)
+        beats = self.prom.vector(f"last_over_time({selector([NODE_HEARTBEAT], scope)}[1d])", at)
+        nodes = {}
+        for sample in beats:
+            ip = sample["metric"].get("node_ip")
+            stamp = float(sample["value"][1])
+            if ip and stamp > 0:
+                nodes[ip] = {
+                    "ip": ip,
+                    "lastSeen": stamp,
+                    "online": now - stamp <= HEARTBEAT_TIMEOUT_SECONDS,
+                    "ranks": [],
+                }
+        if any(node["online"] for node in nodes.values()):
+            series = selector([RANK_HEARTBEAT], scope)
+            rows = self.prom.vector(f"last_over_time({series}[{HEARTBEAT_TIMEOUT_SECONDS}s])", at)
+            for row in rows:
+                node = nodes.get(row["metric"].get("node_ip"))
+                rank = rank_id(row["metric"])
+                if node and node["online"] and rank is not None and float(row["value"][1]) == node["lastSeen"]:
+                    node["ranks"].append(rank)
+        offline = tuple(sorted((ip, node["lastSeen"]) for ip, node in nodes.items() if not node["online"]))
+        if offline:
+            for ip, ranks in self._offline_ranks(tuple(sorted(scope.items())), offline).items():
+                nodes[ip]["ranks"] = ranks
+        for node in nodes.values():
+            node["ranks"] = sorted(set(node["ranks"]))
+        result["nodes"] = [nodes[ip] for ip in sorted(nodes)]
+        return result
+
+    @lru_cache(maxsize=8)
+    def _offline_ranks(self, scope_key, offline):
+        # Query only the final snapshot of stale nodes. Group timestamps into minutes so an
+        # entire cluster disconnecting together still costs a bounded number of TSDB queries.
+        batches = defaultdict(dict)
+        for ip, stamp in offline:
+            batches[int(stamp // 60)][ip] = stamp
+        memberships = defaultdict(list)
+        for minute, stamps in batches.items():
+            labels = {**dict(scope_key), "node_ip=~": "|".join(map(escape, stamps))}
+            series = selector([RANK_HEARTBEAT], labels)
+            rows = self.prom.vector(f"last_over_time({series}[61s])", (minute + 1) * 60_000)
+            for sample in rows:
+                ip = sample["metric"].get("node_ip")
+                rank = rank_id(sample["metric"])
+                if rank is not None and float(sample["value"][1]) == stamps.get(ip):
+                    memberships[ip].append(rank)
+        return memberships
 
     def rank_trend(self, scope, start, end, rank, all_steps=False):
         if all_steps:
@@ -296,273 +300,89 @@ class Summary:
             group = labels.get("comm_group")
             if rank is None or not group or value <= 0:
                 continue
-            snapshots[rank].setdefault(stamp, {})[group] = labels.get("group_name", "").lower()
+            snapshots[rank].setdefault(stamp, {})[group] = labels.get("group_name", "")
         return snapshots
 
-    def topology(self, scope, start, end, at=None):
-        snapshots = self._topology(tuple(sorted(scope.items())), start, end, floor(time() / 30))
-        if not snapshots:
-            return {}
-        at = at if at is not None else end
+    def group_list(self, scope, start, end):
+        snapshots = self.group_history(scope, start, end)
         groups = {}
         for rank, history in snapshots.items():
-            stamp = max((ts for ts in history if ts <= at), default=min(history))
+            stamp = max((ts for ts in history if ts <= end), default=min(history))
             for group, name in history[stamp].items():
-                groups.setdefault(group, {"type": name, "ranks": set()})["ranks"].add(rank)
-        return groups
+                data = groups.setdefault(group, {"type": name, "ranks": set()})
+                if not data["type"]:
+                    data["type"] = name
+                data["ranks"].add(rank)
+        return [
+            {"id": group, "type": data["type"], "ranks": sorted(data["ranks"])}
+            for group, data in sorted(groups.items())
+        ]
 
-    def group_list(self, scope, start, end, step=None):
-        at = None
-        if step is not None:
-            buckets = self.overview(scope, start, end)
-            if step not in buckets:
-                return []
-            at = buckets[step]["_to"]
-        groups = self.topology(scope, start, end, at)
-        return [{"id": group, "type": value["type"]} for group, value in sorted(groups.items())]
+    def group_history(self, scope, start, end):
+        return self._topology(tuple(sorted(scope.items())), start, end, floor(time() / 30))
 
-    def l2(self, scope, start, end, mode, group, steps, ranks, names, source):
-        samples = {}
-        topology = {}
-        metrics = [COVERAGE] if mode == "coverage" else [RANGE_SUM, RANGE_CALLS]
-        available = self.prom.labels(RANGE_SUM, "range_name", scope, start, end) if mode == "ranges" else []
-        filters = dict(scope)
-        if mode == "coverage":
-            filters["scope=~"] = "overlap|uncovered_communication|communication|kernel_active|observed_free"
-        if source and mode == "ranges":
-            filters["source"] = source
-        for rows in self.prom.windows([STEP], scope, start, end):
-            for (rank, stamp), step in step_keys(rows).items():
-                if not rank or not rank.isdecimal() or (steps and step not in steps):
-                    continue
-                if ranks and int(rank) not in ranks:
-                    continue
-                samples[rank, stamp] = step
-        combined = {}
-        for rows in self.prom.windows(metrics, filters, start, end):
-            for metric, labels, stamp, value in rows:
-                rank = rank_id(labels)
-                step = samples.get((labels.get("rank"), stamp))
-                if step is None or rank is None or value < 0:
-                    continue
-                if group:
-                    if stamp not in topology:
-                        topology[stamp] = self.topology(scope, start, end, stamp)
-                    if rank not in topology[stamp].get(group, {}).get("ranks", ()):
-                        continue
-                name = labels["scope"] if mode == "coverage" else labels.get("range_name", "")
-                if not name or (names and name not in names):
-                    continue
-                dimension = (
-                    labels.get("device", "") if mode == "coverage" else (labels.get("source"), labels.get("domain"))
-                )
-                newer(combined, (step, rank, name, dimension, metric), stamp, value)
-
-        totals = defaultdict(lambda: [0.0, 0.0, set()])
-        if mode == "coverage":
-            per_rank = defaultdict(list)
-            for (step, rank, name, _, _), (_, value) in combined.items():
-                per_rank[step, rank, name].append(value)
-            for (step, rank, name), values in per_rank.items():
-                slot = totals[step, name]
-                slot[0] += sum(values) / len(values)
-                slot[1] += 1
-                slot[2].add(rank)
-        else:
-            for (step, rank, name, dimension, metric), (stamp, calls) in combined.items():
-                duration = combined.get((step, rank, name, dimension, RANGE_SUM))
-                if metric != RANGE_CALLS or calls <= 0 or duration is None or duration[0] != stamp:
-                    continue
-                slot = totals[step, name]
-                slot[0] += duration[1] * 1000
-                slot[1] += calls
-                slot[2].add(rank)
-
-        result = defaultdict(dict)
-        for (step, name), (total, divisor, valid_ranks) in totals.items():
-            result[step][name] = {"value": total / divisor, "ranks": len(valid_ranks), "count": divisor}
-        observed_steps = set(samples.values()) if not steps else set(steps)
-        return {
-            "names": sorted(available),
-            "rows": [{"step": step, "values": result[step]} for step in sorted(observed_steps)],
-        }
-
-    def step_bounds(self, scope, start, end, step):
-        buckets = self.overview(scope, start, end)
-        bucket = buckets.get(step)
-        return (bucket["_from"], bucket["_to"]) if bucket else None
-
-    @lru_cache(maxsize=16)
-    def _operators(self, key, start, end, step, kind, version):
-        scope = dict(key)
-        bounds = self.step_bounds(scope, start, end, step)
-        if bounds is None:
-            return (), {}
-        rows = list(
-            self.prom.rows(
-                [OP_STEP, OP_TOTAL],
-                {
-                    **scope,
-                    "operator_kind": kind,
-                    "operator_scope": "stream",
-                    "rank!=": "all",
-                },
-                *bounds,
-            )
+    def l2(self, scope, start, end, mode, ranks, selections, progressive=False):
+        result = self.l2_queries.query(
+            scope, start, end, mode, ranks, selections, lambda: self.group_history(scope, start, end), progressive
         )
-        operators = {}
-        observed = set()
-        for reported_step, labels, stamp, duration in aligned_operator_durations(rows):
-            name = labels.get("operator_type", "")
-            if reported_step == step and name:
-                observed.add(name)
-                newer(operators, frozenset(labels.items()), stamp, duration)
-        return tuple(sorted(observed)), operators
+        return {**result, "unit": "ms"}
 
-    def operators(self, scope, start, end, step, kind):
-        return self._operators(tuple(sorted(scope.items())), start, end, step, kind, floor(time() / 10))
+    def search_ranks(self, scope, start, end, prefix, limit):
+        if prefix and not (prefix.isascii() and prefix.isdecimal()):
+            return {"ranks": [], "more": False}
+        key = ("search", tuple(sorted(scope.items())), start, end, prefix, limit)
 
-    def operator_trend_options(self, scope, start, end, rank):
-        rank_filter = {"rank": rank} if rank else {"rank=~": "[0-9]+"}
-        filters = {**scope, **rank_filter, "operator_scope": "stream"}
-        operators = {}
-        for kind in OPERATOR_KINDS:
-            labels = {**filters, "operator_kind": kind}
-            operators[kind] = sorted(filter(None, self.prom.labels(OP_TOTAL, "operator_type", labels, start, end)))
-        result = {"operators": operators}
-        if not rank:
-            labels = {**filters, "operator_kind=~": "|".join(OPERATOR_KINDS)}
-            ranks = self.prom.labels(OP_TOTAL, "rank", labels, start, end)
-            result["ranks"] = sorted(ranks, key=lambda value: (int(value), value))
-        return result
+        def load():
+            matcher = prefix + "[0-9]*" if prefix else "[0-9]+"
 
-    def operator_trends(self, scope, start, end, kind, rank, operators):
-        rank_filter = {"rank": rank} if rank else {"rank=~": "[0-9]+"}
-        type_filter = (
-            {"operator_type": operators[0]}
-            if len(operators) == 1
-            else {"operator_type=~": "|".join(map(escape, operators))}
-        )
-        filters = {**scope, **rank_filter, **type_filter, "operator_kind": kind, "operator_scope": "stream"}
-        samples = {operator: defaultdict(dict) for operator in operators}
-        for window in self.prom.windows([OP_STEP, OP_TOTAL], filters, start, end, width=DAY):
-            for step, labels, stamp, duration in aligned_operator_durations(window):
-                operator = labels.get("operator_type")
-                if operator in samples:
-                    newer(samples[operator][step], frozenset(labels.items()), stamp, duration)
-        result = {operator: [] for operator in operators}
-        for operator, steps in samples.items():
-            for step, entries in sorted(steps.items()):
-                totals = rank_totals(operator_samples(entries, operator))
-                result[operator].append({"step": step, "ms": median(totals.values()), "count": len(totals)})
-        return result
+            series = selector([STEP], {**scope, "rank=~": matcher})
+            matches = f"group by (rank) (present_over_time({series}[{end - start + 1}ms]))"
+            # Bound even an empty-prefix result at the database.
+            rows = self.prom.vector(f'bottomk({limit + 1}, label_value({matches}, "rank"))', end)
+            ranks = sorted({row["metric"]["rank"] for row in rows}, key=lambda rank: (rank != prefix, int(rank), rank))
+            return {"ranks": ranks[:limit], "more": len(ranks) > limit}
 
-    def communication_rank_totals(self, scope, start, end, step, operator=""):
-        _, operators = self.operators(scope, start, end, step, "Communication")
-        return rank_totals(operator_samples(operators, operator))
+        return self.rank_lookup.get(key, 10, load)
 
-    def domains(self, scope, start, end, step, kind, operator=""):
-        bounds = self.step_bounds(scope, start, end, step)
-        if bounds is None:
-            return [], "", []
-        topology = self.topology(scope, start, end, bounds[1])
-        groups = {group: data for group, data in topology.items() if data["type"] in DOMAIN_TYPES}
-        categories, operators = self.operators(scope, start, end, step, kind)
-        matched = operator_samples(operators, operator)
-        totals = defaultdict(Counter)
-        attributes = defaultdict(lambda: defaultdict(set))
-        unassigned = 0
-        if kind == "Communication":
-            for labels, duration in matched:
-                group, rank = labels.get("comm_group"), rank_id(labels)
-                if group not in topology or rank not in topology[group]["ranks"]:
-                    unassigned += 1
-                    continue
-                if group not in groups:
-                    continue
-                totals[group][rank] += duration
-                attributes[group][rank].add((labels.get("role", ""), labels.get("workload", "")))
-        else:
-            per_rank = rank_totals(matched)
-            for group, data in groups.items():
-                totals[group].update({rank: per_rank[rank] for rank in data["ranks"] if rank in per_rank})
+    def kde_rows(self, metrics, scope, start, end, step, filters):
+        rank = filters["rank"]
+        key = ("step", tuple(sorted(scope.items())), start, end, step, rank)
 
-        status = "域归属数据不足" if unassigned else ("无并行域成员数据" if not groups else "")
-        rows = []
-        for group, values in totals.items():
-            if not values:
-                continue
-            cohort = (groups[group]["type"], len(groups[group]["ranks"]), len(values))
-            comparable = True
-            if kind == "Communication":
-                signatures = {tuple(sorted(parts)) for parts in attributes[group].values()}
-                comparable = len(signatures) == 1 and all(
-                    role and work for signature in signatures for role, work in signature
-                )
-                cohort = (*cohort, next(iter(signatures))) if comparable else None
-            mid = median(values.values())
-            slow, slow_ms = min(values.items(), key=lambda item: (-item[1], item[0]))
-            fast, fast_ms = min(values.items(), key=lambda item: (item[1], item[0]))
-            rows.append(
+        def load_stamps():
+            matchers = {**scope, "rank": rank}
+            series = selector([STEP], matchers)
+            windows = self.coverage_ranks.step_windows(series, start, end, step)
+            return sorted(
                 {
-                    "group": group,
-                    "type": groups[group]["type"],
-                    "count": len(values),
-                    "median": mid if comparable else None,
-                    "fast": fast if comparable else None,
-                    "fastMs": fast_ms if comparable else None,
-                    "slow": slow if comparable else None,
-                    "slowMs": slow_ms if comparable else None,
-                    "positive": slow_ms - mid if comparable else None,
-                    "negative": mid - fast_ms if comparable and kind == "Communication" else None,
-                    "cohort": cohort,
-                    "values": values,
+                    stamp
+                    for left, right in windows
+                    for _, _, stamp, value in self.prom.rows([STEP], matchers, left, right)
+                    if value == step
                 }
             )
 
-        if not status and any(row["cohort"] is None for row in rows):
-            status = "无可比基线"
+        # Retries may be hours apart. Read only their stored sample timestamps.
+        for stamp in self.rank_lookup.get(key, 10, load_stamps):
+            yield from self.prom.rows(metrics, {**scope, **filters}, stamp, stamp)
 
-        baselines = comparable_baselines(rows)
-        for row in rows:
-            base = baselines.get(row["group"])
-            row["baseline"] = base
-            row["offset"] = row["median"] - base if base is not None else None
-            row["rate"] = row["offset"] / base if base else None
-            row["tail"] = max(row["positive"], row["negative"] or 0) if row["positive"] is not None else None
-        return rows, status, categories
-
-    def kde_options(self, scope, start, end, step, kind, rank=None):
-        bounds = self.step_bounds(scope, start, end, step)
-        rank_filter = {"rank!=": "all"} if rank is None else {"rank": str(rank)}
-        filters = {**scope, **rank_filter, "operator_kind": kind, "operator_scope": "stream"}
-        rows = self.prom.rows([OP_STEP], filters, *bounds) if bounds else ()
+    def kde_options(self, scope, start, end, step, kind, rank):
+        filters = {"operator_kind": kind, "operator_scope": "stream", "rank": str(rank)}
+        rows = self.kde_rows([OP_STEP], scope, start, end, step, filters)
         selected = (labels for _, labels, _, value in rows if value == step and labels.get("operator_type"))
-        if rank is None:
-            ranks = {labels["rank"] for labels in selected if rank_id(labels) is not None}
-            return {"ranks": sorted(ranks, key=lambda rank: (int(rank), rank))}
-
-        choices = sorted(
-            {(labels.get("device", ""), labels.get("stream", ""), labels["operator_type"]) for labels in selected}
-        )
+        choices = sorted({(labels.get("stream", ""), labels["operator_type"]) for labels in selected})
         return {
-            "operators": sorted({operator for _, _, operator in choices}),
-            "choices": [
-                {"device": device, "stream": stream, "operator": operator} for device, stream, operator in choices
-            ],
+            "choices": [{"stream": stream, "operator": operator} for stream, operator in choices],
         }
 
     def kde(self, scope, start, end, step, kind, rank, name):
-        bounds = self.step_bounds(scope, start, end, step)
-        if bounds is None:
-            return []
-        filters = {**scope, "rank": str(rank), "operator_kind": kind, "operator_scope": "stream", "operator_type": name}
+        filters = {"rank": str(rank), "operator_kind": kind, "operator_scope": "stream", "operator_type": name}
         metrics = [OP_STEP, OP_CALLS, CLUSTER + "count", *(CLUSTER + suffix for suffix in CLUSTER_FIELDS)]
-        rows = list(self.prom.rows(metrics, filters, *bounds))
+        rows = list(self.kde_rows(metrics, scope, start, end, step, filters))
         stamps = {}
         for metric, labels, stamp, value in rows:
             if metric == OP_STEP and value == step:
-                newer(stamps, frozenset(labels.items()), stamp, True)
+                key = frozenset(labels.items())
+                stamps[key] = max(stamp, stamps.get(key, stamp))
         results = defaultdict(lambda: {"clusters": defaultdict(dict)})
         for metric, labels, stamp, value in rows:
             if metric == OP_STEP:
@@ -570,7 +390,7 @@ class Summary:
             labels = dict(labels)
             cluster = labels.pop("cluster", None)
             key = frozenset(labels.items())
-            if stamps.get(key, (None,))[0] != stamp:
+            if stamps.get(key) != stamp:
                 continue
             result = results[key]
             if metric == OP_CALLS:
@@ -596,9 +416,12 @@ class Summary:
                         "stream": labels.get("stream", ""),
                         "name": labels.get("operator_name", ""),
                         "execution": labels.get("execution_type", ""),
+                        "comm_group": labels.get("comm_group", ""),
                         "calls": calls,
                         "count": result.get("count"),
                         "clusters": sorted(clusters, key=lambda row: (row["p50"], row["id"])),
                     }
                 )
-        return sorted(profiles, key=lambda row: (row["device"], row["stream"], row["name"], row["execution"]))
+        return sorted(
+            profiles, key=lambda row: (row["device"], row["stream"], row["name"], row["execution"], row["comm_group"])
+        )
