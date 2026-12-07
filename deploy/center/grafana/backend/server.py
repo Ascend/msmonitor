@@ -138,7 +138,7 @@ def dispatch(summary, path, params):
         return summary.group_history(scope, start, end)
 
     if path == "overview":
-        return {"rows": summary.overview_rows(scope, start, end)}
+        return summary.overview_result(scope, start, end)
     if path == "rank-trend":
         rank = milliseconds(arg("rank"))
         return {"rows": summary.rank_trend(scope, start, end, rank, arg("all") == "true")}

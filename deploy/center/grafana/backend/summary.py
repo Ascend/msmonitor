@@ -147,7 +147,8 @@ class Summary:
                         received[step] = min(value, received.get(step, value))
             for step, ranks in by_step.items():
                 bucket = buckets[step]
-                for rank, (_, duration) in ranks.items():
+                for rank, (stamp, duration) in ranks.items():
+                    bucket["_last_sample"] = max(stamp, bucket.get("_last_sample", stamp))
                     if duration is not None:
                         add_rank(bucket, rank, duration)
 
@@ -180,15 +181,18 @@ class Summary:
         with self.overview_locks[hash(key) % len(self.overview_locks)]:
             return self._overview(*key, floor(time() / 10))
 
-    def overview_rows(self, scope, start, end):
+    def overview_result(self, scope, start, end):
         buckets = self.overview(scope, start, end)
         now = time()
-        return [
+        rows = [
             summarize_reporting(
                 buckets[step], buckets[step]["_expected"], buckets[step]["_received"], self.wait_seconds, now
             )
             for step in sorted(buckets)
         ]
+        reports = ((bucket["_last_sample"], step) for step, bucket in buckets.items() if "_last_sample" in bucket)
+        latest = max(reports, default=None)
+        return {"rows": rows, "latest_step": latest[1] if latest else None}
 
     def recent(self, scope):
         now = round(time() * 1000)

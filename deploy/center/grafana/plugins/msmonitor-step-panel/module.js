@@ -611,10 +611,13 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         ...selectedTypes.filter((type) => !selectedFamilies.has(type)).map((framework) => ({ match: { framework }, label: framework || '未命名' })),
         ...selected.map((g) => ({ match: { group: g.id }, label: captions.get(g.id) })),
       ];
-      return { names, types: selectedTypes, ids: selected.map((g) => g.id), groupOptions, cohorts: cohorts.length ? cohorts : [{ match: {}, label: '' }] };
+      const missing = [...types.filter((type) => !names.includes(type)), ...ids.filter((id) => !captions.has(id))];
+      return { names: [...new Set([...names, ...types])], types, ids, missing,
+        groupOptions: [...groupOptions, ...ids.filter((id) => !captions.has(id)).map((id) => [id, id])],
+        cohorts: cohorts.length ? cohorts : [{ match: {}, label: '' }] };
     }, [groups, types, ids]);
-    return { ...choices, ready: Boolean(domains.data) || (!types.length && !ids.length),
-      missingTopology: Boolean(domains.data) && !groups.length, error: domains.error, setIds,
+    return { ...choices, missing: domains.data ? choices.missing : [], ready: !choices.missing.length && (Boolean(domains.data) || (!types.length && !ids.length)),
+      missingTopology: Boolean(domains.data) && !groups.length && !choices.missing.length, error: domains.error, setIds,
       setTypes: (next) => {
         setTypes(next);
         if (next.length) setIds((current) => current.filter((id) => groups.some((g) => g.id === id && next.includes(g.type))));
@@ -627,7 +630,8 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         change: (next) => setAggregates(next.length ? next : ['mean']) }),
       h(MultiSelectField, { label: '框架通信域名称', value: groups.types, change: groups.setTypes, placeholder: '全部 Rank',
         options: groups.names.map((name) => [name, name || '未命名']) }),
-      h(MultiSelectField, { label: '成员 Rank 范围', value: groups.ids, change: groups.setIds, placeholder: '全部范围', options: groups.groupOptions }));
+      h(MultiSelectField, { label: '成员 Rank 范围', value: groups.ids, change: groups.setIds, placeholder: '全部范围', options: groups.groupOptions }),
+      groups.missing.length > 0 && h(Hint, null, '当前时间范围没有所选通信域或成员组：' + groups.missing.join('、') + '。请调整时间范围或清除筛选。'));
   }
 
   function groupedSeries(keys, cohorts, aggregates, rows, labels, colorOffset = 0) {
@@ -1101,7 +1105,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         chart('通信算子耗时', communication, aligned[1], 2))));
   }
 
-  function StepPicker({ steps, value, change }) {
+  function StepPicker({ steps, latest, value, change }) {
     const catalog = React.useRef(steps);
     catalog.current = steps;
     const latestLabel = (step) => step == null ? '最新 Step' : '最新 Step（' + step + '）';
@@ -1109,7 +1113,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
       const prefix = input.trim().replace(/^step\s*/i, '');
       const available = catalog.current;
       const options = [];
-      if (!prefix || '最新'.includes(prefix)) options.push({ value: 'latest', label: latestLabel(available[0]) });
+      if (!prefix || '最新'.includes(prefix)) options.push({ value: 'latest', label: latestLabel(latest) });
       const add = (step) => options.push({ value: step, label: 'Step ' + step });
       if (available.includes(prefix)) add(prefix);
       for (const step of available) {
@@ -1117,9 +1121,9 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         if (options.length >= 50) break;
       }
       return options;
-    }, []);
+    }, [latest]);
     return h(PickerField, { label: 'Step', width: 24, options: loadOptions,
-      value: { value, label: value === 'latest' ? latestLabel(steps[0]) : 'Step ' + value },
+      value: { value, label: value === 'latest' ? latestLabel(latest) : 'Step ' + value },
       onChange: (item) => change(item.value) });
   }
 
@@ -1128,8 +1132,9 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
     const catalog = useRemote('overview', scope);
     const steps = React.useMemo(() => (catalog.data?.rows || []).map((row) => String(row.step)).reverse(), [catalog.data]);
     return h(State, { query: catalog }, () => {
-      const picker = h(StepPicker, { steps, value: preferred, change: setStep });
-      const step = preferred === 'latest' ? steps[0] : preferred;
+      const latest = catalog.data.latest_step == null ? null : String(catalog.data.latest_step);
+      const picker = h(StepPicker, { steps, latest, value: preferred, change: setStep });
+      const step = preferred === 'latest' ? latest : preferred;
       if (step == null || !steps.includes(step)) return h(React.Fragment, null, h(Controls, null, picker),
         h(Hint, null, step == null ? '当前时间范围没有已上报的 Step。' : '当前时间范围没有所选 Step，请调整时间范围或选择其他 Step。'));
       return h(mode === 'operator-ranks' ? OperatorRankComparison : Kde,

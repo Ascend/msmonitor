@@ -18,6 +18,7 @@ from functools import lru_cache, partial
 from itertools import islice, repeat
 from math import isfinite
 from multiprocessing import get_context
+import logging
 import os
 from pathlib import Path
 from re import escape
@@ -255,14 +256,14 @@ def worker_count():
         quota, period = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="ascii").split()
         if quota != "max":
             cpus = min(cpus, max(1, int(quota) // int(period)))
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        logging.debug("Could not read cgroup cpu limit: %s", error)
     try:
         # Keep room for the HTTP process and sibling services in small center containers.
         limit = int(Path("/sys/fs/cgroup/memory.max").read_text(encoding="ascii"))
         cpus = min(cpus, max(1, (limit // (1024 * 1024) - 128) // 96))
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        logging.debug("Could not read cgroup memory limit: %s", error)
     return min(4, cpus)
 
 

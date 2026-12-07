@@ -9,29 +9,32 @@
 # See the Mulan PSL v2 for more details.
 
 import json
+import sys
 import unittest
 from concurrent.futures import Executor, Future
 from concurrent.futures.process import BrokenProcessPool
 from functools import partial
 from itertools import count
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from l2 import COVERAGE, RANGE_CALLS, RANGE_SUM, Selection
-from operator_trends import OP_STEP, OP_TOTAL
-from prometheus import DAY, Prometheus
-from server import dispatch
-from summary import (
-    DURATION,
-    STEP,
-    VALID,
-    Summary,
-    add_rank,
-    durations,
-    fresh_bucket,
-    newer,
-    step_keys,
-    summarize_reporting,
-)
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center/grafana/backend"), *sys.path]):
+    from l2 import COVERAGE, RANGE_CALLS, RANGE_SUM, Selection
+    from operator_trends import OP_STEP, OP_TOTAL
+    from prometheus import DAY, Prometheus
+    from server import dispatch
+    from summary import (
+        DURATION,
+        STEP,
+        VALID,
+        Summary,
+        add_rank,
+        durations,
+        fresh_bucket,
+        newer,
+        step_keys,
+        summarize_reporting,
+    )
 
 
 class StepStatisticsTest(unittest.TestCase):
@@ -394,9 +397,11 @@ class JobStatusTest(unittest.TestCase):
             labels = {"job_name": "train", "rank": rank}
             samples.extend([(STEP, labels, stamp, 4.0), (DURATION, labels, stamp, duration)])
         prom.windows.side_effect = lambda _, labels, *args, **kwargs: [samples] if "rank!=" in labels else []
+        samples.append((STEP, {"job_name": "train", "rank": "1"}, 93, 120))
         summary = Summary(prom)
         result = dispatch(summary, "overview", {"job": ["train"], "from": ["90"], "to": ["130"]})
         row = result["rows"][0]
+        self.assertEqual(result["latest_step"], 4)
         self.assertEqual((row["count"], row["mean"], row["spread"]), (2, 5000, 2000))
         self.assertTrue(all(call.args[1].get("job_name") == "train" for call in prom.windows.call_args_list))
 
