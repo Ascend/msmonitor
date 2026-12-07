@@ -25,7 +25,7 @@ msMonitor 提供面向生产训练的作业级常态监控，可随训练作业�
 
 ### L1：Step 耗时
 
-查看各 rank 的 step 耗时、快慢卡耗时差和单 rank 趋势，定位变慢的 step 及偏离整体趋势的 rank。
+在“Step 耗时”中查看每步平均耗时，勾选 `max`、`min` 可叠加最慢和最快 Rank 的曲线，勾选 `max_diff` 可查看两者的耗时差。在“节点连接”中展开 IP 查看该节点的 Rank，输入作业总 Rank 数可查缺报编号。
 
 ![图 2　L1 Step 耗时看板](../figures/msmonitor_grafana_l1_step.png)
 
@@ -33,7 +33,7 @@ msMonitor 提供面向生产训练的作业级常态监控，可随训练作业�
 
 ### L2：打点与通算掩盖
 
-查看 MSTX 用户打点的耗时和计算、通信的重叠情况，判断耗时变化发生在哪些打点区间，或者是否伴随通算掩盖下降。
+选择框架通信域（如 `dp`）和成员 Rank 范围，对比各组的 MSTX 打点耗时和计算、通信的重叠时间。排查慢 Step 时，在“Overlap Analysis”中选中该步，按 `Free` 或 `Communication(Not Overlapped)` 降序排列，找出空闲时间或未重叠通信时间最长的 Rank。
 
 ![图 3　L2 打点与通算掩盖看板](../figures/msmonitor_grafana_l2_overlap.png)
 
@@ -41,7 +41,7 @@ msMonitor 提供面向生产训练的作业级常态监控，可随训练作业�
 
 ### L3：并行域与算子
 
-查看计算和通信算子的耗时统计、KDE 耗时分布，以及并行域内和域之间的耗时差异，定位发生偏移的算子类型及其涉及的 rank。
+在算子趋势中找出耗时上升的计算或通信算子，再在“域内 Rank 算子耗时对比”中固定该 Step 和通信域，比较各 Rank 的算子累计耗时。选择可疑的 Rank 和算子类型，在 KDE 分布中查看各耗时簇的调用次数和 P50、P99。
 
 ![图 4　L3 并行域与算子看板](../figures/msmonitor_grafana_l3_operators.png)
 
