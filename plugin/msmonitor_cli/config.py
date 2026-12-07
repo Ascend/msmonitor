@@ -298,6 +298,10 @@ def validate_collect(cfg: MonitorConfig) -> None:
     ):
         raise ConfigError("--json-rotate-log-files must be -1 (no cleanup) or at least {}".format(ROTATE_FILES_MIN))
 
+    # Trace and metric export both use Marker records to identify training steps.
+    if "Marker" not in cfg.activity_kind:
+        cfg.activity_kind.append("Marker")
+
 
 def validate(cfg: MonitorConfig) -> None:
     """Validate the resolved configuration, raising ConfigError on errors."""

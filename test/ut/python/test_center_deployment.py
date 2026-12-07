@@ -273,6 +273,10 @@ class CenterDeploymentTest(unittest.TestCase):
         ):
             self.assertFalse(any(re.fullmatch(p, path) for p in routes["tenant-0-read"]))
 
+    def test_default_retention_and_explicit_override(self):
+        self.assertEqual(center_config.retention_period({}), "30d")
+        self.assertEqual(center_config.retention_period({"retention_period": "7d"}), "7d")
+
     def test_unknown_configuration_keys_report_the_path(self):
         for key in ("retention_peroid", "scope_acounts"):
             self.path.write_text(json.dumps({**self.config, key: {}}), encoding="utf-8")

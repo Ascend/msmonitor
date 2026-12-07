@@ -24,6 +24,38 @@
 namespace msmonitor::process_runner::detail
 {
 
+// Encode path separators and the escape character so distinct job IDs stay distinct.
+inline std::string TraceJobDirectory(std::string_view jobId)
+{
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string name;
+    const bool dotEntry = jobId == "." || jobId == "..";
+    for (const unsigned char byte : jobId)
+    {
+        if (dotEntry || byte == '/' || byte == '\\' || byte == '%' || byte < 0x20 || byte == 0x7f)
+        {
+            name += '%';
+            name += hex[byte >> 4];
+            name += hex[byte & 0x0f];
+        }
+        else
+        {
+            name += static_cast<char>(byte);
+        }
+    }
+    if (name.size() <= 255)
+    {
+        return name;
+    }
+    // Fit long IDs in a Linux path component. "%job-" cannot occur in the escaped form.
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const unsigned char byte : jobId)
+    {
+        hash = (hash ^ byte) * 0x100000001b3ULL;
+    }
+    return "%job-" + std::to_string(hash);
+}
+
 // 一个 rank 当前最新的数据文件
 struct RankFile
 {

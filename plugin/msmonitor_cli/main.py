@@ -336,7 +336,9 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         type=_bounded_text,
         default=None,
         metavar="<KIND>[,<KIND>...]",
-        help="activity kinds, comma separated: {}".format(", ".join(JSONL_EXPORTABLE_KINDS)),
+        help="activity kinds, comma separated: {}. Marker is included for step boundaries.".format(
+            ", ".join(JSONL_EXPORTABLE_KINDS)
+        ),
         default_text=",".join(_DEFAULTS.activity_kind),
     )
     _add_option(

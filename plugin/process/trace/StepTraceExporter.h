@@ -27,7 +27,7 @@ enum class TraceFormat
 
 struct TraceOptions
 {
-    // The caller supplies a run root shared by all rank exporters.
+    // Trace root shared by all ranks of a job.
     std::filesystem::path outputDir;
     TraceFormat format{TraceFormat::ChromeTrace};
     std::size_t keepFiles{0};

@@ -22,9 +22,9 @@ namespace
 {
 using Labels = std::map<std::string, std::string>;
 
-Labels StepLabels(const std::string &job, const std::string &run, std::int64_t rank)
+Labels StepLabels(const std::string &job, std::int64_t rank)
 {
-    Labels labels{{"run_id", run}, {"rank", std::to_string(rank)}};
+    Labels labels{{"rank", std::to_string(rank)}};
     if (!job.empty())
     {
         labels.emplace("job_name", job);
@@ -42,10 +42,8 @@ void AppendSamples(std::vector<MetricSample> &samples, const Labels &labels, std
 }
 }  // namespace
 
-StepMetricReporter::StepMetricReporter(std::string job, std::string run, std::string url, std::string token,
-                                       std::string caFile)
+StepMetricReporter::StepMetricReporter(std::string job, std::string url, std::string token, std::string caFile)
     : job_(std::move(job)),
-      run_(std::move(run)),
       transport_(std::move(url), std::move(token), std::move(caFile)),
       exporter_(
           {}, [this](const StepMetricData &step) { AppendStep(step); },
@@ -87,7 +85,7 @@ void StepMetricReporter::ExportStep(const StepDataOutput &step)
 void StepMetricReporter::ExportGroups(std::int64_t rank, const GroupSnapshot &groups)
 {
     std::vector<MetricSample> samples;
-    auto labels = StepLabels(job_, run_, rank);
+    auto labels = StepLabels(job_, rank);
     for (const auto &[id, name] : groups.names)
     {
         labels["comm_group"] = id;
@@ -108,7 +106,7 @@ void StepMetricReporter::AppendStep(const StepMetricData &step)
 {
     const auto &[id, start, end] = step.boundary;
     const auto seconds = (end - start) / MetricConstants::NsPerSecond;
-    const auto labels = StepLabels(job_, run_, step.rank);
+    const auto labels = StepLabels(job_, step.rank);
     AppendSamples(samples_, labels, sampleTimestampMs_,
                   {{"step_index", static_cast<double>(id)}, {"iteration_duration_seconds", seconds}, {"rank_info", 1}});
     for (const auto &[device, analysis] : step.analysis->devices)
@@ -133,7 +131,7 @@ void StepMetricReporter::AppendStep(const StepMetricData &step)
 void StepMetricReporter::AppendSummary(const StepSummary &summary)
 {
     const auto end = summary.endNs;
-    const auto labels = StepLabels(job_, run_, summary.rank);
+    const auto labels = StepLabels(job_, summary.rank);
     AppendSamples(samples_, labels, sampleTimestampMs_,
                   {{"step_summary_valid", static_cast<double>(summary.valid)},
                    {"step_start_timestamp_seconds", summary.startNs / MetricConstants::NsPerSecond},

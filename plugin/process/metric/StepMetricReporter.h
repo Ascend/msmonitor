@@ -21,7 +21,7 @@ namespace msmonitor::process
 class StepMetricReporter final : public MetricExporter
 {
    public:
-    StepMetricReporter(std::string job, std::string run, std::string url, std::string token, std::string caFile);
+    StepMetricReporter(std::string job, std::string url, std::string token, std::string caFile);
     void ExportGroups(std::int64_t rank, const GroupSnapshot &groups) override;
     void ExportStep(const StepDataOutput &step) override;
 
@@ -30,7 +30,6 @@ class StepMetricReporter final : public MetricExporter
     void AppendSummary(const StepSummary &summary);
 
     std::string job_;
-    std::string run_;
     PrometheusRemoteWrite transport_;
     std::vector<MetricSample> samples_;
     std::int64_t sampleTimestampMs_{-1};

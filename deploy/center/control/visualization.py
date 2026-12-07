@@ -27,7 +27,7 @@ HEALTH_URLS = {
 }
 
 
-def query_proxy(config, auth_address):
+def grafana_tenant(config):
     tenants = config["tenants"]
     account = os.environ.get("MSMONITOR_GRAFANA_TENANT")
     if not account:
@@ -36,7 +36,25 @@ def query_proxy(config, auth_address):
         account = next(iter(tenants))
     if account not in tenants:
         raise ValueError("MSMONITOR_GRAFANA_TENANT must identify a tenant in center.json")
-    token = tenants[account].get("read_token")
+    return account
+
+
+def print_connections(write_url, shared, *, secure, tls):
+    origin = os.getenv("MSMONITOR_GRAFANA_PUBLIC_ORIGIN", "http://127.0.0.1:3000").rstrip("/")
+    print(f"Grafana dashboard: {origin}/d/msmonitor-l1")
+    print(f"Remote Write URL: {write_url}")
+    if secure:
+        token_file = "write.token (relative to shared enrollment directory)" if shared else "your mounted write token"
+        print(f"Token file: {os.getenv('MSMONITOR_WRITE_TOKEN_FILE') or token_file}")
+    if tls:
+        ca_file = "system trust store or your mounted CA"
+        if shared and (shared / "ca.pem").is_file():
+            ca_file = "ca.pem (relative to shared enrollment directory)"
+        print(f"CA file: {os.getenv('MSMONITOR_CA_FILE') or ca_file}")
+
+
+def query_proxy(config, auth_address, account):
+    token = config["tenants"][account].get("read_token")
     header = f'set-header Authorization "Bearer {token}"' if token else "del-header Authorization"
     paths = " ".join(f"^/api/v1/{endpoint}$" for endpoint in READ_ENDPOINTS)
     return f"""
@@ -78,6 +96,7 @@ def start(processes, *, require_password=True):
         "GF_PATHS_PLUGINS": str(ASSETS / "plugins"),
         "GF_PATHS_LOGS": str(GRAFANA_DATA / "log"),
         "GF_SERVER_HTTP_PORT": "3000",
+        "GF_USERS_DEFAULT_THEME": os.getenv("GF_USERS_DEFAULT_THEME", "light"),
         "GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH": "/etc/grafana/dashboards/l1.json",
         "GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS": "msmonitor-step-panel,msmonitor-summary-datasource",
         "GF_AUTH_ANONYMOUS_ENABLED": "false",

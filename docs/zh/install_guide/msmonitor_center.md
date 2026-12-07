@@ -44,6 +44,10 @@ printf '训练作业请复制：--remote-write-url %s\n中心宿主机看板：h
 
 查看 `docker inspect -f '{{.State.Health.Status}}' msmonitor-center`，等待状态变为 `healthy`。
 
+看板就绪后，执行 `docker logs msmonitor-center` 查看 Grafana 地址、租户的 Remote Write URL 和适用的凭据文件路径。Grafana 使用自定义宿主机端口或域名时，给中心容器设置 `MSMONITOR_GRAFANA_PUBLIC_ORIGIN`。若训练节点单独挂载凭据，可通过中心容器的 `MSMONITOR_WRITE_TOKEN_FILE` 和 `MSMONITOR_CA_FILE` 显示训练进程使用的文件路径。
+
+查看各组件的详细日志可执行 `docker exec msmonitor-center tail -n 100 /data/center.log`。容器退出后，可在下次启动前执行 `docker cp msmonitor-center:/data/center.log ./center.log` 保存这次日志。
+
 **3. 在训练环境接入。** 先安装对应版本的 msmonitor。将下面的示例 URL 整段换成第 2 步打印的值。后续训练与采集命令见[训练用户指南](../user_guide/msmonitor_instruct.md#下发采集配置)。
 
 ```bash
@@ -59,7 +63,7 @@ curl -fsS -w '\nHTTP %{http_code}\n' -H 'Content-Type: application/json' \
   "$CENTER_URL/api/v1/daemon/register"
 ```
 
-在中心宿主机的浏览器中打开 [Grafana](http://127.0.0.1:3000)，首次登录使用默认账号 `admin` 和默认密码 `admin`。如果沿用已有数据卷，请使用原来的 Grafana 密码。训练产生指标后，选对应作业、运行批次和时间范围。通过个人电脑访问见[看板登录说明](../../../deploy/center/grafana/README.md#登录和查看训练作业)。
+在中心宿主机的浏览器中打开 [Grafana](http://127.0.0.1:3000)，首次登录使用默认账号 `admin` 和默认密码 `admin`。如果沿用已有数据卷，请使用原来的 Grafana 密码。训练产生指标后，选择作业名称和训练时间范围。通过个人电脑访问见[看板登录说明](../../../deploy/center/grafana/README.md#登录和查看训练作业)。
 
 ## 单 Docker 鉴权部署
 
@@ -198,7 +202,7 @@ python3 deploy/center/control/install_k8s.py --config "$KCFG/center.json" --cont
 
 正式安装命令自动执行迁移、授权和运行账号权限检查。两个连接串须指向同一数据库。迁移账号需拥有中心 schema 和表或具备相应授权权利；安装器授予运行账号 schema 的 USAGE、会话表的读写、任务表的读取及更新、摘要表的读取及插入权限。授权或验证失败时安装在发布工作负载前停止。默认三个存储 Pod 需要三个可调度的宿主机拓扑域。
 
-训练节点使用 `cluster.host` 对应的 Ingress HTTPS 地址。外部端口由平台的 Ingress Controller Service 或负载均衡器配置，通常是 `443`。自定义端口时请记录平台实际暴露的端口。完整安装已包含时序读写；若只需这部分，可按[时序组件独立部署说明](msmonitor_center_metrics.md)直接配置 YAML，该模板默认保留 `1d`。
+训练节点使用 `cluster.host` 对应的 Ingress HTTPS 地址。外部端口由平台的 Ingress Controller Service 或负载均衡器配置，通常是 `443`。自定义端口时请记录平台实际暴露的端口。完整安装已包含时序读写；若只需这部分，可按[时序组件独立部署说明](msmonitor_center_metrics.md)直接配置 YAML，该模板默认保留 `30d`。
 
 完成后按[鉴权接入检查](#从训练节点检查鉴权接入)验证注册。
 
@@ -320,7 +324,7 @@ printf 'Authorization: Bearer %s\n' "$(cat "$CONTROL_TOKEN_FILE")" |
 | Docker：启动示例 | `CENTER_IP`、`CENTER_PORT` | 选择宿主机监听地址和对外端口。Docker 映射右侧是镜像内固定监听端口 8443。若宿主机改用 18443，则映射为 `-p "$CENTER_IP:18443:8443"`，训练侧地址也使用 18443。 |
 | Docker：启动命令 | `msmonitor-center-data:/data`（命名卷） | 保存时序数据和会话。重建时复用原卷，每个卷供一个中心实例使用。 |
 | `center.json` | `tenants`、`i8_tokens` | 分别设置每租户的读写凭据和每个控制范围的凭据。 |
-| `center.json` | `retention_period` | 完整中心默认保留 7 天时序数据，如 `30d` 表示 30 天。 |
+| `center.json` | `retention_period` | 时序数据默认保留 30 天（`30d`）。显式配置的保留期优先。 |
 | 单 Docker 镜像参数 | `--remote-write-url`、`--enable-auth` | 参数写在镜像名后。前者在独占部署填写中心地址，在共享鉴权部署填写完整写入 URL，后者要求 Bearer 鉴权。已有鉴权部署继续要求鉴权。 |
 | `center.json` | `public_write_origin`、`scope_accounts` | 使用已有 `center.json` 启用共享接入时两项必填。中心按地址和租户绑定核对 `--remote-write-url`。显式部署按需配置，建立绑定后注册响应会返回对应写入 URL。 |
 | K8s：`center.json` 的 `cluster` | `host`、`tls_secret`、`ingress_class`、`gateway_namespace`、`gateway_pod_labels` | 选择 HTTPS 域名、证书、Ingress 控制器及允许访问中心的网关来源。 |

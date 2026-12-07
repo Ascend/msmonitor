@@ -18,6 +18,8 @@ msMonitor 提供面向生产训练的作业级常态监控，可随训练作业�
 2. **节点内处理**：processor 增量读取 JSONL，按各 rank 的 step 区间归集事件，计算逐 step 指标，并将 Chrome Trace 写入节点本地输出目录。
 3. **中心查询**：启用指标上报时，processor 通过 Prometheus Remote Write 将指标写入中心的 VictoriaMetrics，由 Grafana 查询并展示。
 
+每个节点的 processor 读到任一 rank 的首个完整 step 后，向本节点的训练进程广播一次通信域采集请求。训练进程在后续 step 处理请求并写入当时的通信域信息；停止采集时仍会按原流程落盘最新的通信域信息。
+
 ## 2. 查看监控结果
 
 - **指标看板（Metric）**。在 Grafana 中选择训练作业和时间范围，先定位慢 step 和异常 rank，再通过打点、并行域和算子指标缩小排查范围。
@@ -49,13 +51,13 @@ msMonitor 提供面向生产训练的作业级常态监控，可随训练作业�
 
 ### 单 Rank Trace 时间线
 
-在采集节点的 `--output-dir` 下找到对应的 Chrome Trace 文件。下面的示例路径表示 rank 0 的 step 1–5。
+在采集节点的 `--output-dir` 下按作业查找 Trace。以下示例为作业 `job-42` 的 rank 0、step 1–5。
 
 ```text
-<output-dir>/trace/<run_id>/step_1_5/rank_0/trace.json
+<output-dir>/trace/job-42/step_1_5/rank_0/trace.json
 ```
 
-MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/<run_id>/step_1/rank_0/rank_0_trace.db`。
+MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/job-42/step_1/rank_0/rank_0_trace.db`。
 
 ![图 5　MindStudio Insight 中多个 Rank 的 Step 1–5 时间线](../figures/msmonitor_insight_trace.png)
 
@@ -100,7 +102,7 @@ torchrun ... train.py ...
 msmonitor collect start
 ```
 
-每个训练节点使用本地输出目录，同一作业的节点使用相同的 `--job-id`。将监控进程作为边车随作业启动时，训练容器和边车需在相同绝对路径共享采集目录和 collector 的 socket 目录。
+同一作业的所有节点使用相同的 `--job-id`。采用边车部署时，训练容器和边车需在相同的绝对路径挂载采集目录和 collector 的 socket 目录。
 
 ### 4. 查看结果
 
@@ -146,10 +148,10 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
 | `--output-dir` | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
-| `--job-id` | 可选 | 作业标识，供数据中心区分任务；后续 `collect start` 复用该值。 |
+| `--job-id` | 可选 | 作业名称，对应看板中的 `job_name`。 |
 | `--trace-steps-per-file` | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
 | `--trace-keep-files` | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
-| `--remote-write-url` | metric 必填 | 独占部署填中心 HTTP(S) 地址，共享接入填中心 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
+| `--remote-write-url` | metric 必填 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
 | `--token-file` | 可选 | Remote Write 写入 Token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
 | `--token` | 可选 | 直接提供 Remote Write 写入 Token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
@@ -196,7 +198,7 @@ msmonitor collect start --mspti-activity-kind Kernel \
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，默认值Marker,Communication,Kernel，区分大小写。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
+| `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，默认为 `Marker,Communication,Kernel`，区分大小写。选择其他类型时会自动补充 `Marker`，用于识别训练 Step。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
 | `--report-interval-s` | 可选 | 采集上报周期，单位秒，默认值60，取值范围[0, 4294967295]，0表示沿用训练侧默认值60。 |
 | `--json-rotate-log-lines` | 可选 | 单个JSONL文件的最大行数，取值范围[100, 500000]，默认值10000。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_LINES` > 默认值。 |
 | `--json-rotate-log-files` | 可选 | 保留的JSONL文件份数，取值为-1或大于等于2，-1表示不清理，默认值-1。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_FILES` > 默认值。 |
@@ -234,7 +236,7 @@ msmonitor stop
 ```text
 <output-dir>/
 ├── msmonitor_<pid>_<timestamp>_<rank>.jsonl
-└── trace/<run_id>/step_1_5/rank_<rank>/trace.json
+└── trace/<job_id>/step_1_5/rank_<rank>/trace.json
 ```
 
 ### 日志说明

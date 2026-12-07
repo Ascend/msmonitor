@@ -14,6 +14,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
+DEFAULT_RETENTION_PERIOD = "30d"
 TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{32,256}")
 SCOPE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 ACCOUNT = re.compile(r"0|[1-9][0-9]{0,9}")
@@ -65,30 +66,33 @@ def load_config(path):
     return config
 
 
-def registration_urls(config):
-    mapping = config.get("scope_accounts", {})
-    if not isinstance(mapping, dict):
-        raise ValueError("scope_accounts must map control scopes to tenant IDs")
-    if not mapping:
-        return {}
-    origin = config.get("public_write_origin", "")
+def tenant_write_url(origin, account):
+    if not isinstance(origin, str) or not origin:
+        raise ValueError("public_write_origin must be an external HTTPS origin")
     url = urlsplit(origin)
     has_credentials = url.username is not None or url.password is not None
     has_resource = url.path not in ("", "/") or url.query or url.fragment
     if url.scheme != "https" or not url.hostname or has_credentials or has_resource or url.port == 0:
         raise ValueError("public_write_origin must be an external HTTPS origin")
+    return f"{origin.rstrip('/')}/insert/{account}/prometheus/api/v1/write"
+
+
+def registration_urls(config):
+    mapping = config.get("scope_accounts", {})
+    if not isinstance(mapping, dict):
+        raise ValueError("scope_accounts must map control scopes to tenant IDs")
     urls = {}
     for scope, account in mapping.items():
         if scope not in config["i8_tokens"] or not isinstance(account, str) or account not in config["tenants"]:
             raise ValueError("Unknown scope or account in scope_accounts")
-        urls[scope] = f"{origin.rstrip('/')}/insert/{account}/prometheus/api/v1/write"
+        urls[scope] = tenant_write_url(config.get("public_write_origin", ""), account)
     return urls
 
 
 def retention_period(config):
-    retention = config.get("retention_period", "7d")
+    retention = config.get("retention_period", DEFAULT_RETENTION_PERIOD)
     if not isinstance(retention, str) or not re.fullmatch(r"[1-9][0-9]{0,4}[dwy]", retention):
-        raise ValueError("retention_period must be a positive duration such as 7d")
+        raise ValueError("retention_period must be a positive duration such as 30d")
     return retention
 
 

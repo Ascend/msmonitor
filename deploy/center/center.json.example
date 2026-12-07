@@ -9,7 +9,7 @@
     "demo-job": "REPLACE_DAEMON_CONTROL_TOKEN"
   },
   "scope_accounts": {},
-  "retention_period": "7d",
+  "retention_period": "30d",
   "cluster": {
     "namespace": "msmonitor-system",
     "image": "registry.example.com/msmonitor-center:release",

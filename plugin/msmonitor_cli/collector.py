@@ -28,6 +28,7 @@ MSPTI 采集，所以本进程收到 ``enabled=false`` 后继续常驻应答，�
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
@@ -66,6 +67,10 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
         if not reply:
             return False
         state["reply"] = reply
+        if doc.get("marker_added") is True:
+            logging.warning(
+                "Marker activity is required for step-based Trace and metrics and was enabled automatically."
+            )
         state["stop_reply"] = doc.get("stop_reply") or state.get("stop_reply")
     elif state.get("stop_reply"):
         # stop：沿用 start 时下发的 stop_reply，保证 rank 收到的是完整停止配置

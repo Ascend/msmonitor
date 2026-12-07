@@ -74,7 +74,7 @@ if(MSMONITOR_BUILD_PROCESS_RUNNER OR MSMONITOR_BUILD_TRACE)
 endif()
 
 if(MSMONITOR_BUILD_PROCESS_RUNNER)
-    add_library(msmonitor_process STATIC ProcessRunner.cpp)
+    add_library(msmonitor_process STATIC ProcessRunner.cpp ProcessHeartbeat.cpp)
     target_compile_options(msmonitor_process PRIVATE -fstack-protector-all -ftrapv)
     target_link_libraries(msmonitor_process
         PUBLIC msmonitor_process_core

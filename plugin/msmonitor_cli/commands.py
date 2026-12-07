@@ -526,10 +526,12 @@ def cmd_collect_start(args) -> int:
     cfg.output_dir = saved["output_dir"]
     if not cfg.job_id:
         cfg.job_id = saved.get("job_id") or ""
+    marker_added = "Marker" not in cfg.activity_kind
     validate_collect(cfg)
 
     payload = {
         "enabled": True,
+        "marker_added": marker_added,
         "reply": build_reply(cfg),
         "stop_reply": build_stop_reply(cfg),
     }

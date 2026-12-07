@@ -99,6 +99,16 @@ class ReplyFormatTest(unittest.TestCase):
         self.assertEqual(parsed["NPU_MONITOR_START"], "true")
         self.assertEqual(parsed["NPU_MONITOR_STOP"], "false")
 
+    def test_activity_subset_includes_step_markers(self):
+        for requested, expected in (
+            ("Communication", "Communication,Marker"),
+            ("Kernel,API", "Kernel,API,Marker"),
+            ("Marker,Communication", "Marker,Communication"),
+        ):
+            with self.subTest(requested=requested):
+                reply = _dyno_parse(self._reply(mspti_activity_kind=requested))
+                self.assertEqual(reply["MSPTI_ACTIVITY_KIND"], expected)
+
     def test_reply_should_not_end_with_newline_when_built(self):
         # 尾部换行会产生一个空行，dyno_str_to_json 虽会跳过，但报文应与 dyno 保持一致
         self.assertFalse(self._reply().endswith("\n"))
@@ -218,6 +228,11 @@ class ValidateTest(unittest.TestCase):
 
     def test_validate_should_allow_metric_with_system_trust(self):
         self._validate(monitor_target="metric", remote_write_url="https://center/api/write", token_file="/t")
+
+    def test_trace_accepts_original_job_id(self):
+        cfg = commands.load_config(_args(monitor_target="trace", job_id="team/train"))
+        commands._validate(cfg)
+        self.assertEqual(cfg.job_id, "team/train")
 
     def test_validate_should_preserve_trace_steps_per_file_values(self):
         self.assertEqual(MonitorConfig().trace_steps_per_file, 5)
@@ -692,6 +707,16 @@ class TerminateTest(unittest.TestCase):
 
 
 class CollectorTest(unittest.TestCase):
+    def test_only_implicit_marker_logs_a_warning(self):
+        state = {}
+        start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
+        with self.assertLogs(level="WARNING") as logs:
+            collector.apply_ctrl(state, {**start, "marker_added": True})
+            collector.apply_ctrl(state, {"enabled": False})
+            collector.apply_ctrl(state, {**start, "marker_added": False})
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("Marker activity is required", logs.records[0].getMessage())
+
     def test_group_request_preserves_start_and_stop_delivery(self):
         state = {}
         collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
