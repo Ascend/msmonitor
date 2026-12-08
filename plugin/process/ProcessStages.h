@@ -25,6 +25,8 @@ class StepAnalyser
     // The line reference is valid only during this call.
     virtual void ProcessLine(const JsonlLine &line) = 0;
     virtual void EndBatch(const ReadBatch &batch, const EmitStepData &emit) = 0;
+    // Largest observed step still awaiting publication, if the analyser buffers steps.
+    virtual std::optional<std::uint64_t> LastPendingStepId() const { return std::nullopt; }
     virtual void Finish(bool inputComplete, const EmitStepData &emit) = 0;
 };
 

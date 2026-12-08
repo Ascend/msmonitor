@@ -478,6 +478,15 @@ void StepDataAnalyser::ProcessLine(const JsonlLine &line) { impl_->ProcessLine(l
 
 void StepDataAnalyser::EndBatch(const ReadBatch &batch, const EmitStepData &emit) { impl_->EndBatch(batch, emit); }
 
+std::optional<std::uint64_t> StepDataAnalyser::LastPendingStepId() const
+{
+    if (impl_->steps_.empty())
+    {
+        return std::nullopt;
+    }
+    return impl_->steps_.rbegin()->first;
+}
+
 void StepDataAnalyser::Finish(bool inputComplete, const EmitStepData &emit)
 {
     const auto completion = inputComplete ? StepCompletion::EndOfInput : StepCompletion::Stopped;

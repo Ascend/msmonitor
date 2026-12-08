@@ -120,6 +120,7 @@ class RankWorker
     RankWorker &operator=(RankWorker &&) = delete;
 
     std::uint64_t ProcessId() const { return processId_; }
+    void RequestTraceFlush() { processor_->RequestTraceFlush(); }
 
     bool IsRunning() const { return running_.load(); }
 
@@ -224,6 +225,14 @@ class RankSupervisor
         }
         groupRequestIssued_ = true;
         return true;
+    }
+
+    void RequestTraceFlush()
+    {
+        if (config_.enableTrace)
+        {
+            ++traceFlushGeneration_;
+        }
     }
 
     ~RankSupervisor() { Stop(); }
@@ -390,6 +399,8 @@ class RankSupervisor
     // 新 rank 建 worker，pid 变化重建，文件消失回收。
     void Reconcile()
     {
+        // Include ranks whose JSONL was already on disk when collect stop was requested.
+        const auto flushGeneration = traceFlushGeneration_.load();
         std::map<std::int64_t, RankFile> latestFiles;
         if (!Scan(latestFiles))
         {
@@ -433,10 +444,20 @@ class RankSupervisor
         {
             heartbeat_->Update(std::move(sources));
         }
+        if (flushGeneration != lastTraceFlush_)
+        {
+            for (const auto &entry : workers_)
+            {
+                entry.second->RequestTraceFlush();
+            }
+            lastTraceFlush_ = flushGeneration;
+        }
     }
 
     std::atomic<bool> firstStepComplete_{false};
     bool groupRequestIssued_{false};  // PollGroupRequest is serialized by g_runnerMutex.
+    std::atomic<std::uint64_t> traceFlushGeneration_{0};
+    std::uint64_t lastTraceFlush_{0};
     RunnerConfig config_;
     std::unique_ptr<ProcessHeartbeat> heartbeat_;
     std::atomic<bool> stopped_{false};
@@ -490,6 +511,15 @@ bool PollGroupRequest()
 {
     std::lock_guard<std::mutex> lock(g_runnerMutex);
     return g_supervisor && g_supervisor->PollGroupRequest();
+}
+
+void RequestTraceFlush()
+{
+    std::lock_guard<std::mutex> lock(g_runnerMutex);
+    if (g_supervisor)
+    {
+        g_supervisor->RequestTraceFlush();
+    }
 }
 
 void Stop()

@@ -381,6 +381,7 @@ PYBIND11_MODULE(IPCMonitor_C, m)
             return msmonitor::process_runner::Start(cfg);
         },
         py::arg("config"));
+    m.def("process_request_trace_flush", &msmonitor::process_runner::RequestTraceFlush);
     m.def("process_poll_group_request", &msmonitor::process_runner::PollGroupRequest);
     m.def("process_stop", []() -> void { msmonitor::process_runner::Stop(); });
 }

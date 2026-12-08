@@ -638,14 +638,40 @@ class ProcessorMainTest(unittest.TestCase):
         self.assertTrue(doc["enable_trace"])
         self.assertTrue(doc["enable_metric"])
 
-    def _run_main(self, fake_ipc, argv=None):
+    def _run_main(self, fake_ipc, argv=None, state_dir=None):
         fake_pkg = SimpleNamespace(ipcmonitor_C_module=fake_ipc)
-        with mock.patch.dict(sys.modules, {"IPCMonitor": fake_pkg}):
-            with (
-                mock.patch("sys.stdout", new_callable=io.StringIO),
-                mock.patch("sys.stderr", new_callable=io.StringIO),
-            ):
-                return processor.main(argv or ["--output-dir", "/d"])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(processor, "DEFAULT_STATE_DIR", state_dir or tmp),
+            mock.patch.dict(sys.modules, {"IPCMonitor": fake_pkg}),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+            mock.patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            return processor.main(argv or ["--output-dir", "/d"])
+
+    def test_collect_stop_requests_one_trace_flush_after_collector_ack(self):
+        with (
+            tempfile.TemporaryDirectory() as state_dir,
+            mock.patch.object(commands, "DEFAULT_STATE_DIR", state_dir),
+            mock.patch.object(commands, "_running_pid", return_value=123),
+            mock.patch.object(commands, "_running_processor_pid", return_value=456),
+            mock.patch.object(commands, "_socket_path", return_value="/collector.sock"),
+            mock.patch.object(commands, "_send_ctrl", side_effect=[(False, "timeout"), (True, "")]),
+            mock.patch.object(processor, "install_stop_signals") as stop_signal,
+            mock.patch.object(processor.time, "sleep"),
+        ):
+            request = Path(state_dir) / config.TRACE_FLUSH_FILE
+            with self.assertRaises(ConfigError):
+                commands.cmd_collect_stop(_args())
+            self.assertFalse(request.exists())
+            self.assertEqual(commands.cmd_collect_stop(_args()), commands.EXIT_OK)
+
+            ipc = mock.Mock()
+            ipc.process_poll_group_request.return_value = False
+            stop_signal.return_value.is_set.side_effect = [False, False, True]
+            self.assertEqual(self._run_main(ipc, state_dir=state_dir), 0)
+            ipc.process_request_trace_flush.assert_called_once_with()
+            self.assertFalse(request.exists())
 
     def test_main_should_fail_when_extension_lacks_process_api(self):
         self.assertEqual(self._run_main(SimpleNamespace()), 1)

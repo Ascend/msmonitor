@@ -32,7 +32,14 @@ import time
 from typing import List, Optional
 
 from .commands import _send_ctrl, _socket_path
-from .config import DEFAULT_STATE_DIR, MonitorConfig, install_stop_signals, normalize_monitor_target
+from .config import (
+    DEFAULT_STATE_DIR,
+    TRACE_FLUSH_FILE,
+    MonitorConfig,
+    install_stop_signals,
+    normalize_monitor_target,
+    state_file,
+)
 
 POLL_INTERVAL_S = 1.0
 # 默认值只存于 MonitorConfig，避免 CLI / 子进程两处漂移
@@ -130,7 +137,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         flush=True,
     )
     control = MonitorConfig(state_dir=os.path.expanduser(DEFAULT_STATE_DIR))
+    flush_request = state_file(control.state_dir, TRACE_FLUSH_FILE)
     while not stop_signal.is_set():
+        try:
+            flush_request.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"could not consume trace flush request: {exc}", file=sys.stderr, flush=True)
+        else:
+            ipc.process_request_trace_flush()
         if ipc.process_poll_group_request():
             path = _socket_path(control)
             ok, reason = _send_ctrl(path, {"group_request": True}) if path else (False, "collector unavailable")

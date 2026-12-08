@@ -46,6 +46,8 @@ class Processor
     // Blocking and single-use. Poll for new data until RequestStop().
     void Run();
     void PublishGroups(GroupSnapshot groups);
+    // Flush through the next input snapshot once its observed steps are published.
+    void RequestTraceFlush();
 
     // Thread-safe stop request. Normal shutdown drains published steps; stage calls must return in finite time.
     void RequestStop();

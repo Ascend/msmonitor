@@ -51,6 +51,7 @@ READY_FILE = ".ready"
 SOCKET_FILE = ".socket"
 CONFIG_FILE = ".config.json"
 PROCESSOR_PID_FILE = ".processor.pid"
+TRACE_FLUSH_FILE = ".trace-flush"
 ENROLLMENT_DIR = Path("/etc/msmonitor/enrollment")
 
 
