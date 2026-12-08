@@ -93,7 +93,7 @@ def main() -> int:
 
     if not ipc.serve_start("dynolog"):
         print(
-            "failed to bind dynolog socket, another collector may be running (state_dir={})".format(state_dir),
+            "failed to start msmonitor collector",
             file=sys.stderr,
         )
         return 1

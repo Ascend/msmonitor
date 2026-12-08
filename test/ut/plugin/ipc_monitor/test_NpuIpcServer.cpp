@@ -162,6 +162,65 @@ TEST(NpuIpcServerTest, TestReplyShouldReturnFalseWhenArgumentEmpty)
     EXPECT_FALSE(server.Reply("somewhere", MSG_TYPE_REQUEST, ""));
 }
 
+namespace
+{
+// socket 路径与 NpuIpcEndPoint 内部保持一致：$HOME/<Name()>.sock
+std::string SocketPathOf(const NpuIpcServer &server)
+{
+    return GetCurrentUserHomePath() + "/" + server.Name() + ".sock";
+}
+}  // namespace
+
+TEST(NpuIpcServerTest, TestSocketFileShouldPersistAfterDestruction)
+{
+    const std::string name = UniqueName("ut_persist");
+    std::string sockPath;
+    {
+        NpuIpcServer server(name);
+        sockPath = SocketPathOf(server);
+        EXPECT_EQ(access(sockPath.c_str(), F_OK), 0);
+    }
+    // 析构只关闭 fd，不删除 socket 文件，训练侧此时仍可能向该路径发送消息
+    EXPECT_EQ(access(sockPath.c_str(), F_OK), 0);
+    unlink(sockPath.c_str());
+}
+
+TEST(NpuIpcServerTest, TestRestartShouldReuseLeftoverSocketFile)
+{
+    const std::string name = UniqueName("ut_restart");
+    std::string sockPath;
+    std::string instanceName;
+    {
+        NpuIpcServer server(name);
+        instanceName = server.Name();
+        sockPath = SocketPathOf(server);
+    }
+    ASSERT_EQ(access(sockPath.c_str(), F_OK), 0);
+    // 已退出的实例留下的 socket 文件应被下次启动的 unlink + bind 覆盖，而不是阻塞启动
+    EXPECT_NO_THROW({
+        NpuIpcServer server(name);
+        EXPECT_EQ(server.Name(), instanceName);
+    });
+    unlink(sockPath.c_str());
+}
+
+TEST(NpuIpcServerTest, TestConstructShouldFailWhenSocketInUse)
+{
+    const std::string name = UniqueName("ut_inuse");
+    NpuIpcServer first(name);
+    const std::string sockPath = SocketPathOf(first);
+    try
+    {
+        NpuIpcServer second(name);
+        FAIL() << "constructing a second server on the same socket should fail";
+    }
+    catch (const std::runtime_error &e)
+    {
+        EXPECT_NE(std::string(e.what()).find("already in use"), std::string::npos);
+    }
+    unlink(sockPath.c_str());
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

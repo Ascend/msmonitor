@@ -364,7 +364,7 @@ def _ensure_collector(cfg: MonitorConfig) -> int:
         pid = _running_pid(cfg)
         if pid:
             return pid
-        if not _pid_alive(proc.pid):
+        if proc.poll() is not None:
             break
         time.sleep(0.05)
 

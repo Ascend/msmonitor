@@ -77,12 +77,12 @@ class NpuIpcEndPoint final
             // 与“同一 socket 独占、冲突时启动失败”的语义不符。
             if (IsSocketInUse(address.sun_path))
             {
+                // 占用者通常是 dynolog daemon，或刚 stop 尚未退出的 collector
                 close(socketFd);
                 socketFd = -1;
                 throw std::runtime_error("Socket path is already in use: " + std::string(address.sun_path) +
-                                         IPC_ERROR(ErrCode::PARAM));
+                                         " (typically the dynolog daemon or a collector still shutting down)");
             }
-            socketPath_ = address.sun_path;
             ret = unlink(address.sun_path);
             // 无残留文件时 unlink 返回 ENOENT，属正常情况
             if (ret == -1 && errno != ENOENT)
@@ -106,28 +106,10 @@ class NpuIpcEndPoint final
                 throw std::runtime_error("Chmod failed, error is " + std::string(strerror(errno)) +
                                          IPC_ERROR(ErrCode::PARAM));
             }
-            // 记录创建时的 inode，析构时据此判断路径是否已被其他实例重新绑定。
-            if (stat(address.sun_path, &socketStat_) == 0)
-            {
-                hasSocketStat_ = true;
-            }
         }
     }
 
-    ~NpuIpcEndPoint()
-    {
-        close(socketFd);
-        if (socketPath_.empty())
-        {
-            return;
-        }
-        struct stat current = {};
-        if (hasSocketStat_ && stat(socketPath_.c_str(), &current) == 0 && current.st_dev == socketStat_.st_dev &&
-            current.st_ino == socketStat_.st_ino)
-        {
-            (void)unlink(socketPath_.c_str());
-        }
-    }
+    ~NpuIpcEndPoint() { close(socketFd); }
 
     [[nodiscard]] auto BuildSendNpuCtxt(const std::string &desAddrName, const std::vector<NpuPayLoad> &npuPayLoad,
                                         const std::vector<fileDesT> &fileDes, bool isAbstract = false)
@@ -262,9 +244,6 @@ class NpuIpcEndPoint final
 
    protected:
     fileDesT socketFd = -1;
-    std::string socketPath_;
-    struct stat socketStat_ = {};
-    bool hasSocketStat_ = false;
 
     // 探测路径型 socket 是否仍有活跃监听者：Unix 域数据报 connect 到无监听者的路径返回
     // ECONNREFUSED，据此区分“已退出实例的残留文件”与“仍在运行的实例”。
