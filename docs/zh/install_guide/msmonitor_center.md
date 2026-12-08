@@ -28,7 +28,7 @@ flowchart LR
 
 **复制下面整段。** 在提示时确认训练节点可达的本机 IPv4 和镜像标签。只检测到一个镜像时可直接回车。同一终端中，这段命令还会准备后面用到的就绪检查。端口空闲时保留默认值。如果提示端口占用，在粘贴代码前只改被占用的那一行，填写宿主机上的空闲端口。
 
-已有中心或要从零测试时，在粘贴前把 `NAME` 改成未用过的名字。启动命令会用它作为容器名，将数据保存到 `${NAME}-data`，并将宿主机配置和日志放在 `$HOME/$NAME` 下。并行运行多个实例时，还要分别配置空闲端口。
+另起实例或从零测试时，在粘贴前把 `NAME` 改成未用过的名字，并为各实例配置空闲端口。重建已有中心时，先按[清理环境](#清理环境)停止并改名备份旧容器，再使用原来的 `NAME`。启动命令用 `NAME` 作为容器名，数据保存在 `${NAME}-data`，宿主机配置保存在 `$HOME/$NAME` 下。
 
 ```bash
 NAME=msmonitor-center  # Docker 容器名。首次鉴权可用 msmonitor-center-auth，从零测试可用 msmonitor-clean-test
@@ -50,7 +50,7 @@ check_target() {
   ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$CENTER_IP" ||
     { echo "请从本机 IPv4 列表中选择中心地址"; return 1; }
   if docker container inspect "$NAME" >/dev/null 2>&1; then
-    echo "容器名 $NAME 已被占用。另起实例时，请回到准备步骤修改 NAME。"
+    echo "容器名 $NAME 已被占用。重建时请先停止并改名备份旧容器；另起实例时请修改 NAME。"
     return 1
   fi
   docker image inspect "$CENTER_IMAGE" --format '镜像架构：{{.Architecture}}'
@@ -83,10 +83,7 @@ CENTER_URL="http://$CENTER_IP:$CENTER_PORT"
 (
   set -eu
   check_target
-  logs="$HOME/$NAME/logs"
-  install -d -m 0770 -g "$(id -g)" "$logs"
-  docker run -d --name "$NAME" --group-add "$(id -g)" \
-    --mount "type=bind,src=$logs,dst=/data/logs" \
+  docker run -d --name "$NAME" \
     -p "$CENTER_IP:$CENTER_PORT:8443" -p "127.0.0.1:$GRAFANA_PORT:3000" \
     -v "$NAME-data:/data" "$CENTER_IMAGE" --remote-write-url "$CENTER_URL"
   wait_center "$NAME"
@@ -115,7 +112,7 @@ CENTER_URL="http://$CENTER_IP:$CENTER_PORT"
 
 ### 启动并验证鉴权
 
-以下为 **IP 地址 + 7 天测试证书** 的首次部署流程。已有证书时，先按[使用已有证书](#使用已有证书)准备文件。容器名沿用准备步骤的 `NAME`，配置保存在 `$HOME/$NAME/config`。重建已有中心时，请把 `NAME` 设为它原来的容器名，以复用对应的卷和配置。
+以下为 **IP 地址 + 7 天测试证书** 的首次部署流程。已有证书时，先按[使用已有证书](#使用已有证书)准备文件。容器名沿用准备步骤的 `NAME`，配置保存在 `$HOME/$NAME/config`。重建已有中心时，先按[清理环境](#清理环境)停止并改名备份旧容器，再用原 `NAME`、原卷和原配置部署。使用共享接入时，在提示处重新输入原共享目录。
 
 首次部署需要换容器名或端口时，在同一个终端执行下面的命令，再执行后面的启动代码。为新实例填写未用过的 `NAME`，并按需修改两个端口。沿用准备步骤的设置时，直接执行启动代码。
 
@@ -199,14 +196,14 @@ for role, token in tokens.items():
 print("中心配置：", config)
 print("客户端凭据：", out)
 PY
-    chgrp "$group" "$STATE/config/center.json"
-    chmod 0640 "$STATE/config/center.json"
     access+=(-e MSMONITOR_GRAFANA_TENANT="$TENANT_ID")
   fi
-  install -d -m 0770 -g "$group" "$STATE/logs"
+  if [ -e "$STATE/config/center.json" ]; then
+    chgrp "$group" "$STATE/config/center.json"
+    chmod 0640 "$STATE/config/center.json"
+  fi
   docker run -d --name "$NAME" --restart unless-stopped --stop-timeout 45 \
     -p "$CENTER_IP:$CENTER_PORT:8443" -p "127.0.0.1:$GRAFANA_PORT:3000" \
-    --mount "type=bind,src=$STATE/logs,dst=/data/logs" \
     --mount "type=bind,src=$STATE/config,dst=/etc/msmonitor,readonly" \
     --mount "type=volume,src=$NAME-data,dst=/data" \
     "${access[@]}" "$CENTER_IMAGE" "${args[@]}"
@@ -314,7 +311,11 @@ read -rp '要检查的中心容器名：' NAME
 docker inspect "$NAME" --format '{{range .Mounts}}{{.Type}} {{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
 ```
 
-用 `docker stop -t 45 "$NAME"` 暂停，用 `docker start "$NAME"` 恢复。需要更换镜像时，停止旧容器并改名备份，再用原容器名、原卷和原凭据部署。
+用 `docker stop -t 45 "$NAME"` 暂停，用 `docker start "$NAME"` 恢复。需要重建或更换镜像时，先执行下面的命令释放原容器名，再用原 `NAME`、原卷和原凭据部署。若备份名已存在，先选一个空闲的备份名。
+
+```bash
+docker stop -t 45 "$NAME" && docker rename "$NAME" "$NAME-before-rebuild"
+```
 
 **仅当确认要永久清空该测试中心时**，执行下面一段。命令从实际挂载中取出 `/data` 对应的命名卷，并要求输入卷名确认。删除该卷会清除训练指标、会话和看板状态。宿主机上的显式凭据和共享目录中的文件另行保管。
 
@@ -331,7 +332,7 @@ docker inspect "$NAME" --format '{{range .Mounts}}{{.Type}} {{.Source}} -> {{.De
 
 ## 常见问题
 
-查看启动和故障信息可运行 `docker logs --tail 50 "$NAME"`。支持组件日志落盘的镜像将明细写到宿主机 `$HOME/$NAME/logs/center.log`。
+查看中心启动和故障信息可运行 `docker logs --tail 50 "$NAME"`。
 
 | 现象 | 处理方式 |
 | --- | --- |
