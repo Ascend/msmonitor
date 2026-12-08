@@ -15,6 +15,7 @@
  * See the Mulan PSL v2 for more details.
  * -------------------------------------------------------------------------
  */
+#include <glog/logging.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -62,8 +63,10 @@ PYBIND11_MODULE(msmonitor_cli_C, m)
                 g_ipcServer = std::make_unique<dynolog_npu::ipc_monitor::NpuIpcServer>(name);
                 return true;
             }
-            catch (const std::exception&)
+            catch (const std::exception& e)
             {
+                // 具体失败原因（占用、unlink/bind 失败等）只在这里能拿到，必须落日志。
+                LOG(ERROR) << "failed to start ipc server: " << e.what();
                 g_ipcServer.reset();
                 return false;
             }
