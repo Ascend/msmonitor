@@ -235,8 +235,8 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
     {
         for (const auto *side : {"Host", "Device"})
         {
-            const nlohmann::json marker = {{"kind", "Marker"}, {"name", "step " + std::to_string(id)},
-                                           {"sourceKind", side}, {"domain", "default"},
+            const nlohmann::json marker = {{"kind", "Marker"},    {"name", "step " + std::to_string(id)},
+                                           {"sourceKind", side},  {"domain", "default"},
                                            {"startNs", id * 100}, {"endNs", (id + 1) * 100}};
             Append("msmonitor_10_100_2.jsonl", marker.dump() + "\n");
         }
