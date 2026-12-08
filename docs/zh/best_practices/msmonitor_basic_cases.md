@@ -238,7 +238,7 @@ python -c "import torch_npu; torch_npu.profiler.profiler.analyse('/tmp/profile_d
 ### npu-monitor 子命令
 
 > [!NOTE] Note
-> npu-monitor 子命令底层依赖 [msPTI](https://gitcode.com/Ascend/mspti) 接口，实现轻量化数据采集，由于 msPTI 实现机制的变更，CANN 9.0.0 之前的版本，在拉起训练前，需要设置 LD_PRELOAD 环境变量，指向 msPTI 库的路径，示例如下，CANN 9.0.0 及之后版本无需设置。
+> npu-monitor 子命令底层依赖 [msPTI](https://gitcode.com/Ascend/mspti) 接口，实现轻量化数据采集，由于 msPTI 实现机制的变更，CANN 9.0.0 之前的版本，在拉起推理服务前，需要设置 LD_PRELOAD 环境变量，指向 msPTI 库的路径，示例如下，CANN 9.0.0 及之后版本无需设置。
 
 ```bash
 # export LD_PRELOAD=<CANN Toolkit安装路径>/cann/lib64/libmspti.so
