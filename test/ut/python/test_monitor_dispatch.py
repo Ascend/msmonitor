@@ -361,18 +361,36 @@ class MonitorDispatchTest(unittest.TestCase):
             self._monitor()._cleanup_log_symlinks(out_dir)
         self.assertTrue(os.path.lexists(link))
 
-    def test_package_init_exports_public_api(self):
-        # 包入口是相对导入，按真实文件名执行才能覆盖 __init__.py
+    @staticmethod
+    def _exec_package_init():
+        # 包入口是相对导入，按真实文件名执行才能覆盖 __init__.py；对外 API 由模块级 __getattr__ 按需导入，
+        # 需通过模块对象访问
         init_path = os.path.join(_IPCMONITOR_DIR, "__init__.py")
         with open(init_path, encoding="utf-8") as f:
             code = compile(f.read(), init_path, "exec")
-        namespace = {"__name__": "IPCMonitor", "__package__": "IPCMonitor", "__file__": init_path}
-        exec(code, namespace)  # pylint: disable=exec-used
-        self.assertIs(namespace["Monitor"], Monitor)
+        module = types.ModuleType("IPCMonitor")
+        module.__package__ = "IPCMonitor"
+        module.__file__ = init_path
+        exec(code, module.__dict__)  # pylint: disable=exec-used
+        return module
+
+    def test_package_init_exports_public_api(self):
+        module = self._exec_package_init()
+        self.assertIs(module.Monitor, Monitor)
         self.assertEqual(
-            namespace["__all__"],
+            module.__all__,
             ["PyDynamicMonitorProxy", "ActivityKind", "DcmiLayer", "Monitor"],
         )
+
+    def test_package_init_should_not_import_submodules_when_loaded(self):
+        # 加载包入口不得导入任何子模块，否则只用包内纯 Python 模块时也会加载 C 扩展
+        loaded = set(sys.modules)
+        with mock.patch("importlib.import_module", side_effect=AssertionError("eager import")):
+            self._exec_package_init()
+        self.assertEqual(set(sys.modules), loaded)
+        with mock.patch("importlib.import_module", return_value=sys.modules["IPCMonitor.monitor"]) as importer:
+            self.assertIs(self._exec_package_init().Monitor, Monitor)
+            importer.assert_called_once_with(".monitor", "IPCMonitor")
 
     def test_native_loader_binds_installed_extension(self):
         # 先放入假扩展，再执行真实 _ipcmonitor_C.py，避免去加载本机 .so

@@ -89,7 +89,7 @@ def main() -> int:
     state_dir = STATE_DIR
     state_dir.mkdir(parents=True, exist_ok=True)
 
-    from IPCMonitor import ipcmonitor_C_module as ipc
+    from msmonitor_cli import msmonitor_cli_C as ipc  # pylint: disable=no-name-in-module
 
     if not ipc.serve_start("dynolog"):
         print(

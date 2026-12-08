@@ -55,12 +55,26 @@ file(GLOB_RECURSE IPC_SOURCES
 file(GLOB_RECURSE SECUREC_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/securec/src/*.c)
 # The process trace library supplies the shared DB schema implementation.
 list(REMOVE_ITEM IPC_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/db/DataBase.cpp")
+# The IPC server is only used by the CLI extension.
+list(REMOVE_ITEM IPC_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/NpuIpcServer.cpp")
 
 set(SOURCES
     bindings.cpp
     ${IPC_SOURCES}
     ${SECUREC_SOURCES}
     ${sqlite3_SOURCES}
+)
+
+set(MSMONITOR_COMPILE_OPTIONS
+    -fPIC
+    -fstack-protector-all
+    -ftrapv
+)
+
+set(MSMONITOR_LINK_OPTIONS
+    -Wl,-z,relro,-z,now,-z,noexecstack
+    -Wl,--exclude-libs,libcurl.a:libsnappy.a:libssl.a:libcrypto.a
+    -s
 )
 
 add_library(IPCMonitor MODULE ${SOURCES})
@@ -81,17 +95,9 @@ target_link_libraries(IPCMonitor PRIVATE
     msmonitor_process
 )
 
-target_compile_options(IPCMonitor PRIVATE
-    -fPIC
-    -fstack-protector-all
-    -ftrapv
-)
+target_compile_options(IPCMonitor PRIVATE ${MSMONITOR_COMPILE_OPTIONS})
 
-target_link_options(IPCMonitor PRIVATE
-    -Wl,-z,relro,-z,now,-z,noexecstack
-    -Wl,--exclude-libs,libcurl.a:libsnappy.a:libssl.a:libcrypto.a
-    -s
-)
+target_link_options(IPCMonitor PRIVATE ${MSMONITOR_LINK_OPTIONS})
 
 set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O0 -g")
 set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -g")
@@ -100,9 +106,38 @@ set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -O0 -g")
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -D_FORTIFY_SOURCE=2 -O2")
 set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -D_FORTIFY_SOURCE=2 -O2")
 
-# Include the complete process runtime in the wheel's native extension.
+# Include the complete process runtime in the CLI native extension.
 set(MSMONITOR_BUILD_PROCESS_RUNNER ON)
 add_subdirectory(process)
+
+# CLI-only extension: IPC server and data processing, without the mspti dependency.
+add_library(msmonitor_cli_C MODULE
+    bindings_cli.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/NpuIpcServer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/utils/utils.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/dcmi/DcmiApiLoader.cpp
+    ${SECUREC_SOURCES}
+    ${sqlite3_SOURCES}
+)
+
+set_target_properties(msmonitor_cli_C
+    PROPERTIES
+    OUTPUT_NAME msmonitor_cli_C
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_INSTALL_PREFIX}/msmonitor_cli
+    PREFIX  ""
+)
+
+target_link_libraries(msmonitor_cli_C PRIVATE
+    pybind11::module
+    pthread
+    dl
+    ${glog_LIBRARIES}
+    msmonitor_process
+)
+
+target_compile_options(msmonitor_cli_C PRIVATE ${MSMONITOR_COMPILE_OPTIONS})
+
+target_link_options(msmonitor_cli_C PRIVATE ${MSMONITOR_LINK_OPTIONS})
 
 add_custom_command(
     TARGET IPCMonitor POST_BUILD

@@ -15,12 +15,15 @@ import logging
 import os
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from statistics import median
 from threading import BoundedSemaphore
 from urllib.parse import parse_qs, urlsplit
 
+from l2 import Selection
+from l2_ranks import FIELDS as COVERAGE_FIELDS
+from operator_ranks import rank_intervals, selected_operators
+from operator_trends import OPERATOR_KINDS
 from prometheus import Prometheus, PrometheusError
-from summary import DOMAIN_TYPES, OPERATOR_KINDS, Summary
+from summary import Summary
 
 
 def setting_metric(name):
@@ -37,80 +40,80 @@ def milliseconds(text):
     return value
 
 
-def integers(text):
-    if not text.strip():
-        return set()
+def rank_ids(text):
     values = {int(part) for part in re.split(r"[ ,，]+", text.strip()) if part}
     if any(value < 0 for value in values):
-        raise ValueError("Step 和 Rank 必须为非负整数")
+        raise ValueError("Rank 必须为非负整数")
     return values
 
 
-def table(rows, layout, domain_type, search, sort, descending, page):
-    fields = {
-        "tail": (
-            "group",
-            "type",
-            "count",
-            "median",
-            "fast",
-            "fastMs",
-            "slow",
-            "slowMs",
-            "positive",
-            "negative",
-            "tail",
-        ),
-        "offset": ("group", "type", "count", "median", "baseline", "offset", "rate"),
-    }[layout]
-    if sort not in fields:
-        sort = layout
-    rows = [
-        row
-        for row in rows
-        if (not domain_type or row["type"] == domain_type) and search.lower() in row["group"].lower()
-    ]
-    defined = [row for row in rows if row[sort] is not None]
-    undefined = [row for row in rows if row[sort] is None]
-    defined.sort(key=lambda row: row["group"])
-    defined.sort(key=lambda row: row[sort], reverse=descending)
-    ordered = defined + sorted(undefined, key=lambda row: row["group"])
-    page = max(1, min(page, (len(ordered) + 19) // 20))
-    maximum = max((abs(row[sort]) for row in rows if isinstance(row[sort], (int, float))), default=0)
-    return {
-        "total": len(ordered),
-        "page": page,
-        "scale": maximum,
-        "rows": [{field: row[field] for field in fields} for row in ordered[(page - 1) * 20 : page * 20]],
-    }
+def domain_selections(raw, allow_source=False):
+    if not raw:
+        return (Selection(),)
+    items = json.loads(raw)
+    if not isinstance(items, list) or not items:
+        raise ValueError("selections 必须是非空列表")
+    result = []
+    for item in items:
+        if not isinstance(item, dict) or item.keys() - {"group", "framework", "source"}:
+            raise ValueError("通信域筛选无效")
+        domain_fields = item.keys() & {"group", "framework"}
+        if len(domain_fields) > 1 or not all(isinstance(value, str) for value in item.values()):
+            raise ValueError("每项请选择框架域或具体分组")
+        field = next(iter(domain_fields), "")
+        if field == "group" and not item[field]:
+            raise ValueError("分组 ID 不能为空")
+        source = item.get("source", "")
+        if source and (not allow_source or source not in ("Host", "Device")):
+            raise ValueError("采集来源无效")
+        result.append(Selection(field, item.get(field, ""), source))
+    return tuple(result)
 
 
-def rank_offset_rows(offsets, direction, limit):
-    if direction == "positive":
-        ordered = sorted((row for row in offsets if row[2] > 0), key=lambda row: (-row[2], row[0]))
-    elif direction == "negative":
-        ordered = sorted((row for row in offsets if row[2] < 0), key=lambda row: (row[2], row[0]))
-    else:
-        ordered = sorted(offsets, key=lambda row: (-abs(row[2]), row[0]))
-    return [{"rank": rank, "ms": duration, "offset": offset} for rank, duration, offset in ordered[:limit]]
+def rank_pagination(arg, sort_by_rank, default_size, max_size):
+    order = arg("order", "asc" if sort_by_rank else "desc")
+    size = int(arg("page_size", default_size))
+    if order not in ("asc", "desc") or not 1 <= size <= max_size:
+        raise ValueError("Rank 表的排序或分页参数无效")
+    return order == "desc", int(arg("page", "1")), size
 
 
-def rank_result(rows, group, basis, kind, direction, limit, threshold):
-    domain = next((row for row in rows if row["group"] == group), None)
-    result = {"rows": [], "count": 0, "baseline": None, "positive": 0, "negative": 0, "status": ""}
-    if domain is None:
-        return result
-    baseline = domain["baseline" if basis == "peers" else "median"]
-    result.update(count=domain["count"], baseline=baseline)
-    if baseline is None:
-        result["status"] = "无可比基线"
-        return result
-    offsets = [(rank, duration, duration - baseline) for rank, duration in domain["values"].items()]
-    result["positive"] = sum(offset > threshold for _, _, offset in offsets)
-    result["negative"] = sum(offset < -threshold for _, _, offset in offsets)
-    direction = direction or ("positive" if kind == "Kernel" else "both")
-    result["rows"] = rank_offset_rows(offsets, direction, limit)
-    return result
+def operator_rank_request(summary, path, arg, scope, start, end, history):
+    step = milliseconds(arg("step"))
+    views = domain_selections(arg("selections"))
+    if len(views) != 1:
+        raise ValueError("请选择一个框架域或分组")
+    view = views[0]
+    if path == "group-search":
+        mode, limit = arg("list"), int(arg("limit", "20"))
+        if mode not in ("frameworks", "groups", "ranks") or not 1 <= limit <= 64:
+            raise ValueError("分组搜索类型或数量无效")
+        return summary.operator_ranks.search(
+            scope, start, end, step, mode, view, arg("framework", None), arg("q").strip(), limit, history
+        )
+    ranges = rank_intervals(arg("ranks"))
+    if path == "operator-rank-options":
+        return summary.operator_ranks.options(scope, start, end, step, view, ranges, history)
+    ops = selected_operators(arg("operators", "{}"))
+    field = arg("sort", "rank")
+    sort = None if field == "rank" else tuple(field.split(":", 1))
+    if sort is not None and sort not in ops:
+        raise ValueError("Rank 算子排序字段无效")
+    descending, page, size = rank_pagination(arg, sort is None, default_size=32, max_size=64)
+    return summary.operator_ranks.query(
+        scope,
+        start,
+        end,
+        step,
+        view,
+        ranges,
+        ops,
+        sort,
+        descending,
+        page,
+        size,
+        history,
+    )
 
 
 def dispatch(summary, path, params):
@@ -120,109 +123,91 @@ def dispatch(summary, path, params):
     if path == "health":
         return {"ok": True}
 
-    scope = {"job_name": arg("job"), "run_id": arg("run")}
-    if not all(scope.values()):
-        raise ValueError("请选择 job_name 和 run_id")
+    scope = {"job_name": arg("job")}
+    if not scope["job_name"]:
+        raise ValueError("请选择 job_name")
     if path == "recent":
         return summary.recent(scope)
+    if path == "nodes":
+        return summary.nodes(scope)
 
     start, end = milliseconds(arg("from")), milliseconds(arg("to"))
     if start > end:
         raise ValueError("时间范围无效")
+
+    def history():
+        return summary.group_history(scope, start, end)
+
     if path == "overview":
-        return {"rows": summary.overview_rows(scope, start, end)}
+        return summary.overview_result(scope, start, end)
     if path == "rank-trend":
         rank = milliseconds(arg("rank"))
         return {"rows": summary.rank_trend(scope, start, end, rank, arg("all") == "true")}
     if path == "groups":
+        return {"groups": summary.group_list(scope, start, end)}
+    if path == "coverage-ranks":
+        views = domain_selections(arg("selections"))
         step = milliseconds(arg("step")) if arg("step") else None
-        return {"groups": summary.group_list(scope, start, end, step)}
-    if path in {"ranges", "coverage"}:
+        sort = arg("sort", "uncovered_communication")
+        if sort not in (*COVERAGE_FIELDS, "rank"):
+            raise ValueError("Rank 表的排序或分页参数无效")
+        descending, page, size = rank_pagination(arg, sort == "rank", default_size=64, max_size=200)
+        return summary.coverage_ranks.query(
+            scope,
+            start,
+            end,
+            step,
+            rank_ids(arg("ranks")),
+            views,
+            history,
+            sort,
+            descending,
+            page,
+            size,
+        )
+    if path in {"ranges", "coverage-duration"}:
         return summary.l2(
             scope,
             start,
             end,
             path,
-            arg("group"),
-            integers(arg("steps")),
-            integers(arg("ranks")),
-            set(params.get("name", [])),
-            arg("source"),
+            rank_ids(arg("ranks")),
+            domain_selections(arg("selections"), allow_source=path == "ranges"),
+            progressive=arg("progressive") == "true",
         )
-
-    kind = arg("kind", "Kernel")
-    if path in {"operator-trend-options", "operator-trend", "operator-trends"}:
-        rank = arg("rank")
-        if rank and (not rank.isascii() or not rank.isdecimal()):
-            raise ValueError("Rank 必须为非负整数")
-        if path == "operator-trend-options":
-            return summary.operator_trend_options(scope, start, end, rank)
+    if path in {"operator-ranks", "operator-rank-options", "group-search"}:
+        return operator_rank_request(summary, path, arg, scope, start, end, history)
+    if path == "rank-search":
+        limit = int(arg("limit", "20"))
+        if not 1 <= limit <= 100:
+            raise ValueError("Rank 搜索数量必须在 1 到 100 之间")
+        return summary.search_ranks(scope, start, end, arg("q").strip(), limit)
+    if path == "operator-trend-options":
+        return summary.domain_trends.query(scope, start, end, domain_selections(arg("selections")), history)
+    if path in {"operator-trends", "kde-options", "kde"}:
+        kind = arg("kind", "Kernel")
         if kind not in OPERATOR_KINDS:
             raise ValueError("算子类别无效")
-        operators = [arg("operator")] if path == "operator-trend" else json.loads(arg("operators", "[]"))
-        if (
-            not isinstance(operators, list)
-            or not operators
-            or not all(isinstance(name, str) and name for name in operators)
-        ):
-            raise ValueError("请选择算子类型")
-        selected = tuple(dict.fromkeys(operators))
-        series = summary.operator_trends(scope, start, end, kind, rank, selected)
-        return {"rows": series[selected[0]]} if path == "operator-trend" else {"series": series}
-
-    step = milliseconds(arg("step"))
-    if path == "communication-ranks":
-        totals = summary.communication_rank_totals(scope, start, end, step, arg("operator"))
-        if not totals:
-            return {"rows": [], "count": 0, "baseline": None}
-        baseline = median(totals.values())
-        offsets = [(rank, duration, duration - baseline) for rank, duration in totals.items()]
-        return {
-            "rows": rank_offset_rows(offsets, "both", 20 if arg("limit") == "20" else 10),
-            "count": len(totals),
-            "baseline": baseline,
-        }
-
-    if kind not in OPERATOR_KINDS:
-        raise ValueError("算子类别无效")
-    if path in {"kde-options", "kde"}:
+        if path == "operator-trends":
+            names = json.loads(arg("operators", "[]"))
+            if not isinstance(names, list) or not names or not all(isinstance(name, str) and name for name in names):
+                raise ValueError("请选择算子类型")
+            return summary.domain_trends.query(
+                scope,
+                start,
+                end,
+                domain_selections(arg("selections")),
+                history,
+                kind,
+                tuple(dict.fromkeys(names)),
+            )
+        step = milliseconds(arg("step"))
         rank = arg("rank")
-        if not rank and path == "kde-options":
-            return summary.kde_options(scope, start, end, step, kind)
         if not rank.isascii() or not rank.isdecimal():
             raise ValueError("Rank 必须为非负整数")
         if path == "kde-options":
             return summary.kde_options(scope, start, end, step, kind, rank)
         return {"profiles": summary.kde(scope, start, end, step, kind, rank, arg("operator"))}
-    if path == "operators":
-        names, _ = summary.operators(scope, start, end, step, kind)
-        return {"operators": names}
-    if path in {"tail", "offset", "top-ranks"}:
-        rows, status, _ = summary.domains(scope, start, end, step, kind, arg("operator") if path == "top-ranks" else "")
-        if path == "top-ranks":
-            threshold = float(arg("threshold", "10"))
-            if not 0 <= threshold < float("inf"):
-                raise ValueError("偏移阈值必须为非负数字")
-            result = rank_result(
-                rows, arg("group"), arg("basis"), kind, arg("direction"), 20 if arg("limit") == "20" else 10, threshold
-            )
-            if status and not result["status"]:
-                result["status"] = status
-            return result
-
-        domain_type = arg("type")
-        if domain_type and domain_type not in DOMAIN_TYPES:
-            raise ValueError("通信域类型无效")
-        result = table(
-            rows,
-            path,
-            domain_type,
-            arg("search"),
-            arg("sort", path),
-            arg("desc", "true") == "true",
-            int(arg("page", "1")),
-        )
-        return {**result, "status": status}
     raise LookupError(path)
 
 

@@ -1,64 +1,36 @@
 {
   "uid": "msmonitor-l1",
-  "title": "L1 step 耗时分析",
+  "title": "L1 Step 耗时",
   "description": "训练性能监控",
   "schemaVersion": 41,
-  "version": 1,
+  "version": 2,
   "editable": false,
   "tags": [
     "msmonitor"
   ],
   "timezone": "utc",
   "graphTooltip": 0,
-  "refresh": "",
+  "refresh": "30s",
   "time": {
-    "from": "2026-11-17T13:00:00.000Z",
-    "to": "2026-11-17T18:00:00.000Z"
+    "from": "now-30m",
+    "to": "now"
   },
   "templating": {
     "list": [
       {
         "name": "job",
-        "label": "job_name",
+        "label": "训练作业",
         "type": "query",
         "datasource": {
           "type": "prometheus",
           "uid": "msmonitor-prometheus"
         },
-        "definition": "label_values(msmonitor_step_index,job_name)",
+        "definition": "label_values({__name__=~\"msmonitor_step_index|msmonitor_process_heartbeat\"},job_name)",
         "query": {
-          "query": "label_values(msmonitor_step_index,job_name)",
+          "query": "label_values({__name__=~\"msmonitor_step_index|msmonitor_process_heartbeat\"},job_name)",
           "refId": "StandardVariableQuery"
         },
-        "current": {
-          "text": "dp2-tp2-pp2",
-          "value": "dp2-tp2-pp2",
-          "selected": true
-        },
-        "refresh": 2,
-        "sort": 1,
-        "options": [],
-        "includeAll": false,
-        "multi": false
-      },
-      {
-        "name": "run",
-        "label": "run_id",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "msmonitor-prometheus"
-        },
-        "definition": "label_values(msmonitor_step_index{job_name=\"$job\"},run_id)",
-        "query": {
-          "query": "label_values(msmonitor_step_index{job_name=\"$job\"},run_id)",
-          "refId": "StandardVariableQuery"
-        },
-        "current": {
-          "text": "capture-20261116-kde-v2",
-          "value": "capture-20261116-kde-v2",
-          "selected": true
-        },
+        "current": {},
         "refresh": 2,
         "sort": 1,
         "options": [],
@@ -67,54 +39,41 @@
       }
     ]
   },
-  "links": [
-    {
-      "type": "link",
-      "title": "L1 step 耗时分析",
-      "url": "/d/msmonitor-l1?msmonitor-current=1",
-      "includeVars": true,
-      "keepTime": true,
-      "targetBlank": false,
-      "asDropdown": false,
-      "tags": [],
-      "tooltip": "当前看板 · L1 step 耗时分析"
-    },
-    {
-      "type": "link",
-      "title": "L2 打点与通算掩盖",
-      "url": "/d/msmonitor-l2",
-      "includeVars": true,
-      "keepTime": true,
-      "targetBlank": false,
-      "asDropdown": false,
-      "tags": [],
-      "tooltip": "L2 打点与通算掩盖"
-    },
-    {
-      "type": "link",
-      "title": "L3 域与算子分析",
-      "url": "/d/msmonitor-l3",
-      "includeVars": true,
-      "keepTime": true,
-      "targetBlank": false,
-      "asDropdown": false,
-      "tags": [],
-      "tooltip": "L3 域与算子分析"
-    }
-  ],
+  "links": [],
   "panels": [
     {
-      "id": 1,
+      "id": 99,
       "type": "msmonitor-step-panel",
-      "title": "各 Rank 平均耗时",
+      "title": "",
       "gridPos": {
         "x": 0,
         "y": 0,
-        "h": 7,
-        "w": 18
+        "w": 24,
+        "h": 3
       },
       "options": {
-        "mode": "mean"
+        "mode": "brand",
+        "page": "l1"
+      },
+      "transparent": true,
+      "targets": [],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 1,
+      "type": "msmonitor-step-panel",
+      "title": "Step 耗时",
+      "gridPos": {
+        "x": 0,
+        "y": 3,
+        "w": 18,
+        "h": 11
+      },
+      "options": {
+        "mode": "steps"
       },
       "transparent": false,
       "targets": [],
@@ -129,9 +88,9 @@
       "title": "最近 Step 上报",
       "gridPos": {
         "x": 18,
-        "y": 0,
-        "h": 7,
-        "w": 6
+        "y": 3,
+        "w": 6,
+        "h": 11
       },
       "options": {
         "mode": "recent"
@@ -146,35 +105,15 @@
     {
       "id": 3,
       "type": "msmonitor-step-panel",
-      "title": "快慢卡耗时差",
-      "gridPos": {
-        "x": 0,
-        "y": 7,
-        "h": 7,
-        "w": 18
-      },
-      "options": {
-        "mode": "spread"
-      },
-      "transparent": false,
-      "targets": [],
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": []
-      }
-    },
-    {
-      "id": 4,
-      "type": "msmonitor-step-panel",
-      "title": "缺报 Rank 数",
+      "title": "节点连接 · Process 心跳",
       "gridPos": {
         "x": 0,
         "y": 14,
-        "h": 7,
-        "w": 18
+        "w": 24,
+        "h": 10
       },
       "options": {
-        "mode": "missing"
+        "mode": "nodes"
       },
       "transparent": false,
       "targets": [],
@@ -189,9 +128,9 @@
       "title": "单 Rank 趋势",
       "gridPos": {
         "x": 0,
-        "y": 21,
-        "h": 9,
-        "w": 24
+        "y": 24,
+        "w": 24,
+        "h": 8
       },
       "options": {
         "mode": "single"

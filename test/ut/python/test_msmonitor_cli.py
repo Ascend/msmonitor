@@ -647,11 +647,10 @@ class ProcessorMainTest(unittest.TestCase):
         self.assertTrue(doc["enable_metric"])
 
     def _run_main(self, fake_ipc, argv=None, state_dir=None):
-        fake_pkg = SimpleNamespace(ipcmonitor_C_module=fake_ipc)
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(processor, "DEFAULT_STATE_DIR", state_dir or tmp),
-            mock.patch.dict(sys.modules, {"IPCMonitor": fake_pkg}),
+            mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": fake_ipc}),
             mock.patch("sys.stdout", new_callable=io.StringIO),
             mock.patch("sys.stderr", new_callable=io.StringIO),
         ):
