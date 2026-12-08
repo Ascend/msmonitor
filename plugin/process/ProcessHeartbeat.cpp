@@ -17,6 +17,7 @@
 #include <net/if.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <memory>
 #include <utility>
 
@@ -32,7 +33,8 @@ std::string NodeAddress()
     ifaddrs *interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0)
     {
-        PLOG(WARNING) << "Cannot enumerate network interfaces for processor heartbeat";
+        const int error = errno;
+        LOG(WARNING) << "Cannot enumerate network interfaces for processor heartbeat, errno: " << error;
         return {};
     }
     char address[INET6_ADDRSTRLEN]{};

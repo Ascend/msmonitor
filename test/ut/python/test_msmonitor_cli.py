@@ -258,7 +258,7 @@ class ParserTest(unittest.TestCase):
     def test_handler_should_match_subcommand_when_parsed(self):
         parser = main.build_parser()
         self.assertIs(
-            parser.parse_args(["start", "--output-dir", tempfile.gettempdir()]).handler,
+            parser.parse_args(["start", "--output-dir", tempfile.gettempdir(), "--job-id", "job-42"]).handler,
             commands.cmd_start,
         )
         self.assertIs(parser.parse_args(["stop"]).handler, commands.cmd_stop)
@@ -269,7 +269,13 @@ class ParserTest(unittest.TestCase):
         # argparse 的报错信息走 stderr，这里屏蔽掉避免污染测试输出
         with mock.patch("sys.stderr", new=io.StringIO()):
             with self.assertRaises(SystemExit):
-                main.build_parser().parse_args(["start"])
+                main.build_parser().parse_args(["start", "--job-id", "job-42"])
+
+    def test_start_requires_nonempty_job_id(self):
+        parser = main.build_parser()
+        for args in ([], ["--job-id", ""], ["--job-id", "  "]):
+            with self.subTest(args=args), mock.patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(["start", "--output-dir", tempfile.gettempdir(), *args])
 
     def test_version_should_print_banner_and_exit_when_requested(self):
         # -V 不需要子命令，打印 MindStudio 横幅与构建信息后以 0 退出
@@ -410,6 +416,8 @@ class ParserTest(unittest.TestCase):
                 "start",
                 "--output-dir",
                 tempfile.gettempdir(),
+                "--job-id",
+                "job-42",
                 "--monitor-target",
                 "metric",
             ]

@@ -148,7 +148,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
 | `--output-dir` | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
-| `--job-id` | 可选 | 作业名称，对应看板中的 `job_name`。 |
+| `--job-id` | 必选 | 作业名称，对应看板中的 `job_name`。 |
 | `--trace-steps-per-file` | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
 | `--trace-keep-files` | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
 | `--remote-write-url` | metric 必填 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
@@ -177,7 +177,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 运行 `msmonitor start` 时，将中心的 HTTPS 地址填入 `--remote-write-url`。CLI 从共享目录读取租户和写入路径。填写完整的 HTTPS 写入 URL 时，该 URL 须与清单一致。
 
 ```bash
-msmonitor start --output-dir /path/to/output \
+msmonitor start --output-dir /path/to/output --job-id job-42 \
   --remote-write-url https://monitor.example.com:8443
 ```
 
@@ -262,8 +262,8 @@ collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/lo
 命令执行结束后通过进程退出码表示执行结果，可在执行后紧跟 `echo $?` 查看。退出码为 `0` 表示成功，非 `0` 表示失败，含义见下表。以缺少 `--output-dir` 为例，终端会打印如下内容并返回退出码 `2`：
 
 ```bash
-$ msmonitor start
-config error: missing required argument: --output-dir
+$ msmonitor start --job-id job-42
+msmonitor start: error: the following arguments are required: --output-dir
 $ echo $?
 2
 ```

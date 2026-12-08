@@ -52,7 +52,7 @@ printf '训练作业请复制：--remote-write-url %s\n中心宿主机看板：h
 
 ```bash
 CENTER_URL='http://192.0.2.10:8443'
-msmonitor start --output-dir /data/msmonitor --remote-write-url "$CENTER_URL"
+msmonitor start --output-dir /data/msmonitor --job-id job-42 --remote-write-url "$CENTER_URL"
 ```
 
 **4. 确认连通并打开看板。** 在同一训练终端手动注册一个独立的测试节点。预期 HTTP 200，响应含 `session_id`，且 `remote_write_url` 为中心返回的完整写入路径。

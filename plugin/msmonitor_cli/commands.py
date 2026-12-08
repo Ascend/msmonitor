@@ -524,7 +524,7 @@ def cmd_collect_start(args) -> int:
     if not saved or not saved.get("output_dir"):
         raise ConfigError(
             "'msmonitor start' has not been run, or it did not set "
-            "--output-dir; run 'msmonitor start --output-dir <dir>' first"
+            "--output-dir; run 'msmonitor start --output-dir <dir> --job-id <id>' first"
         )
     cfg.output_dir = saved["output_dir"]
     if not cfg.job_id:
