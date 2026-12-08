@@ -338,7 +338,7 @@ def _spawn_detached(argv: List[str], log_path: Path, *, token: str = "") -> subp
 
 def _ensure_dir(path: str) -> None:
     """建目录并复用仓内安全校验（拒绝软链目录）。"""
-    # 延迟导入：IPCMonitor 包 import 时会加载扩展 .so，避免纯参数解析场景强依赖
+    # 延迟导入：IPCMonitor 包访问对外 API 时才加载扩展 .so，避免纯参数解析场景强依赖
     from IPCMonitor.file_manager import FileManager
 
     try:
@@ -494,7 +494,7 @@ def cmd_start(args) -> int:
             )
         # start 只负责拉起一次，重复执行只提示现有实例，不再拉起或补齐任何进程
         print("msmonitor is already running (pid={})".format(pid))
-        print("collector log: {}".format(_latest_log_path(cfg, "collector")))
+        print("collector: pid={} log={}".format(pid, _latest_log_path(cfg, "collector")))
         return EXIT_OK
 
     apply_shared_enrollment(cfg)
@@ -506,7 +506,7 @@ def cmd_start(args) -> int:
     _write_started_config(cfg)
     print("msmonitor started (pid={})".format(pid))
     print("output_dir: {}".format(cfg.output_dir))
-    print("collector log: {}".format(_latest_log_path(cfg, "collector")))
+    print("collector: pid={} log={}".format(pid, _latest_log_path(cfg, "collector")))
 
     processor_pid = _ensure_processor(cfg)
     if processor_pid:

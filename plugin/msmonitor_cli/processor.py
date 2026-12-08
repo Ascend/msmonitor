@@ -11,7 +11,7 @@
 """数据处理子进程入口。
 
 ``msmonitor start`` 以 ``sys.executable -m msmonitor_cli.processor`` 拉起本进程，
-把 start 的参数原样转交给编译进 ``IPCMonitor_C`` 扩展的数据处理组件；
+把 start 的参数原样转交给编译进 ``msmonitor_cli_C`` 扩展的数据处理组件；
 ``msmonitor stop`` 通过 SIGTERM 通知本进程调用 ``process_stop`` 排空退出。
 
 扩展侧约定（非阻塞）：
@@ -90,13 +90,13 @@ def _config(args) -> dict:
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
 
-    from IPCMonitor import ipcmonitor_C_module as ipc
+    from msmonitor_cli import msmonitor_cli_C as ipc  # pylint: disable=no-name-in-module
 
     start = getattr(ipc, "process_start", None)
     stop = getattr(ipc, "process_stop", None)
     if start is None or stop is None:
         print(
-            "IPCMonitor extension does not provide process_start/process_stop, data processing not started",
+            "msmonitor_cli_C extension does not provide process_start/process_stop, data processing not started",
             file=sys.stderr,
         )
         return 1
