@@ -51,6 +51,7 @@ READY_FILE = ".ready"
 SOCKET_FILE = ".socket"
 CONFIG_FILE = ".config.json"
 PROCESSOR_PID_FILE = ".processor.pid"
+TRACE_FLUSH_FILE = ".trace-flush"
 ENROLLMENT_DIR = Path("/etc/msmonitor/enrollment")
 
 
@@ -297,6 +298,10 @@ def validate_collect(cfg: MonitorConfig) -> None:
         cfg.json_rotate_log_files != -1 and cfg.json_rotate_log_files < ROTATE_FILES_MIN
     ):
         raise ConfigError("--json-rotate-log-files must be -1 (no cleanup) or at least {}".format(ROTATE_FILES_MIN))
+
+    # Trace and metric export both use Marker records to identify training steps.
+    if "Marker" not in cfg.activity_kind:
+        cfg.activity_kind.append("Marker")
 
 
 def validate(cfg: MonitorConfig) -> None:

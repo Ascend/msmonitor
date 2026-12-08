@@ -99,6 +99,16 @@ class ReplyFormatTest(unittest.TestCase):
         self.assertEqual(parsed["NPU_MONITOR_START"], "true")
         self.assertEqual(parsed["NPU_MONITOR_STOP"], "false")
 
+    def test_activity_subset_includes_step_markers(self):
+        for requested, expected in (
+            ("Communication", "Communication,Marker"),
+            ("Kernel,API", "Kernel,API,Marker"),
+            ("Marker,Communication", "Marker,Communication"),
+        ):
+            with self.subTest(requested=requested):
+                reply = _dyno_parse(self._reply(mspti_activity_kind=requested))
+                self.assertEqual(reply["MSPTI_ACTIVITY_KIND"], expected)
+
     def test_reply_should_not_end_with_newline_when_built(self):
         # 尾部换行会产生一个空行，dyno_str_to_json 虽会跳过，但报文应与 dyno 保持一致
         self.assertFalse(self._reply().endswith("\n"))
@@ -219,6 +229,11 @@ class ValidateTest(unittest.TestCase):
     def test_validate_should_allow_metric_with_system_trust(self):
         self._validate(monitor_target="metric", remote_write_url="https://center/api/write", token_file="/t")
 
+    def test_trace_accepts_original_job_id(self):
+        cfg = commands.load_config(_args(monitor_target="trace", job_id="team/train"))
+        commands._validate(cfg)
+        self.assertEqual(cfg.job_id, "team/train")
+
     def test_validate_should_preserve_trace_steps_per_file_values(self):
         self.assertEqual(MonitorConfig().trace_steps_per_file, 5)
         for steps in (0, 1, 5, 10):
@@ -243,7 +258,7 @@ class ParserTest(unittest.TestCase):
     def test_handler_should_match_subcommand_when_parsed(self):
         parser = main.build_parser()
         self.assertIs(
-            parser.parse_args(["start", "--output-dir", tempfile.gettempdir()]).handler,
+            parser.parse_args(["start", "--output-dir", tempfile.gettempdir(), "--job-id", "job-42"]).handler,
             commands.cmd_start,
         )
         self.assertIs(parser.parse_args(["stop"]).handler, commands.cmd_stop)
@@ -254,7 +269,13 @@ class ParserTest(unittest.TestCase):
         # argparse 的报错信息走 stderr，这里屏蔽掉避免污染测试输出
         with mock.patch("sys.stderr", new=io.StringIO()):
             with self.assertRaises(SystemExit):
-                main.build_parser().parse_args(["start"])
+                main.build_parser().parse_args(["start", "--job-id", "job-42"])
+
+    def test_start_requires_nonempty_job_id(self):
+        parser = main.build_parser()
+        for args in ([], ["--job-id", ""], ["--job-id", "  "]):
+            with self.subTest(args=args), mock.patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(["start", "--output-dir", tempfile.gettempdir(), *args])
 
     def test_version_should_print_banner_and_exit_when_requested(self):
         # -V 不需要子命令，打印 MindStudio 横幅与构建信息后以 0 退出
@@ -395,6 +416,8 @@ class ParserTest(unittest.TestCase):
                 "start",
                 "--output-dir",
                 tempfile.gettempdir(),
+                "--job-id",
+                "job-42",
                 "--monitor-target",
                 "metric",
             ]
@@ -623,13 +646,39 @@ class ProcessorMainTest(unittest.TestCase):
         self.assertTrue(doc["enable_trace"])
         self.assertTrue(doc["enable_metric"])
 
-    def _run_main(self, fake_ipc, argv=None):
-        with mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": fake_ipc}):
-            with (
-                mock.patch("sys.stdout", new_callable=io.StringIO),
-                mock.patch("sys.stderr", new_callable=io.StringIO),
-            ):
-                return processor.main(argv or ["--output-dir", "/d"])
+    def _run_main(self, fake_ipc, argv=None, state_dir=None):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(processor, "DEFAULT_STATE_DIR", state_dir or tmp),
+            mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": fake_ipc}),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+            mock.patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            return processor.main(argv or ["--output-dir", "/d"])
+
+    def test_collect_stop_requests_one_trace_flush_after_collector_ack(self):
+        with (
+            tempfile.TemporaryDirectory() as state_dir,
+            mock.patch.object(commands, "DEFAULT_STATE_DIR", state_dir),
+            mock.patch.object(commands, "_running_pid", return_value=123),
+            mock.patch.object(commands, "_running_processor_pid", return_value=456),
+            mock.patch.object(commands, "_socket_path", return_value="/collector.sock"),
+            mock.patch.object(commands, "_send_ctrl", side_effect=[(False, "timeout"), (True, "")]),
+            mock.patch.object(processor, "install_stop_signals") as stop_signal,
+            mock.patch.object(processor.time, "sleep"),
+        ):
+            request = Path(state_dir) / config.TRACE_FLUSH_FILE
+            with self.assertRaises(ConfigError):
+                commands.cmd_collect_stop(_args())
+            self.assertFalse(request.exists())
+            self.assertEqual(commands.cmd_collect_stop(_args()), commands.EXIT_OK)
+
+            ipc = mock.Mock()
+            ipc.process_poll_group_request.return_value = False
+            stop_signal.return_value.is_set.side_effect = [False, False, True]
+            self.assertEqual(self._run_main(ipc, state_dir=state_dir), 0)
+            ipc.process_request_trace_flush.assert_called_once_with()
+            self.assertFalse(request.exists())
 
     def test_main_should_fail_when_extension_lacks_process_api(self):
         self.assertEqual(self._run_main(SimpleNamespace()), 1)
@@ -691,6 +740,16 @@ class TerminateTest(unittest.TestCase):
 
 
 class CollectorTest(unittest.TestCase):
+    def test_only_implicit_marker_logs_a_warning(self):
+        state = {}
+        start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
+        with self.assertLogs(level="WARNING") as logs:
+            collector.apply_ctrl(state, {**start, "marker_added": True})
+            collector.apply_ctrl(state, {"enabled": False})
+            collector.apply_ctrl(state, {**start, "marker_added": False})
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("Marker activity is required", logs.records[0].getMessage())
+
     def test_group_request_preserves_start_and_stop_delivery(self):
         state = {}
         collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})

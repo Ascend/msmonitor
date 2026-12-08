@@ -93,6 +93,12 @@ def _bounded_text(value: str) -> str:
     return value
 
 
+def _job_id(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("job ID must not be empty")
+    return _bounded_text(value)
+
+
 class _VersionAction(argparse.Action):
     """Print the MindStudio banner and build info, then exit."""
 
@@ -262,8 +268,8 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
     _add_option(
         parser,
         "--job-id",
-        default=None,
-        type=_bounded_text,
+        required=True,
+        type=_job_id,
         metavar="<ID>",
         help="job identifier; reused by 'collect start'",
     )
@@ -336,7 +342,9 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         type=_bounded_text,
         default=None,
         metavar="<KIND>[,<KIND>...]",
-        help="activity kinds, comma separated: {}".format(", ".join(JSONL_EXPORTABLE_KINDS)),
+        help="activity kinds, comma separated: {}. Marker is included for step boundaries.".format(
+            ", ".join(JSONL_EXPORTABLE_KINDS)
+        ),
         default_text=",".join(_DEFAULTS.activity_kind),
     )
     _add_option(
@@ -382,7 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
         examples=(
             (
                 "Start the collector and the data processing process",
-                "msmonitor start --output-dir /data/msmonitor --monitor-target trace",
+                "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace",
             ),
             (
                 "Send collection config to running training processes",
@@ -407,15 +415,15 @@ def build_parser() -> argparse.ArgumentParser:
         examples=(
             (
                 "Start and only write trace files locally",
-                "msmonitor start --output-dir /data/msmonitor --monitor-target trace",
+                "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace",
             ),
             (
                 "Start with a Remote Write URL and the shared enrollment directory",
-                "msmonitor start --output-dir /data/msmonitor --remote-write-url https://center.example:8443",
+                "msmonitor start --output-dir /data/msmonitor --job-id job-42 --remote-write-url https://center.example:8443",
             ),
             (
                 "Start and report trace and metrics to the data center",
-                "msmonitor start --output-dir /data/msmonitor --monitor-target trace,metric "
+                "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace,metric "
                 "--remote-write-url https://center/api/write "
                 "--token-file /etc/msmonitor/token --ca-file /etc/msmonitor/ca.pem",
             ),
@@ -457,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
         "start",
         description="Send collection config to running training processes. The "
         "collector is started first when it is not running; run "
-        "'msmonitor start --output-dir <DIR>' before this command.",
+        "'msmonitor start --output-dir <DIR> --job-id <ID>' before this command.",
         examples=(
             ("Collect the default activity kinds", "msmonitor collect start"),
             (

@@ -39,6 +39,7 @@ from .config import (
     PROCESSOR_PID_FILE,
     READY_FILE,
     SOCKET_FILE,
+    TRACE_FLUSH_FILE,
     ConfigError,
     MonitorConfig,
     remove_state_files,
@@ -420,6 +421,8 @@ def _ensure_processor(cfg: MonitorConfig) -> Optional[int]:
 
     log_path = _processor_log_path(cfg)
     _prune_logs(log_path.parent, "processor")
+    # Discard requests left by a previous processor before publishing the new PID.
+    state_file(cfg.state_dir, TRACE_FLUSH_FILE).unlink(missing_ok=True)
     # Keep bearer credentials out of argv and state files.
     proc = _spawn_detached(_processor_argv(cfg), log_path, token=cfg.token)
     _processor_pid_path(cfg).write_text(str(proc.pid), encoding="utf-8")
@@ -521,15 +524,17 @@ def cmd_collect_start(args) -> int:
     if not saved or not saved.get("output_dir"):
         raise ConfigError(
             "'msmonitor start' has not been run, or it did not set "
-            "--output-dir; run 'msmonitor start --output-dir <dir>' first"
+            "--output-dir; run 'msmonitor start --output-dir <dir> --job-id <id>' first"
         )
     cfg.output_dir = saved["output_dir"]
     if not cfg.job_id:
         cfg.job_id = saved.get("job_id") or ""
+    marker_added = "Marker" not in cfg.activity_kind
     validate_collect(cfg)
 
     payload = {
         "enabled": True,
+        "marker_added": marker_added,
         "reply": build_reply(cfg),
         "stop_reply": build_stop_reply(cfg),
     }
@@ -571,6 +576,12 @@ def cmd_collect_stop(args) -> int:
         raise ConfigError(
             "failed to send stop config to collector (pid={}, socket={}): {}".format(pid, sock_path, reason)
         )
+
+    if _running_processor_pid(cfg):
+        try:
+            state_file(cfg.state_dir, TRACE_FLUSH_FILE).touch(mode=0o600)
+        except OSError as exc:
+            raise ConfigError(f"stop config sent, but could not request trace flush: {exc}") from exc
 
     print("stop config sent (pid={}), each rank stops collecting after its next poll".format(pid))
     return EXIT_OK

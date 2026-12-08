@@ -93,6 +93,7 @@ PrometheusRemoteWrite::Connection::Connection(const std::string &url, const std:
         headers.reset(next);
     }
     SetCurlOption(handle.get(), CURLOPT_URL, url.c_str());
+    SetCurlOption(handle.get(), CURLOPT_PROXY, "");
     if (!token.empty())
     {
         SetCurlOption(handle.get(), CURLOPT_HTTPAUTH, CURLAUTH_BEARER);

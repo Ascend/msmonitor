@@ -96,9 +96,13 @@ CENTER_URL="http://$CENTER_IP:$CENTER_PORT"
 ```bash
 {
   read -rp '中心 URL（http://地址:端口）：' CENTER_URL
-  msmonitor start --output-dir /data/msmonitor --remote-write-url "$CENTER_URL"
+  msmonitor start --output-dir /data/msmonitor --job-id job-42 --remote-write-url "$CENTER_URL"
 }
 ```
+
+看板就绪后，执行 `docker logs msmonitor-center` 查看 Grafana 地址、租户的 Remote Write URL 和适用的凭据文件路径。Grafana 使用自定义宿主机端口或域名时，给中心容器设置 `MSMONITOR_GRAFANA_PUBLIC_ORIGIN`。若训练节点单独挂载凭据，可通过中心容器的 `MSMONITOR_WRITE_TOKEN_FILE` 和 `MSMONITOR_CA_FILE` 显示训练进程使用的文件路径。
+
+查看各组件的详细日志可执行 `docker exec msmonitor-center tail -n 100 /data/center.log`。容器退出后，可在下次启动前执行 `docker cp msmonitor-center:/data/center.log ./center.log` 保存这次日志。
 
 ## 单 Docker 鉴权部署
 
@@ -297,7 +301,7 @@ python3 deploy/center/control/install_k8s.py --config "$KCFG/center.json" --cont
 
 正式安装命令自动执行迁移、授权和运行账号权限检查。两个连接串须指向同一数据库。迁移账号需拥有中心 schema 和表或具备相应授权权利；安装器授予运行账号 schema 的 USAGE、会话表的读写、任务表的读取及更新、摘要表的读取及插入权限。授权或验证失败时安装在发布工作负载前停止。默认三个存储 Pod 需要三个可调度的宿主机拓扑域。
 
-训练节点使用 `cluster.host` 对应的 Ingress HTTPS 地址。外部端口由平台的 Ingress Controller Service 或负载均衡器配置，通常是 `443`。自定义端口时请记录平台实际暴露的端口。完整安装已包含时序读写；若只需这部分，可按[时序组件独立部署说明](msmonitor_center_metrics.md)直接配置 YAML，该模板默认保留 `1d`。
+训练节点使用 `cluster.host` 对应的 Ingress HTTPS 地址。外部端口由平台的 Ingress Controller Service 或负载均衡器配置，通常是 `443`。自定义端口时请记录平台实际暴露的端口。完整安装已包含时序读写；若只需这部分，可按[时序组件独立部署说明](msmonitor_center_metrics.md)直接配置 YAML，该模板默认保留 `30d`。
 
 安装器显示 `Center workloads are ready` 后，在安装机执行[为训练作业准备凭据文件](#为训练作业准备凭据文件)，将凭据挂入训练作业。随后进入训练环境执行[从训练节点检查鉴权接入](#从训练节点检查鉴权接入)，确认经过 Ingress 可以注册。
 
@@ -483,7 +487,7 @@ printf 'Authorization: Bearer %s\n' "$(cat "$CONTROL_TOKEN_FILE")" |
 | Docker：启动示例 | `CENTER_IP`、`CENTER_PORT` | 选择宿主机监听地址和对外端口。Docker 映射右侧是镜像内固定监听端口 8443。若宿主机改用 18443，则映射为 `-p "$CENTER_IP:18443:8443"`，训练侧地址也使用 18443。 |
 | Docker：准备镜像和地址 | `NAME` | 指定容器名，同时决定命名卷 `${NAME}-data` 和宿主机目录 `$HOME/$NAME`。重建时沿用原名，从零测试时选未用过的名字。 |
 | `center.json` | `tenants`、`i8_tokens` | 分别设置每租户的读写凭据和每个控制范围的凭据。 |
-| `center.json` | `retention_period` | 完整中心默认保留 7 天时序数据，如 `30d` 表示 30 天。 |
+| `center.json` | `retention_period` | 时序数据默认保留 30 天（`30d`）。显式配置的保留期优先。 |
 | 单 Docker 镜像参数 | `--remote-write-url`、`--enable-auth` | 参数写在镜像名后。前者在独占部署填写中心地址，在共享鉴权部署填写完整写入 URL，后者要求 Bearer 鉴权。已有鉴权部署继续要求鉴权。 |
 | `center.json` | `public_write_origin`、`scope_accounts` | 使用已有 `center.json` 启用共享接入时两项必填。中心按地址和租户绑定核对 `--remote-write-url`。显式部署按需配置，建立绑定后注册响应会返回对应写入 URL。 |
 | K8s：`center.json` 的 `cluster` | `host`、`tls_secret`、`ingress_class`、`gateway_namespace`、`gateway_pod_labels` | 选择 HTTPS 域名、证书、Ingress 控制器及允许访问中心的网关来源。 |

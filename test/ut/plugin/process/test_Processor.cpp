@@ -229,6 +229,50 @@ TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
     EXPECT_EQ(std::distance(std::filesystem::directory_iterator(output), std::filesystem::directory_iterator()), 3);
 }
 
+TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
+{
+    const auto appendStep = [&](int id)
+    {
+        for (const auto *side : {"Host", "Device"})
+        {
+            const nlohmann::json marker = {{"kind", "Marker"},    {"name", "step " + std::to_string(id)},
+                                           {"sourceKind", side},  {"domain", "default"},
+                                           {"startNs", id * 100}, {"endNs", (id + 1) * 100}};
+            Append("msmonitor_10_100_2.jsonl", marker.dump() + "\n");
+        }
+    };
+    appendStep(38);
+    appendStep(39);
+    StepDataAnalyser stepAnalyser(options);
+    TraceOptions traceOptions;
+    traceOptions.outputDir = options.inputDir / "trace";
+    traceOptions.stepsPerFile = 5;
+    StepTraceExporter traceExporter(traceOptions);
+    Processor processor(options, stepAnalyser, metrics, traceExporter);
+    const auto waitForTrace = [&](const char *batch)
+    {
+        const auto file = traceOptions.outputDir / batch / "rank_2" / "trace.json";
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!std::filesystem::exists(file) && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(2ms);
+        }
+        return std::filesystem::exists(file);
+    };
+
+    processor.RequestTraceFlush();
+    auto worker = std::async(std::launch::async, [&] { processor.Run(); });
+    EXPECT_NO_THROW({
+        EXPECT_TRUE(waitForTrace("step_38_39"));
+        appendStep(40);
+        processor.RequestTraceFlush();
+        EXPECT_TRUE(waitForTrace("step_40"));
+    });
+    processor.RequestStop();
+    EXPECT_NO_THROW(worker.get());
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{38, 39, 40}));
+}
+
 TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
 {
     StepDataAnalyser stepAnalyser(options);

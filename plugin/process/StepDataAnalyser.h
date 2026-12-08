@@ -38,6 +38,7 @@ class StepDataAnalyser final : public StepAnalyser
     // A step needs a later, nonempty, partial-free batch with no intersecting event.
     // Records arriving after publication are logged and skipped if they cannot enter a pending step.
     void EndBatch(const ReadBatch &batch, const EmitStepData &emit) override;
+    std::optional<std::uint64_t> LastPendingStepId() const override;
     // Only a stable, fully read offline input may use inputComplete=true.
     void Finish(bool inputComplete, const EmitStepData &emit) override;
     std::int64_t Rank() const override;

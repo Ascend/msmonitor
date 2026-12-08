@@ -20,15 +20,16 @@ import subprocess  # nosec B404  # Only argv-based calls to bundled executables.
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
-import visualization
 import enrollment
-from center_config import auth_config, retention_period
+import visualization
+from center_config import auth_config, retention_period, tenant_write_url
 
 APP = Path(__file__).resolve().parent
 CONFIG = Path("/etc/msmonitor")
@@ -97,9 +98,9 @@ class Child:
     ready_once: bool = False
     failures: int = 0
 
-    def launch(self):
+    def launch(self, log):
         # pylint: disable-next=consider-using-with
-        self.process = subprocess.Popen(self.command, env=self.env)  # nosec B603  # Bundled executables only.
+        self.process = subprocess.Popen(self.command, env=self.env, stdout=log, stderr=log)  # nosec B603
         self.launched_at = time.monotonic()
 
     def schedule_restart(self, now, message):
@@ -114,9 +115,15 @@ class Child:
 class Processes:
     """Fail the container when a required child exits and stop children in reverse dependency order."""
 
-    def __init__(self):
+    def __init__(self, log=None):
+        self.log = log
         self.children = []
         self.stopping = False
+
+    def run_once(self, command, env=None):
+        subprocess.run(  # nosec B603  # Bundled binaries only.
+            command, env=env, check=True, timeout=90, stdout=self.log, stderr=self.log
+        )
 
     def request_stop(self, *_):
         self.stopping = True
@@ -125,7 +132,7 @@ class Processes:
         if self.stopping:
             raise InterruptedError
         child = Child(command, env, stop_signal, readiness_url)
-        child.launch()
+        child.launch(self.log)
         self.children.append(child)
 
     def wait_for_visualization(self):
@@ -154,7 +161,7 @@ class Processes:
                 child.schedule_restart(now, message)
             elif now >= child.restart_at:
                 try:
-                    child.launch()
+                    child.launch(self.log)
                 except OSError as error:
                     child.schedule_restart(now, f"Could not start {child.command[0]}: {error}")
 
@@ -181,18 +188,14 @@ class Processes:
                     process.wait()
 
 
-def run_once(command, env=None):
-    subprocess.run(command, env=env, check=True, timeout=90)  # nosec B603  # Bundled binaries only.
-
-
-def prepare_postgres(data):
+def prepare_postgres(data, processes):
     if data.exists():
         if not (data / "PG_VERSION").is_file():
             raise ValueError("Existing PostgreSQL data directory has no PG_VERSION")
         return
     with tempfile.TemporaryDirectory(prefix=".pg-init-", dir=DATA) as stage:
         initial_data = Path(stage) / "db"
-        run_once(
+        processes.run_once(
             [
                 str(PG / "initdb"),
                 "-D",
@@ -209,7 +212,7 @@ def prepare_postgres(data):
 
 def start_postgres(processes, work):
     data = DATA / "postgres"
-    prepare_postgres(data)
+    prepare_postgres(data, processes)
     socket = work / "postgres"
     socket.mkdir(mode=0o700)
     processes.start(
@@ -285,25 +288,34 @@ def visualization_enabled():
 
 
 def standalone(command, *, remote_write_url, enable_auth, migrate_from=None):
-    processes = Processes()
-    signal.signal(signal.SIGTERM, processes.request_stop)
-    signal.signal(signal.SIGINT, processes.request_stop)
+    dashboard = visualization_enabled()
     with (DATA / ".center.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        config, urls, shared, secure, tls = enrollment.standalone_access(
-            CONFIG, DATA, remote_write_url=remote_write_url, enable_auth=enable_auth, migrate_from=migrate_from
-        )
-        retention = retention_period(config)
-        with tempfile.TemporaryDirectory(prefix="msmonitor-") as directory:
+        log_path = DATA / "center.log"
+        log_context = log_path.open("w", encoding="utf-8") if dashboard else nullcontext()
+        with log_context as log, tempfile.TemporaryDirectory(prefix="msmonitor-") as directory:
+            processes = Processes(log)
+            signal.signal(signal.SIGTERM, processes.request_stop)
+            signal.signal(signal.SIGINT, processes.request_stop)
+            config, urls, shared, secure, tls = enrollment.standalone_access(
+                CONFIG, DATA, remote_write_url=remote_write_url, enable_auth=enable_auth, migrate_from=migrate_from
+            )
+            retention = retention_period(config)
             work = Path(directory)
             proxy = work / "haproxy.cfg"
             template = Template((APP / "standalone-haproxy.cfg").read_text(encoding="utf-8"))
             public_tls = " ssl crt /etc/msmonitor/tls.pem alpn h2,http/1.1" if tls else ""
             proxy_config = template.substitute(ADDRESSES, public_port=PUBLIC_PORT, public_tls=public_tls)
-            if visualization_enabled():
-                proxy_config += visualization.query_proxy(config, ADDRESSES["auth"])
+            if dashboard:
+                account = visualization.grafana_tenant(config)
+                proxy_config += visualization.query_proxy(config, ADDRESSES["auth"], account)
+                write_url = (
+                    tenant_write_url(config.get("public_write_origin") or f"https://127.0.0.1:{PUBLIC_PORT}", account)
+                    if secure
+                    else urls["default"]
+                )
             proxy.write_text(proxy_config, encoding="utf-8")
-            run_once(["/usr/sbin/haproxy", "-c", "-f", str(proxy)])
+            processes.run_once(["/usr/sbin/haproxy", "-c", "-f", str(proxy)])
             auth_file = work / "auth.yaml"
             auth_file.write_text(
                 auth_config(
@@ -322,7 +334,7 @@ def standalone(command, *, remote_write_url, enable_auth, migrate_from=None):
                 env["I8_TOKENS_FILE"] = str(tokens)
                 env["I8_WRITE_URLS"] = json.dumps(urls)
                 env["I8_DEDICATED_ACCESS"] = "0" if secure else "1"
-                run_once([sys.executable, "-m", "registry", "migrate"], env)
+                processes.run_once([sys.executable, "-m", "registry", "migrate"], env)
                 processes.start(command, env)
                 start_metrics(processes, auth_file, retention)
                 processes.wait_for(
@@ -338,9 +350,12 @@ def standalone(command, *, remote_write_url, enable_auth, migrate_from=None):
                 for scope, url in urls.items():
                     address = url if secure else remote_write_url.partition("/insert/")[0].rstrip("/")
                     print(f"Training ({scope}): --remote-write-url {address}", flush=True)
-                if visualization_enabled():
+                if dashboard:
                     visualization.start(processes, require_password=secure)
                     processes.wait_for_visualization()
+                    enrollment_dir = shared if account in config.get("scope_accounts", {}).values() else None
+                    visualization.print_connections(write_url, enrollment_dir, secure=secure, tls=tls)
+                    print(f"Service log: {log_path}", flush=True)
                 while True:
                     processes.check()
                     time.sleep(0.25)

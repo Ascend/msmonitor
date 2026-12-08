@@ -72,6 +72,8 @@ struct Processor::Impl
         metricQueue_.Push([this, groups = std::move(groups)] { metricExporter_.ExportGroups(options_.rank, groups); });
     }
 
+    void RequestTraceFlush() { traceFlushRequested_ = true; }
+
     // Change scheduling state without accessing stage objects from another thread.
     void RequestStop()
     {
@@ -123,8 +125,18 @@ struct Processor::Impl
         while (!stop_.load())
         {
             const auto nextPoll = std::chrono::steady_clock::now() + options_.pollInterval;
+            const bool flushRequested = traceFlushRequested_.exchange(false);
             const auto batch = reader_.Poll(analyseLine);
             analyser_.EndBatch(batch, publish);
+            if (flushRequested)
+            {
+                // Late events may still belong to these steps. Keep the normal publication order.
+                flushAfterStep_ = analyser_.LastPendingStepId();
+                if (!flushAfterStep_)
+                {
+                    EnqueueTraceFlush();
+                }
+            }
             // Pace polls even when new data was read.
             if (std::chrono::steady_clock::now() > nextPoll)
             {
@@ -157,6 +169,16 @@ struct Processor::Impl
         {
             throw std::runtime_error("consumer queue closed");
         }
+        if (flushAfterStep_ && step->boundary.stepId == *flushAfterStep_)
+        {
+            EnqueueTraceFlush();
+            flushAfterStep_.reset();
+        }
+    }
+
+    void EnqueueTraceFlush()
+    {
+        traceQueue_.Push([this] { traceExporter_.Flush(); });
     }
 
     // Shared by normal shutdown and failure handling; closing a queue is idempotent.
@@ -223,6 +245,8 @@ struct Processor::Impl
     std::thread traceThread_;
 
     // Lifecycle and failure state; the first error reaches the caller after all workers exit.
+    std::atomic<bool> traceFlushRequested_{false};
+    std::optional<std::uint64_t> flushAfterStep_;  // Reader thread only.
     std::atomic<bool> stop_{false};
     std::atomic<bool> used_{false};
     std::mutex errorMutex_;
@@ -249,6 +273,8 @@ Processor::~Processor() = default;
 void Processor::PublishGroups(GroupSnapshot groups) { impl_->PublishGroups(std::move(groups)); }
 
 void Processor::Run() { impl_->Run(); }
+
+void Processor::RequestTraceFlush() { impl_->RequestTraceFlush(); }
 
 void Processor::RequestStop() { impl_->RequestStop(); }
 }  // namespace msmonitor::process

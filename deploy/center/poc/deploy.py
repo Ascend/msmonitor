@@ -17,7 +17,7 @@ VM = "v1.155.0"
 WRITERS = ("insert1", "insert2")
 TENANTS = (10, 20)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "control"))
-from center_config import auth_config  # noqa: E402
+from center_config import DEFAULT_RETENTION_PERIOD, auth_config  # noqa: E402
 
 
 def docker(*args):
@@ -67,7 +67,12 @@ def deploy(work, *, prefix=PREFIX, port=PORT, stats_port=None):
     print(docker("network", "create", front))
     print(docker("network", "create", "--internal", back))
     private = ("--network", back)
-    launch("storage", f"victoriametrics/vmstorage:{VM}-cluster", "-retentionPeriod=1d", options=private)
+    launch(
+        "storage",
+        f"victoriametrics/vmstorage:{VM}-cluster",
+        f"-retentionPeriod={DEFAULT_RETENTION_PERIOD}",
+        options=private,
+    )
     storage = address("storage")
     for writer in WRITERS:
         launch(writer, f"victoriametrics/vminsert:{VM}-cluster", f"-storageNode={storage}:8400", options=private)

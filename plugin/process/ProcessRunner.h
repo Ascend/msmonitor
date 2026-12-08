@@ -48,6 +48,7 @@ struct RunnerConfig
 // 非阻塞：起 supervisor 线程后立即返回；重复调用返回 false。
 bool Start(const RunnerConfig &config);
 bool PollGroupRequest();
+void RequestTraceFlush();
 
 // 置停止位，等待 supervisor 与各 rank 线程退出；可重复调用。
 void Stop();

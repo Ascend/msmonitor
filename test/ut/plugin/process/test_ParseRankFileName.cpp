@@ -12,6 +12,28 @@ namespace msmonitor::process_runner::detail
 namespace
 {
 
+TEST(TraceJobDirectory, EncodesJobIdAsOnePathComponent)
+{
+    EXPECT_EQ(TraceJobDirectory(""), "");
+    EXPECT_EQ(TraceJobDirectory("qwen.8b-1"), "qwen.8b-1");
+    EXPECT_EQ(TraceJobDirectory("."), "%2E");
+    EXPECT_EQ(TraceJobDirectory(".."), "%2E%2E");
+    EXPECT_EQ(TraceJobDirectory("../team/job"), "..%2Fteam%2Fjob");
+    EXPECT_EQ(TraceJobDirectory("team%2Fjob"), "team%252Fjob");
+    EXPECT_EQ(TraceJobDirectory("team\\job"), "team%5Cjob");
+    EXPECT_EQ(TraceJobDirectory(std::string_view("a\0b", 3)), "a%00b");
+}
+
+TEST(TraceJobDirectory, BoundsLongNamesWithoutTruncatingDifferentSuffixes)
+{
+    const std::string longest(255, 'a');
+    EXPECT_EQ(TraceJobDirectory(longest), longest);
+    const auto shortened = TraceJobDirectory(longest + "/1");
+    EXPECT_LE(shortened.size(), 255U);
+    EXPECT_NE(shortened, TraceJobDirectory(longest + "/2"));
+    EXPECT_NE(shortened, TraceJobDirectory(shortened));
+}
+
 TEST(ParseRankFileName, AcceptsNormalName)
 {
     RankFile parsed;

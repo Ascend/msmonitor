@@ -21,11 +21,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <system_error>
 #include <thread>
 #include <utility>
 
+#include "ProcessHeartbeat.h"
 #include "ProcessRunnerDetail.h"
 #include "Processor.h"
 #include "StepDataAnalyser.h"
@@ -59,57 +59,12 @@ constexpr std::chrono::milliseconds MAX_SCAN_INTERVAL{60000};
 // 超过宽限期仍未恢复才按目录为空回收 worker。
 constexpr std::chrono::seconds MISSING_INPUT_DIR_GRACE{60};
 
-// One broadcast per node. The CLI thread sends IPC; rank readers only touch local state.
-class GroupRequests
-{
-   public:
-    void Need(std::int64_t rank)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        attemptsLeft_[rank] = 3;
-    }
-
-    void Clear(std::int64_t rank)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        attemptsLeft_.erase(rank);
-    }
-
-    bool Poll()
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto now = std::chrono::steady_clock::now();
-        if (attemptsLeft_.empty() || now < nextSend_)
-        {
-            return false;
-        }
-        for (auto it = attemptsLeft_.begin(); it != attemptsLeft_.end();)
-        {
-            if (--it->second == 0)
-            {
-                it = attemptsLeft_.erase(it);
-            }
-            else
-            {
-                ++it;
-            }
-        }
-        nextSend_ = now + std::chrono::seconds(5);
-        return true;
-    }
-
-   private:
-    std::mutex mutex_;
-    std::map<std::int64_t, unsigned> attemptsLeft_;
-    std::chrono::steady_clock::time_point nextSend_{};
-};
-
 // 每个 rank 一条流水线一个线程：任务长驻且数量固定，进程内不再二次池化。
 class RankWorker
 {
    public:
-    RankWorker(const RunnerConfig &config, const RankFile &rankFile, const std::string &runId, GroupRequests &requests)
-        : rank_(rankFile.rank), processId_(rankFile.processId), requests_(requests)
+    RankWorker(const RunnerConfig &config, const RankFile &rankFile, std::atomic<bool> &firstStepComplete)
+        : rank_(rankFile.rank), processId_(rankFile.processId)
     {
         LOG(INFO) << "rank worker init: rank=" << rank_ << " pid=" << processId_
                   << " input_dir=" << config.inputDir.string() << " job_id=" << config.jobId
@@ -123,12 +78,12 @@ class RankWorker
         options.emptyPollGrace = config.jsonlDumpInterval + config.pollInterval;
         options.queueCapacity = config.queueCapacity;
         options.recursiveInput = false;
-        options.onLiveStep = [this](const process::StepDataOutput &step) { ObserveStep(step); };
+        options.onLiveStep = [&firstStepComplete](const process::StepDataOutput &) { firstStepComplete.store(true); };
         analyser_ = std::make_unique<process::StepDataAnalyser>(
             options, [this](const nlohmann::json &record) { ReadGroups(record); });
         if (config.enableMetric)
         {
-            metricExporter_ = std::make_unique<process::StepMetricReporter>(config.jobId, runId, config.remoteWriteUrl,
+            metricExporter_ = std::make_unique<process::StepMetricReporter>(config.jobId, config.remoteWriteUrl,
                                                                             config.token, config.caFile);
         }
         else
@@ -138,7 +93,7 @@ class RankWorker
         if (config.enableTrace)
         {
             process::TraceOptions traceOptions;
-            traceOptions.outputDir = config.inputDir / "trace" / runId;
+            traceOptions.outputDir = config.inputDir / "trace" / detail::TraceJobDirectory(config.jobId);
             traceOptions.keepFiles = static_cast<std::size_t>(config.traceKeepFiles);
             traceOptions.stepsPerFile = std::max(1, config.traceStepsPerFile);
             traceExporter_ = std::make_unique<process::StepTraceExporter>(std::move(traceOptions));
@@ -150,16 +105,28 @@ class RankWorker
         processor_ = std::make_unique<Processor>(std::move(options), *analyser_, *metricExporter_, *traceExporter_);
     }
 
-    ~RankWorker() { Stop(); }
+    ~RankWorker()
+    {
+        if (thread_.joinable())
+        {
+            processor_->RequestStop();
+            thread_.join();
+        }
+    }
+
     RankWorker(const RankWorker &) = delete;
     RankWorker &operator=(const RankWorker &) = delete;
     RankWorker(RankWorker &&) = delete;
     RankWorker &operator=(RankWorker &&) = delete;
 
     std::uint64_t ProcessId() const { return processId_; }
+    void RequestTraceFlush() { processor_->RequestTraceFlush(); }
+
+    bool IsRunning() const { return running_.load(); }
 
     void Start()
     {
+        running_.store(true);
         thread_ = std::thread(
             [this]()
             {
@@ -175,43 +142,11 @@ class RankWorker
                 {
                     LOG(ERROR) << "rank=" << rank_ << " processor exited with unknown error";
                 }
+                running_.store(false);
             });
     }
 
-    void Stop()
-    {
-        if (!thread_.joinable())
-        {
-            return;
-        }
-        processor_->RequestStop();
-        thread_.join();
-        requests_.Clear(rank_);
-    }
-
    private:
-    void ObserveStep(const process::StepDataOutput &step)
-    {
-        bool need = knownGroups_.empty();
-        for (const auto &event : step.ownedEvents)
-        {
-            auto name = event->data.find("commName");
-            if (name != event->data.end() && name->is_string() && !name->get_ref<const std::string &>().empty())
-            {
-                // Remember unmapped point-to-point names too, so they trigger only one refresh.
-                const auto &id = name->get_ref<const std::string &>();
-                if (!knownGroups_.count(id) && missingGroups_.insert(id).second)
-                {
-                    need = true;
-                }
-            }
-        }
-        if (need)
-        {
-            requests_.Need(rank_);
-        }
-    }
-
     void ReadGroups(const nlohmann::json &record)
     {
         if (record.at("kind") != "parallel_group_info" || rank_ < 0)
@@ -250,49 +185,55 @@ class RankWorker
                 snapshot.names[id] = group.value("group_name", "");
             }
         }
-        if (snapshot.names.empty() || snapshot.timestampMs <= 0)
+        if (snapshot.names.empty() || snapshot.timestampMs <= 0 || snapshot.names == knownGroups_)
         {
             return;
         }
-        for (const auto &entry : snapshot.names)
-        {
-            missingGroups_.erase(entry.first);
-        }
-        if (missingGroups_.empty())
-        {
-            requests_.Clear(rank_);
-        }
-        if (snapshot.names != knownGroups_)
-        {
-            LOG(INFO) << "Process received communication groups, rank: " << rank_;
-            knownGroups_ = snapshot.names;
-            processor_->PublishGroups(std::move(snapshot));
-        }
+        LOG(INFO) << "Process received communication groups, rank: " << rank_;
+        knownGroups_ = snapshot.names;
+        processor_->PublishGroups(std::move(snapshot));
     }
 
     std::int64_t rank_;
     std::uint64_t processId_;
-    GroupRequests &requests_;
     std::map<std::string, std::string> knownGroups_;
-    std::set<std::string> missingGroups_;
     // stage 必须先于 processor_ 声明：Processor 只持有它们的引用。
     std::unique_ptr<process::StepDataAnalyser> analyser_;
     std::unique_ptr<process::MetricExporter> metricExporter_;
     std::unique_ptr<process::TraceExporter> traceExporter_;
     std::unique_ptr<Processor> processor_;
+    std::atomic<bool> running_{false};
     std::thread thread_;
 };
 
 class RankSupervisor
 {
    public:
-    explicit RankSupervisor(RunnerConfig config)
-        : config_(std::move(config)),
-          runId_(std::to_string(std::chrono::system_clock::now().time_since_epoch().count()))
+    explicit RankSupervisor(RunnerConfig config) : config_(std::move(config))
     {
+        if (config_.enableMetric)
+        {
+            heartbeat_ = std::make_unique<ProcessHeartbeat>(config_);
+        }
     }
 
-    bool PollGroupRequest() { return requests_.Poll(); }
+    bool PollGroupRequest()
+    {
+        if (groupRequestIssued_ || !firstStepComplete_.load())
+        {
+            return false;
+        }
+        groupRequestIssued_ = true;
+        return true;
+    }
+
+    void RequestTraceFlush()
+    {
+        if (config_.enableTrace)
+        {
+            ++traceFlushGeneration_;
+        }
+    }
 
     ~RankSupervisor() { Stop(); }
     RankSupervisor(const RankSupervisor &) = delete;
@@ -317,11 +258,8 @@ class RankSupervisor
         {
             supervisor_.join();
         }
-        for (auto &entry : workers_)
-        {
-            entry.second->Stop();
-        }
-        workers_.clear();
+        workers_.clear();  // RankWorker stops and joins its thread on destruction.
+        heartbeat_.reset();
     }
 
    private:
@@ -461,48 +399,67 @@ class RankSupervisor
     // 新 rank 建 worker，pid 变化重建，文件消失回收。
     void Reconcile()
     {
+        // Include ranks whose JSONL was already on disk when collect stop was requested.
+        const auto flushGeneration = traceFlushGeneration_.load();
         std::map<std::int64_t, RankFile> latestFiles;
         if (!Scan(latestFiles))
         {
             // 遍历不完整时保留现有 worker，等下一轮扫描结果
             return;
         }
-        for (const auto &entry : latestFiles)
+        for (const auto &[rank, file] : latestFiles)
         {
-            const auto found = workers_.find(entry.first);
-            if (found != workers_.end() && found->second->ProcessId() == entry.second.processId)
-            {
-                // A restart without a checkpoint would replay exports and repeat deterministic failures.
-                continue;
-            }
+            auto found = workers_.find(rank);
             if (found != workers_.end())
             {
-                found->second->Stop();
+                // Restarting a worker for the same process would replay exports without a checkpoint.
+                if (found->second->ProcessId() == file.processId)
+                {
+                    continue;
+                }
                 workers_.erase(found);
             }
-            auto worker = std::make_unique<RankWorker>(config_, entry.second, runId_, requests_);
+            auto worker = std::make_unique<RankWorker>(config_, file, firstStepComplete_);
             worker->Start();
-            workers_[entry.first] = std::move(worker);
+            workers_.emplace(rank, std::move(worker));
         }
 
+        ProcessHeartbeat::RankFiles sources;
         for (auto it = workers_.begin(); it != workers_.end();)
         {
-            if (latestFiles.find(it->first) == latestFiles.end())
+            const auto file = latestFiles.find(it->first);
+            if (file == latestFiles.end())
             {
                 LOG(INFO) << "rank=" << it->first << " worker released, input file no longer present";
-                it->second->Stop();
                 it = workers_.erase(it);
+                continue;
             }
-            else
+            if (heartbeat_ && it->second->IsRunning())
             {
-                ++it;
+                sources.emplace(it->first, file->second.path);
             }
+            ++it;
+        }
+        if (heartbeat_)
+        {
+            heartbeat_->Update(std::move(sources));
+        }
+        if (flushGeneration != lastTraceFlush_)
+        {
+            for (const auto &entry : workers_)
+            {
+                entry.second->RequestTraceFlush();
+            }
+            lastTraceFlush_ = flushGeneration;
         }
     }
 
-    GroupRequests requests_;
+    std::atomic<bool> firstStepComplete_{false};
+    bool groupRequestIssued_{false};  // PollGroupRequest is serialized by g_runnerMutex.
+    std::atomic<std::uint64_t> traceFlushGeneration_{0};
+    std::uint64_t lastTraceFlush_{0};
     RunnerConfig config_;
-    std::string runId_;
+    std::unique_ptr<ProcessHeartbeat> heartbeat_;
     std::atomic<bool> stopped_{false};
     bool warnedMissingInputDir_{false};
     // 目录一旦出现过，运行中消失先按抖动处理，宽限期后才回收 worker
@@ -537,18 +494,13 @@ bool Start(const RunnerConfig &config)
               << " poll_interval_ms=" << config.pollInterval.count() << " queue_capacity=" << config.queueCapacity
               << " trace_steps_per_file=" << config.traceStepsPerFile << " trace_keep_files=" << config.traceKeepFiles;
     auto resolved = config;
-    if (resolved.enableMetric)
+    if (resolved.enableMetric && !resolved.tokenFile.empty())
     {
-        if (!resolved.tokenFile.empty())
+        std::ifstream tokenFile(resolved.tokenFile);
+        if (!(tokenFile >> resolved.token))
         {
-            std::ifstream tokenFile(resolved.tokenFile);
-            if (!(tokenFile >> resolved.token) || resolved.token.empty())
-            {
-                throw std::invalid_argument("could not read Remote Write token file");
-            }
+            throw std::invalid_argument("could not read Remote Write token file");
         }
-        // Validate transport configuration before starting any rank workers.
-        process::PrometheusRemoteWrite transport(resolved.remoteWriteUrl, resolved.token, resolved.caFile);
     }
     g_supervisor = std::make_unique<RankSupervisor>(std::move(resolved));
     g_supervisor->Start();
@@ -559,6 +511,15 @@ bool PollGroupRequest()
 {
     std::lock_guard<std::mutex> lock(g_runnerMutex);
     return g_supervisor && g_supervisor->PollGroupRequest();
+}
+
+void RequestTraceFlush()
+{
+    std::lock_guard<std::mutex> lock(g_runnerMutex);
+    if (g_supervisor)
+    {
+        g_supervisor->RequestTraceFlush();
+    }
 }
 
 void Stop()

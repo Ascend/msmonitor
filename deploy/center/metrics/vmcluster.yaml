@@ -5,7 +5,7 @@ metadata:
 spec:
   clusterVersion: v1.155.0-cluster
   clusterDomainName: cluster.local
-  retentionPeriod: "1d"
+  retentionPeriod: "30d"
   replicationFactor: 2
   useStrictSecurity: true
   vminsert:
