@@ -40,6 +40,7 @@ from .config import (
     normalize_monitor_target,
     state_file,
 )
+from .render import harden_output
 
 POLL_INTERVAL_S = 1.0
 # 默认值只存于 MonitorConfig，避免 CLI / 子进程两处漂移
@@ -95,6 +96,8 @@ def _config(args) -> dict:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    # 日志文件编码装不下中文时用转义代替抛异常，避免启动信息里的作业名让子进程直接退出
+    harden_output(sys.stdout, sys.stderr)
     args = _build_parser().parse_args(argv)
 
     from msmonitor_cli import msmonitor_cli_C as ipc  # pylint: disable=no-name-in-module
@@ -132,7 +135,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.trace_steps_per_file,
             args.trace_keep_files,
             args.monitor_target,
-            bool(args.remote_write_url),
+            "on" if args.remote_write_url else "off",
         ),
         flush=True,
     )

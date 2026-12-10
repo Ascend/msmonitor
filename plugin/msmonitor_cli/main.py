@@ -22,6 +22,7 @@ import sys
 import textwrap
 from typing import List, Optional, Sequence, Tuple
 
+from . import render
 from .commands import (
     EXIT_CONFIG,
     EXIT_ERROR,
@@ -32,6 +33,8 @@ from .commands import (
 )
 from .config import (
     JSONL_EXPORTABLE_KINDS,
+    JSONL_ROTATE_LOG_FILES_DEFAULT,
+    JSONL_ROTATE_LOG_LINES_DEFAULT,
     ROTATE_FILES_MIN,
     ROTATE_LINES_MAX,
     ROTATE_LINES_MIN,
@@ -45,16 +48,6 @@ from .version import print_version
 _HELP_WIDTH = 100
 # 默认值只来自 MonitorConfig，避免 help 文案与实现各写一份
 _DEFAULTS = MonitorConfig()
-
-
-def _uint32(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("expected an integer: {!r}".format(value))
-    if not 0 <= number <= 0xFFFFFFFF:
-        raise argparse.ArgumentTypeError("must be within [0, 4294967295] (uint32)")
-    return number
 
 
 def _int32(value: str) -> int:
@@ -342,19 +335,9 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         type=_bounded_text,
         default=None,
         metavar="<KIND>[,<KIND>...]",
-        help="activity kinds, comma separated: {}. Marker is included for step boundaries.".format(
-            ", ".join(JSONL_EXPORTABLE_KINDS)
-        ),
+        help="activity kinds, comma separated: {}. Marker marks step boundaries and is always collected: "
+        "it is part of the default and is added automatically when omitted.".format(", ".join(JSONL_EXPORTABLE_KINDS)),
         default_text=",".join(_DEFAULTS.activity_kind),
-    )
-    _add_option(
-        parser,
-        "--report-interval-s",
-        type=_uint32,
-        default=None,
-        metavar="<SEC>",
-        help="monitor report interval in seconds (uint32), mapped to REPORT_INTERVAL_S",
-        default_text=str(_DEFAULTS.report_interval_s),
     )
     _add_option(
         parser,
@@ -365,6 +348,7 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         help="maximum lines per JSONL file, range [{}, {}]; left to the "
         "training side when omitted; only effective for Jsonl "
         "export".format(ROTATE_LINES_MIN, ROTATE_LINES_MAX),
+        default_text=str(JSONL_ROTATE_LOG_LINES_DEFAULT),
     )
     _add_option(
         parser,
@@ -374,6 +358,7 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="<COUNT>",
         help="JSONL files to keep, -1 means no cleanup; left to the "
         "training side when omitted; only effective for Jsonl export",
+        default_text=str(JSONL_ROTATE_LOG_FILES_DEFAULT),
     )
 
 
@@ -391,6 +376,10 @@ def build_parser() -> argparse.ArgumentParser:
             (
                 "Start the collector and the data processing process",
                 "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace",
+            ),
+            (
+                "Start and stream both process logs in the terminal",
+                "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace --follow",
             ),
             (
                 "Send collection config to running training processes",
@@ -411,11 +400,16 @@ def build_parser() -> argparse.ArgumentParser:
         "start",
         description="Start the collector and the data processing process. No "
         "collection config is sent; run 'msmonitor collect start' "
-        "afterwards.",
+        "afterwards. With --follow the terminal stays attached and "
+        "streams both process logs until Ctrl+C or 'msmonitor stop'.",
         examples=(
             (
                 "Start and only write trace files locally",
                 "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace",
+            ),
+            (
+                "Start and stream both process logs in the terminal",
+                "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace --follow",
             ),
             (
                 "Start with a Remote Write URL and the shared enrollment directory",
@@ -432,10 +426,19 @@ def build_parser() -> argparse.ArgumentParser:
         + (
             "<output-dir>/log/msmonitor_collector.<host>.<user>.log.<timestamp>  collector log",
             "<output-dir>/log/msmonitor_processor.<host>.<user>.log.<timestamp>  data processing log",
+            "terminal  live collector and data processing logs when --follow is set",
         ),
         help="start collector and data processing process",
     )
     _add_collector_arguments(start)
+    _add_option(
+        start,
+        "-f",
+        "--follow",
+        action="store_true",
+        help="keep the terminal attached and stream the collector and data processing logs; "
+        "Ctrl+C or 'msmonitor stop' stops both processes",
+    )
     start.set_defaults(handler=cmd_start)
 
     stop = subparsers.add_parser(
@@ -473,10 +476,9 @@ def build_parser() -> argparse.ArgumentParser:
                 "msmonitor collect start --mspti-activity-kind Kernel",
             ),
             (
-                "Tune the report interval and JSONL rotation",
+                "Tune the JSONL rotation",
                 "msmonitor collect start --mspti-activity-kind Kernel "
-                "--report-interval-s 10 --json-rotate-log-lines 5000 "
-                "--json-rotate-log-files 5",
+                "--json-rotate-log-lines 5000 --json-rotate-log-files 5",
             ),
         ),
         output_lines=_OUTPUT_FILES,
@@ -497,12 +499,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    render.harden_output(sys.stdout, sys.stderr)
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return args.handler(args)
     except ConfigError as exc:
-        print("config error: {}".format(exc), file=sys.stderr)
+        # 失败同样输出 LOGO + 表格，只留一行原因
+        render.print_result([("Error", str(exc))], level="error", stream=sys.stderr)
         return EXIT_CONFIG
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)

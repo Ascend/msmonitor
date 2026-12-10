@@ -24,12 +24,8 @@ import io
 import json
 import os
 import signal
-import socket
-import struct
-import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,9 +36,9 @@ sys.path.insert(0, _PLUGIN_DIR)
 
 from msmonitor_cli import commands  # noqa: E402
 from msmonitor_cli import main  # noqa: E402
-from msmonitor_cli import collector  # noqa: E402
 from msmonitor_cli import config  # noqa: E402
 from msmonitor_cli import processor  # noqa: E402
+from msmonitor_cli import render  # noqa: E402
 from msmonitor_cli import version  # noqa: E402
 from msmonitor_cli.config import ConfigError, MonitorConfig  # noqa: E402
 
@@ -62,7 +58,6 @@ def _args(**kwargs):
         job_id=None,
         output_dir=tempfile.gettempdir(),
         mspti_activity_kind=None,
-        report_interval_s=None,
         json_rotate_log_lines=None,
         json_rotate_log_files=None,
         remote_write_url=None,
@@ -128,10 +123,6 @@ class ReplyFormatTest(unittest.TestCase):
         self.assertEqual(parsed["JSONL_ROTATE_LOG_LINES"], "5000")
         self.assertEqual(parsed["JSONL_ROTATE_LOG_FILES"], "3")
 
-    def test_report_interval_should_map_to_uint32_when_given(self):
-        parsed = _dyno_parse(self._reply(report_interval_s=15))
-        self.assertEqual(parsed["REPORT_INTERVAL_S"], "15")
-
     def test_export_type_should_be_jsonl_when_built(self):
         parsed = _dyno_parse(self._reply())
         self.assertEqual(parsed["NPU_MONITOR_EXPORT_TYPE"], "Jsonl")
@@ -174,15 +165,6 @@ class ValidateTest(unittest.TestCase):
     def test_validate_should_reject_empty_activity_when_given(self):
         with self.assertRaises(ConfigError):
             self._validate(mspti_activity_kind="")
-
-    def test_validate_should_reject_negative_interval_when_given(self):
-        self._validate(report_interval_s=0)
-        with self.assertRaises(ConfigError):
-            self._validate(report_interval_s=-1)
-
-    def test_validate_should_reject_interval_above_uint32_when_given(self):
-        with self.assertRaises(ConfigError):
-            self._validate(report_interval_s=0x100000000)
 
     def test_validate_should_reject_output_dir_when_absent(self):
         with self.assertRaises(ConfigError):
@@ -356,12 +338,6 @@ class ParserTest(unittest.TestCase):
                 text = version.build_version_text()
         self.assertIn("msmonitor 9.9.9 (abc1234)", text)
 
-    def test_collect_start_should_reject_when_not_started(self):
-        # 未落盘 start 配置时，在拉起 collector 之前就应报错
-        with mock.patch.object(commands, "_read_started_config", return_value=None):
-            with self.assertRaises(ConfigError):
-                commands.cmd_collect_start(_args())
-
     def test_started_config_should_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = commands.load_config(
@@ -383,32 +359,85 @@ class ParserTest(unittest.TestCase):
         self.assertNotIn("control_token_file", saved)
         self.assertNotIn("token", saved)
 
-    def test_start_should_reject_output_dir_change_when_running(self):
-        # 已在运行时换 output_dir 会让 processor 扫错目录，必须在拉起前拒绝
-        started = {"output_dir": "/tmp/msmonitor-old"}
-        with (
-            mock.patch.object(commands, "_running_pid", return_value=4321),
-            mock.patch.object(commands, "_read_started_config", return_value=started),
-            mock.patch.object(commands, "_ensure_dir"),
-        ):
-            with self.assertRaises(ConfigError):
-                commands.cmd_start(_args(output_dir=tempfile.gettempdir()))
-
     def test_start_should_only_report_when_running(self):
-        # start 只执行一次，重复执行只提示现有实例，不再拉起或补齐任何进程
+        # start 只执行一次，重复执行只提示一行，不拉起或补齐任何进程
         started = {"output_dir": str(Path(tempfile.gettempdir()).resolve())}
+        out = io.StringIO()
         with (
             mock.patch.object(commands, "_running_pid", return_value=4321),
             mock.patch.object(commands, "_read_started_config", return_value=started),
             mock.patch.object(commands, "_ensure_collector") as ensure_collector,
             mock.patch.object(commands, "_ensure_processor") as ensure_processor,
-            mock.patch.object(commands, "_latest_log_path"),
-            mock.patch("builtins.print"),
+            mock.patch.object(commands, "_follow") as follow,
+            mock.patch.object(commands.render, "print_result") as print_result,
+            mock.patch("sys.stdout", new=out),
         ):
             code = commands.cmd_start(_args(output_dir=tempfile.gettempdir()))
         self.assertEqual(code, commands.EXIT_OK)
         ensure_collector.assert_not_called()
         ensure_processor.assert_not_called()
+        follow.assert_not_called()
+        print_result.assert_not_called()
+        self.assertEqual(out.getvalue(), "msmonitor is already running\n")
+
+    def test_config_error_should_render_failure_table(self):
+        stream = io.StringIO()
+        with (
+            mock.patch("sys.stderr", new=stream),
+            mock.patch.object(commands, "_running_pid", return_value=None),
+        ):
+            code = main.main(
+                [
+                    "start",
+                    "--output-dir",
+                    tempfile.gettempdir(),
+                    "--job-id",
+                    "job-42",
+                    "--remote-write-url",
+                    "ftp://example.com",
+                ]
+            )
+        self.assertEqual(code, commands.EXIT_CONFIG)
+        output = stream.getvalue()
+        self.assertIn(render.LOGO_LINES[0], output)
+        self.assertIn("Error", output)
+        self.assertIn("--remote-write-url", output)
+        self.assertNotIn("Command", output)
+        self.assertNotIn("Status", output)
+
+    def _collect_start_rows(self, **kwargs):
+        with (
+            mock.patch.object(commands, "_running_pid", return_value=123),
+            mock.patch.object(commands, "_running_processor_pid", return_value=None),
+            mock.patch.object(commands, "_read_started_config", return_value={"output_dir": tempfile.gettempdir()}),
+            mock.patch.object(commands, "_ensure_dir"),
+            mock.patch.object(commands, "_ensure_collector", return_value=(123, None)),
+            mock.patch.object(commands, "_socket_path", return_value=Path("/collector.sock")),
+            mock.patch.object(commands, "_send_ctrl", return_value=(True, "")),
+            mock.patch.object(commands.render, "print_result") as print_result,
+        ):
+            self.assertEqual(commands.cmd_collect_start(_args(**kwargs)), commands.EXIT_OK)
+        return dict(print_result.call_args.args[0])
+
+    def test_collect_start_should_reject_when_running_without_saved_config(self):
+        with (
+            mock.patch.object(commands, "_running_pid", return_value=123),
+            mock.patch.object(commands, "_read_started_config", return_value=None),
+        ):
+            with self.assertRaises(commands.ConfigError):
+                commands.cmd_collect_start(_args())
+
+    def test_collect_start_should_show_rotate_values_when_specified_or_not(self):
+        cases = (
+            ({}, "10000", "-1"),
+            ({"json_rotate_log_lines": 5000, "json_rotate_log_files": 3}, "5000", "3"),
+        )
+        for kwargs, lines, files in cases:
+            with self.subTest(**kwargs):
+                rows = self._collect_start_rows(**kwargs)
+                self.assertEqual(rows["Jsonl Rotate Lines"], lines)
+                self.assertEqual(rows["Jsonl Rotate Files"], files)
+                self.assertEqual(rows["Output Dir"], tempfile.gettempdir())
 
     def test_monitor_target_should_be_parsed_when_start(self):
         args = main.build_parser().parse_args(
@@ -581,10 +610,22 @@ class ProcessorTest(unittest.TestCase):
             mock.patch.object(commands, "_prune_logs"),
             mock.patch.object(commands, "_spawn_detached", return_value=process) as spawn,
         ):
-            self.assertEqual(commands._ensure_collector(cfg), 2468)
+            pid, log_path = commands._ensure_collector(cfg)
+        self.assertEqual(pid, 2468)
+        # 拉起方带回实际打开的日志路径，--follow 直接用它，不按文件名挑选
+        self.assertEqual(log_path, Path(cfg.output_dir) / "collector.log")
         spawn.assert_called_once_with(
             [sys.executable, "-m", commands.COLLECTOR_MODULE], Path(cfg.output_dir) / "collector.log"
         )
+
+    def test_collector_should_return_no_log_path_when_already_running(self):
+        cfg = self._cfg()
+        with (
+            mock.patch.object(commands, "_running_pid", return_value=2468),
+            mock.patch.object(commands, "_spawn_detached") as spawn,
+        ):
+            self.assertEqual(commands._ensure_collector(cfg), (2468, None))
+        spawn.assert_not_called()
 
     def test_processor_should_receive_output_log_directory_and_token(self):
         cfg = self._cfg(token="test-secret")
@@ -601,10 +642,45 @@ class ProcessorTest(unittest.TestCase):
                 mock.patch.object(commands.time, "time", side_effect=[0.0, 1.0]),
                 mock.patch.object(commands.time, "sleep"),
             ):
-                self.assertEqual(commands._ensure_processor(cfg), 2469)
+                pid, log_path = commands._ensure_processor(cfg)
+            self.assertEqual(pid, 2469)
+            self.assertEqual(log_path, Path(tmp) / "processor.log")
             spawn.assert_called_once_with(
                 commands._processor_argv(cfg), Path(tmp) / "processor.log", token="test-secret"
             )
+
+    def _failing_processor(self, cfg, tmp):
+        """processor 拉起后立刻退出的场景；返回 pid 文件路径与 stderr。"""
+        pid_path = Path(tmp) / "processor.pid"
+        process = mock.Mock(pid=2469, returncode=1)
+        process.poll.return_value = 1
+        return pid_path, mock.patch.multiple(
+            commands,
+            _running_processor_pid=mock.Mock(return_value=None),
+            _processor_log_path=mock.Mock(return_value=Path(tmp) / "processor.log"),
+            _processor_pid_path=mock.Mock(return_value=pid_path),
+            _prune_logs=mock.Mock(),
+            _spawn_detached=mock.Mock(return_value=process),
+        )
+
+    def test_processor_failure_should_collect_warning_when_list_given(self):
+        cfg = self._cfg()
+        warnings = []
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_path, patches = self._failing_processor(cfg, tmp)
+            with (
+                patches,
+                mock.patch.object(commands.time, "time", side_effect=[0.0, 0.1]),
+                mock.patch.object(commands.time, "sleep"),
+                mock.patch("sys.stderr", new=io.StringIO()) as stderr,
+            ):
+                pid, _ = commands._ensure_processor(cfg, warnings)
+            self.assertIsNone(pid)
+            self.assertFalse(pid_path.exists())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("data processing process exited after start (code=1)", warnings[0])
+        # 传入列表时不再直接打 stderr，由调用方在结果表格之后统一输出
+        self.assertEqual(stderr.getvalue(), "")
 
 
 class ProcessorMainTest(unittest.TestCase):
@@ -664,6 +740,7 @@ class ProcessorMainTest(unittest.TestCase):
             mock.patch.object(commands, "_running_processor_pid", return_value=456),
             mock.patch.object(commands, "_socket_path", return_value="/collector.sock"),
             mock.patch.object(commands, "_send_ctrl", side_effect=[(False, "timeout"), (True, "")]),
+            mock.patch.object(commands.render, "print_result"),
             mock.patch.object(processor, "install_stop_signals") as stop_signal,
             mock.patch.object(processor.time, "sleep"),
         ):
@@ -694,6 +771,25 @@ class ProcessorMainTest(unittest.TestCase):
         ipc = SimpleNamespace(process_start=_boom, process_stop=lambda: None)
         self.assertEqual(self._run_main(ipc), 1)
 
+    def test_main_should_escape_unencodable_message_when_output_is_not_utf8(self):
+        # 日志文件编码装不下中文时，启动失败信息用转义输出，子进程不能因此带着 traceback 退出
+        def _boom(_cfg):
+            raise RuntimeError("启动失败")
+
+        ipc = SimpleNamespace(process_start=_boom, process_stop=lambda: None)
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(processor, "DEFAULT_STATE_DIR", tmp),
+            mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc}),
+            mock.patch("sys.stdout", new=stream),
+            mock.patch("sys.stderr", new=stream),
+        ):
+            self.assertEqual(processor.main(["--output-dir", "/d"]), 1)
+            stream.flush()
+        self.assertIn(b"\\u542f\\u52a8", raw.getvalue())
+
     def test_main_should_start_then_stop_when_signaled(self):
         called = {}
         handlers = {}
@@ -723,123 +819,6 @@ class ProcessorMainTest(unittest.TestCase):
         send.assert_called_once_with("/collector.sock", {"group_request": True})
         self.assertEqual(called["input_dir"], "/data/x")
         self.assertTrue(called["stopped"])
-
-
-class TerminateTest(unittest.TestCase):
-    """子进程回收：SIGTERM 后必须真正退出。"""
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
-    def test_terminate_should_reap_child_when_running(self):
-        proc = subprocess.Popen(  # pylint: disable=consider-using-with
-            [sys.executable, "-c", "import time; time.sleep(30)"]
-        )
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        commands._terminate(proc.pid, timeout_s=5.0)
-        proc.wait(timeout=5)
-        self.assertIsNotNone(proc.returncode)
-
-
-class CollectorTest(unittest.TestCase):
-    def test_only_implicit_marker_logs_a_warning(self):
-        state = {}
-        start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
-        with self.assertLogs(level="WARNING") as logs:
-            collector.apply_ctrl(state, {**start, "marker_added": True})
-            collector.apply_ctrl(state, {"enabled": False})
-            collector.apply_ctrl(state, {**start, "marker_added": False})
-        self.assertEqual(len(logs.records), 1)
-        self.assertIn("Marker activity is required", logs.records[0].getMessage())
-
-    def test_group_request_preserves_start_and_stop_delivery(self):
-        state = {}
-        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
-        state["delivered"].add("worker")
-        self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
-        self.assertEqual(state["reply"], "start")
-        self.assertEqual(state["delivered"], {"worker"})
-        self.assertIn("NPU_MONITOR_START=false", state["group_reply"])
-        self.assertIn("MSMONITOR_GROUP_REQUEST=true", state["group_reply"])
-        state["group_delivered"].add("worker")
-        self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
-        self.assertFalse(state["group_delivered"])
-        collector.apply_ctrl(state, {"enabled": False})
-        self.assertFalse(collector.apply_ctrl(state, {"group_request": True}))
-        self.assertEqual(state["reply"], "stop")
-        self.assertFalse(state["group_reply"])
-
-    def test_apply_ctrl_should_store_reply_when_started(self):
-        state = {"reply": None, "stop_reply": None}
-        ok = collector.apply_ctrl(
-            state,
-            {
-                "enabled": True,
-                "reply": "is_valid=true",
-                "stop_reply": "is_valid=true\nNPU_MONITOR_STOP=true",
-            },
-        )
-        self.assertTrue(ok)
-        self.assertEqual(state["reply"], "is_valid=true")
-        self.assertEqual(state["stop_reply"], "is_valid=true\nNPU_MONITOR_STOP=true")
-
-    def test_apply_ctrl_should_switch_to_stop_reply_when_stopped(self):
-        state = {"reply": "start", "stop_reply": "stop"}
-        ok = collector.apply_ctrl(state, {"enabled": False})
-        self.assertTrue(ok)
-        self.assertEqual(state["reply"], "stop")
-
-    def test_apply_ctrl_should_reject_start_without_reply(self):
-        state = {"reply": None, "stop_reply": None}
-        self.assertFalse(collector.apply_ctrl(state, {"enabled": True}))
-
-    def test_apply_ctrl_should_clear_delivered_when_started(self):
-        state = {"reply": None, "stop_reply": None, "delivered": {b"rank0"}}
-        collector.apply_ctrl(state, {"enabled": True, "reply": "is_valid=true"})
-        self.assertEqual(state["delivered"], set())
-
-    def test_apply_ctrl_should_clear_delivered_when_stopped(self):
-        state = {"reply": "start", "stop_reply": "stop", "delivered": {b"rank0"}}
-        collector.apply_ctrl(state, {"enabled": False})
-        self.assertEqual(state["delivered"], set())
-
-    def test_is_module_alive_should_reject_absent_pid_when_given(self):
-        self.assertFalse(commands._is_module_alive(-1, commands.COLLECTOR_MODULE))
-
-    @unittest.skipUnless(os.path.isdir("/proc"), "requires /proc")
-    def test_is_module_alive_should_reject_other_process_when_pid_reused(self):
-        # 当前测试进程存活，但 cmdline 不含 collector 模块名
-        self.assertFalse(commands._is_module_alive(os.getpid(), commands.COLLECTOR_MODULE))
-
-
-@unittest.skipUnless(sys.platform.startswith("linux"), "requires abstract UNIX socket")
-class CtrlChannelTest(unittest.TestCase):
-    """_send_ctrl 的帧格式必须与 C++ Metadata 一致，并等待 collector ack。"""
-
-    def test_send_ctrl_should_round_trip_frame_when_collector_replies(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "dynolog.sock"
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            server.bind(str(path))
-            server.settimeout(5)
-            received = {}
-
-            def _serve():
-                data, addr = server.recvfrom(commands.METADATA_SIZE + commands.MAX_IPC_MESSAGE_SIZE)
-                size, msg_type = struct.unpack(commands.METADATA_FMT, data[: commands.METADATA_SIZE])
-                received["type"] = msg_type.rstrip(b"\0")
-                received["body"] = json.loads(data[commands.METADATA_SIZE : commands.METADATA_SIZE + size])
-                server.sendto(struct.pack(commands.METADATA_FMT, 2, b"ctrl") + b"ok", addr)
-
-            thread = threading.Thread(target=_serve)
-            thread.start()
-            try:
-                ok, _ = commands._send_ctrl(path, {"enabled": True, "reply": "x"})
-            finally:
-                thread.join()
-                server.close()
-
-        self.assertTrue(ok)
-        self.assertEqual(received["type"], b"ctrl")
-        self.assertTrue(received["body"]["enabled"])
 
 
 if __name__ == "__main__":

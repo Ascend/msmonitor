@@ -42,6 +42,7 @@ from .config import (
     install_stop_signals,
     remove_state_files,
 )
+from .render import harden_output
 
 STATE_DIR = Path(os.path.expanduser(DEFAULT_STATE_DIR))
 # 空队列时的等待间隔。消息本身由训练进程按需请求，50ms 延迟无感，
@@ -86,6 +87,8 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
 def main() -> int:
     import pwd
 
+    # 日志文件编码装不下中文时用转义代替抛异常，避免日志行里的路径让子进程直接退出
+    harden_output(sys.stdout, sys.stderr)
     state_dir = STATE_DIR
     state_dir.mkdir(parents=True, exist_ok=True)
 

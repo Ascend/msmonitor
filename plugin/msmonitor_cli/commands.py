@@ -18,6 +18,10 @@
 * ``collect stop``   下发停止配置，collector 保持常驻
 
 collector 与训练侧 PTA 监控进程的通信由 ``msmonitor_cli.collector`` 负责。
+
+每条命令的结果统一由 ``render.print_result`` 输出为大 LOGO + 字段表格。
+``start --follow`` 在拉起后保持终端附着，实时输出两个子进程的日志，
+Ctrl+C 与 ``msmonitor stop`` 都会停止这两个进程。
 """
 
 from __future__ import annotations
@@ -31,11 +35,14 @@ import subprocess  # nosec B404
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple
 
+from . import render
 from .config import (
     CONFIG_FILE,
     DEFAULT_STATE_DIR,
+    JSONL_ROTATE_LOG_FILES_DEFAULT,
+    JSONL_ROTATE_LOG_LINES_DEFAULT,
     PROCESSOR_PID_FILE,
     READY_FILE,
     SOCKET_FILE,
@@ -65,6 +72,8 @@ METADATA_FMT = "=Q32s"
 METADATA_SIZE = struct.calcsize(METADATA_FMT)
 MAX_IPC_MESSAGE_SIZE = 4096
 CTRL_TIMEOUT_S = 5.0
+# --follow 模式下读日志与探活之间的轮询间隔
+FOLLOW_POLL_INTERVAL_S = 0.2
 
 
 def _cli_values(args) -> Dict[str, Any]:
@@ -73,7 +82,6 @@ def _cli_values(args) -> Dict[str, Any]:
         "job_id": getattr(args, "job_id", None),
         "output_dir": getattr(args, "output_dir", None),
         "activity_kind": getattr(args, "mspti_activity_kind", None),
-        "report_interval_s": getattr(args, "report_interval_s", None),
         "json_rotate_log_lines": getattr(args, "json_rotate_log_lines", None),
         "json_rotate_log_files": getattr(args, "json_rotate_log_files", None),
         "trace_steps_per_file": getattr(args, "trace_steps_per_file", None),
@@ -113,7 +121,25 @@ def _read_pid(path: Path) -> Optional[int]:
         return None
 
 
+def _proc_state(pid: int) -> Optional[str]:
+    """``/proc/<pid>/stat`` 里的进程状态字符；无 procfs 或读不到时返回 None。"""
+    try:
+        stat = Path("/proc/{}/stat".format(pid)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        # 第二个字段是 comm，可能含空格和括号，状态取最后一个 ')' 之后
+        return stat.rsplit(")", 1)[1].split()[0]
+    except IndexError:
+        return None
+
+
 def _pid_alive(pid: int) -> bool:
+    """进程是否仍在运行；已退出但尚未被父进程回收的僵尸进程视为已退出。
+
+    ``os.kill(pid, 0)`` 对僵尸进程同样成功。``--follow`` 模式下 msmonitor 自己就是
+    两个子进程的父进程，不区分僵尸态会让停止逻辑白等到超时并误报 SIGKILL。
+    """
     if pid <= 0:
         return False
     try:
@@ -122,7 +148,19 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    return _proc_state(pid) != "Z"
+
+
+def _reap(pid: Optional[int]) -> None:
+    """非阻塞回收已退出的子进程；不是本进程的子进程时静默忽略。"""
+    waitpid = getattr(os, "waitpid", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if pid is None or waitpid is None or wnohang is None:
+        return
+    try:
+        waitpid(pid, wnohang)
+    except OSError:
+        pass
 
 
 def _is_module_alive(pid: int, module: str) -> bool:
@@ -173,6 +211,12 @@ def _read_started_config(cfg: MonitorConfig) -> Optional[Dict[str, Any]]:
 
 def _remove_started_config(cfg: MonitorConfig) -> None:
     remove_state_files(cfg.state_dir, (CONFIG_FILE,))
+
+
+def _started_output_dir(cfg: MonitorConfig) -> str:
+    """已落盘的 output_dir，供不带该参数的命令展示；没有时返回 ``-``。"""
+    saved = _read_started_config(cfg) or {}
+    return saved.get("output_dir") or "-"
 
 
 def _purge_runtime_files(cfg: MonitorConfig) -> None:
@@ -290,15 +334,6 @@ def _log_path(cfg: MonitorConfig, name: str) -> Path:
     return _log_dir(cfg) / "msmonitor_{}.{}.{}.log.{}".format(name, _host_name(), _user_name(), stamp)
 
 
-def _latest_log_path(cfg: MonitorConfig, name: str) -> Path:
-    """最新一份日志，用于打印已运行进程的日志位置；没有历史日志时返回本次将使用的路径。"""
-    try:
-        files = sorted(_log_dir(cfg).glob("msmonitor_{}.*.log.*".format(name)))
-    except OSError:
-        files = []
-    return files[-1] if files else _log_path(cfg, name)
-
-
 PRUNE_LOG_FILES = 5
 
 
@@ -348,11 +383,15 @@ def _ensure_dir(path: str) -> None:
         raise ConfigError(str(exc))
 
 
-def _ensure_collector(cfg: MonitorConfig) -> int:
-    """确保 collector 存活，返回其 pid；不存在时拉起并等待就绪。"""
+def _ensure_collector(cfg: MonitorConfig) -> Tuple[int, Optional[Path]]:
+    """确保 collector 存活，返回 ``(pid, 本次拉起用的日志路径)``。
+
+    collector 已在运行时没有新日志，返回的路径为 None。日志路径必须由拉起方带回：
+    日志文件名里主机名排在时间戳前面，按文件名排序在共享目录下会选到别人的日志。
+    """
     pid = _running_pid(cfg)
     if pid:
-        return pid
+        return pid, None
 
     _purge_runtime_files(cfg)
     log_path = _collector_log_path(cfg)
@@ -363,7 +402,7 @@ def _ensure_collector(cfg: MonitorConfig) -> int:
     while time.time() < deadline:
         pid = _running_pid(cfg)
         if pid:
-            return pid
+            return pid, log_path
         if proc.poll() is not None:
             break
         time.sleep(0.05)
@@ -413,11 +452,16 @@ def _processor_argv(cfg: MonitorConfig) -> List[str]:
     return argv
 
 
-def _ensure_processor(cfg: MonitorConfig) -> Optional[int]:
-    """拉起数据处理子进程；启动失败只告警，不影响采集。"""
+def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) -> Tuple[Optional[int], Optional[Path]]:
+    """拉起数据处理子进程；启动失败只告警，不影响采集。
+
+    返回 ``(pid, 本次拉起用的日志路径)``：processor 已在运行或拉起失败时 pid 为 None
+    或无新日志。告警默认直接打到 stderr；传入 ``warnings`` 时改为追加到列表，由调用方
+    在结果表格之后统一输出，保证 LOGO 始终排在最前面。
+    """
     pid = _running_processor_pid(cfg)
     if pid:
-        return pid
+        return pid, None
 
     log_path = _processor_log_path(cfg)
     _prune_logs(log_path.parent, "processor")
@@ -434,15 +478,16 @@ def _ensure_processor(cfg: MonitorConfig) -> Optional[int]:
                 _processor_pid_path(cfg).unlink()
             except OSError:
                 pass
-            print(
-                "warning: data processing process exited after start (code={}), see log: {}".format(
-                    proc.returncode, log_path
-                ),
-                file=sys.stderr,
+            message = "warning: data processing process exited after start (code={}), see log: {}".format(
+                proc.returncode, log_path
             )
-            return None
+            if warnings is None:
+                print(message, file=sys.stderr)
+            else:
+                warnings.append(message)
+            return None, log_path
         time.sleep(0.05)
-    return proc.pid
+    return proc.pid, log_path
 
 
 def _terminate(pid: int, timeout_s: float = 5.0) -> None:
@@ -474,30 +519,233 @@ def _stop_processor(cfg: MonitorConfig, timeout_s: float = 5.0) -> Optional[int]
     return pid
 
 
+class _LogTail:
+    """增量读取一个子进程日志文件。
+
+    文件尚未创建时先等待，出现后从头读；只返回完整行，残缺的行留在缓冲区，
+    ``final=True`` 时把残留内容也吐出，保证进程退出后最后一行不丢。
+    日志被截断或被 rename 后重建时，重新打开新文件从头读。
+    """
+
+    def __init__(self, name: str, path: Path) -> None:
+        self.name = name
+        self.path = path
+        self._handle = None
+        self._pending = b""
+
+    def _replaced(self) -> bool:
+        """路径上的文件已不是句柄指向的那个（rename/rotate 后重建）。"""
+        try:
+            current = os.stat(self.path)
+            opened = os.fstat(self._handle.fileno())
+        except OSError:
+            # 路径不存在：文件被删但句柄仍可读，继续读完旧内容
+            return False
+        return (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+
+    def read_lines(self, final: bool = False) -> List[str]:
+        try:
+            if self._handle is not None and self._replaced():
+                self._handle.close()
+                self._handle = None
+                self._pending = b""
+            if self._handle is None:
+                # 跟随期间保持打开：文件由子进程持续追加，不能用 with
+                self._handle = open(self.path, "rb")  # noqa: SIM115  # pylint: disable=consider-using-with
+            handle = self._handle
+            if handle.tell() > os.fstat(handle.fileno()).st_size:
+                # 日志被截断，从头再读
+                handle.seek(0)
+                self._pending = b""
+            self._pending += handle.read()
+        except OSError:
+            return []
+        *lines, self._pending = self._pending.split(b"\n")
+        if final and self._pending:
+            lines.append(self._pending)
+            self._pending = b""
+        return [line.decode("utf-8", "replace").rstrip("\r") for line in lines]
+
+    def close(self) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            self._handle = None
+
+
+def _stream_logs(
+    tails: Sequence[_LogTail],
+    alive: Callable[[], bool],
+    out: TextIO,
+    color: bool = False,
+    poll_interval_s: float = FOLLOW_POLL_INTERVAL_S,
+) -> None:
+    """把各来源新增的日志行写到终端；所有进程退出后读完剩余内容再返回。"""
+    while True:
+        for tail in tails:
+            for line in tail.read_lines():
+                out.write(render.format_log_line(tail.name, line, color))
+        out.flush()
+        if not alive():
+            for tail in tails:
+                for line in tail.read_lines(final=True):
+                    out.write(render.format_log_line(tail.name, line, color))
+            out.flush()
+            return
+        time.sleep(poll_interval_s)
+
+
+def _install_interrupt_handler() -> Optional[object]:
+    """让 SIGTERM 与 Ctrl+C 走同一条停止路径；返回原 handler 供恢复。"""
+
+    def _raise_interrupt(_signum, _frame):  # noqa: ARG001 - signal 签名固定
+        raise KeyboardInterrupt
+
+    try:
+        return signal.signal(signal.SIGTERM, _raise_interrupt)
+    except ValueError:
+        # 非主线程无法注册信号处理
+        return None
+
+
+def _restore_interrupt_handler(previous: Optional[object]) -> None:
+    if previous is None:
+        return
+    try:
+        signal.signal(signal.SIGTERM, previous)
+    except (TypeError, ValueError):
+        pass
+
+
+def _silence_stdout() -> None:
+    """管道被下游关闭后把 stdout 指向 /dev/null，避免解释器退出时再次报错。"""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def _stop_all(cfg: MonitorConfig) -> Tuple[Optional[int], Optional[int], bool]:
+    """回收 processor 与 collector，并清理运行时状态。
+
+    返回 ``(processor pid, collector pid, 停止配置是否送达)``；对应进程未运行时 pid 为 None。
+    """
+    processor_pid = _stop_processor(cfg)
+    pid = _running_pid(cfg)
+    if not pid:
+        _purge_runtime_files(cfg)
+        _remove_started_config(cfg)
+        return processor_pid, None, True
+
+    sock_path = _socket_path(cfg)
+    delivered = sock_path is not None and _send_ctrl(sock_path, {"enabled": False})[0]
+    _terminate(pid)
+    _purge_runtime_files(cfg)
+    _remove_started_config(cfg)
+    return processor_pid, pid, delivered
+
+
+def _stopped_rows(processor_pid: Optional[int], pid: Optional[int]) -> List[Tuple[str, str]]:
+    return [
+        ("Processor Pid", "stopped ({})".format(processor_pid) if processor_pid else "not running"),
+        ("Collector Pid", "stopped ({})".format(pid) if pid else "not running"),
+    ]
+
+
+def _follow(cfg: MonitorConfig, collector_log: Path, processor_log: Optional[Path]) -> int:
+    """前台跟随 collector 与 processor 的日志；Ctrl+C 等价于 ``msmonitor stop``。
+
+    日志路径由拉起方直接传入，不按文件名挑选：共享目录下按名字排序会跟到别人的日志。
+    """
+    tails = [_LogTail("collector", collector_log)]
+    if processor_log is not None and processor_log.is_file():
+        tails.append(_LogTail("processor", processor_log))
+
+    out = sys.stdout
+    color = render.supports_color(out)
+    out.write(render.follow_header(color=color, unicode=render.supports_unicode(out)))
+    out.flush()
+
+    previous = _install_interrupt_handler()
+    # 本进程是这两个子进程的父进程：跟随期间顺手回收已退出的子进程，避免僵尸态
+    child_pids = [pid for pid in (_running_pid(cfg), _running_processor_pid(cfg)) if pid]
+
+    def _alive() -> bool:
+        for child_pid in child_pids:
+            _reap(child_pid)
+        return _running_pid(cfg) is not None or _running_processor_pid(cfg) is not None
+
+    try:
+        _stream_logs(tails, _alive, out, color)
+    except KeyboardInterrupt:
+        # Ctrl+C 只收尾：停掉两个子进程后直接退出，不再打印表格
+        out.write("\nstopping msmonitor ...\n")
+        out.flush()
+        try:
+            _, pid, delivered = _stop_all(cfg)
+        except KeyboardInterrupt:
+            _purge_runtime_files(cfg)
+            _remove_started_config(cfg)
+            print("warning: stop interrupted; run 'msmonitor stop' to finish", file=sys.stderr)
+            return EXIT_ERROR
+        for child_pid in child_pids:
+            _reap(child_pid)
+        if pid and not delivered:
+            print("warning: stop config not delivered; training processes may keep collecting", file=sys.stderr)
+    except BrokenPipeError:
+        # 下游（如 `| head`）关闭了管道：只结束跟随，进程继续在后台运行
+        _silence_stdout()
+        return EXIT_OK
+    else:
+        out.write("\nmsmonitor is no longer running; follow ended\n")
+        out.flush()
+    finally:
+        for tail in tails:
+            tail.close()
+        _restore_interrupt_handler(previous)
+    return EXIT_OK
+
+
+def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> List[Tuple[str, str]]:
+    """start 结果表格：进程级参数 + 两个子进程的 pid + 日志目录。
+
+    日志只给目录，不给具体文件：文件名带主机名、用户名和时间戳，太长会折行，也不便复制。
+    ``--token`` 与 ``--token-file`` 二选一，各占一行，没用的那行显示 ``-``。
+    """
+    return [
+        ("Job Id", cfg.job_id or "-"),
+        ("Output Dir", cfg.output_dir),
+        ("Log", str(_log_dir(cfg))),
+        ("Monitor Target", ", ".join(cfg.monitor_target)),
+        ("Trace Steps/File", str(cfg.trace_steps_per_file)),
+        ("Trace Keep Files", str(cfg.trace_keep_files)),
+        ("Center Url", cfg.remote_write_url or "-"),
+        ("Token", "provided (hidden)" if cfg.token else "-"),
+        ("Token File", cfg.token_file or "-"),
+        ("Ca File", cfg.ca_file or "-"),
+        ("Collector Pid", str(pid)),
+        ("Processor Pid", str(processor_pid) if processor_pid else "not running"),
+    ]
+
+
 def cmd_start(args) -> int:
     """拉起 collector（采集控制进程）与数据处理子进程，不下发采集配置。
 
     对应 ``dynolog daemon``：进程起来后对训练侧的 ``req`` 回空配置，
     PTA 侧解析为空 dict 直接跳过，不会开始采集；``msmonitor collect start``
     下发配置后才真正采集。首次拉起 collector 时参数落盘到 ``.config.json``，
-    并原样透传给数据处理子进程。
+    并原样透传给数据处理子进程。带 ``--follow`` 时拉起后转为前台跟随日志。
     """
+    follow = bool(getattr(args, "follow", False))
     cfg = load_config(args)
     validate_output(cfg)
 
-    pid = _running_pid(cfg)
-    if pid:
-        started = _read_started_config(cfg) or {}
-        started_output = started.get("output_dir")
-        if started_output and started_output != cfg.output_dir:
-            raise ConfigError(
-                "msmonitor is already running with output_dir {}; run 'msmonitor stop' before changing it".format(
-                    started_output
-                )
-            )
-        # start 只负责拉起一次，重复执行只提示现有实例，不再拉起或补齐任何进程
-        print("msmonitor is already running (pid={})".format(pid))
-        print("collector: pid={} log={}".format(pid, _latest_log_path(cfg, "collector")))
+    if _running_pid(cfg):
+        # start 只负责拉起一次：已有实例时只提示一行，不拉起或补齐任何进程；
+        # 重复 start 不会产生新日志，带 --follow 也不接管，直接返回
+        print("msmonitor is already running")
         return EXIT_OK
 
     apply_shared_enrollment(cfg)
@@ -505,21 +753,27 @@ def cmd_start(args) -> int:
     _ensure_dir(cfg.state_dir)
     _ensure_dir(cfg.output_dir)
 
-    pid = _ensure_collector(cfg)
+    warnings: List[str] = []
+    pid, collector_log = _ensure_collector(cfg)
     _write_started_config(cfg)
-    print("msmonitor started (pid={})".format(pid))
-    print("output_dir: {}".format(cfg.output_dir))
-    print("collector: pid={} log={}".format(pid, _latest_log_path(cfg, "collector")))
+    processor_pid, processor_log = _ensure_processor(cfg, warnings)
 
-    processor_pid = _ensure_processor(cfg)
-    if processor_pid:
-        print("processor: pid={} log={}".format(processor_pid, _latest_log_path(cfg, "processor")))
+    rows = _start_rows(cfg, pid, processor_pid)
+    render.print_result(rows)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    if follow:
+        return _follow(cfg, collector_log, processor_log)
     return EXIT_OK
 
 
 def cmd_collect_start(args) -> int:
     """下发采集配置，output_dir / job_id 复用 ``msmonitor start`` 的取值。"""
     cfg = load_config(args)
+    if _running_pid(cfg) is None and _running_processor_pid(cfg) is None:
+        # 与 stop / collect stop 保持一致：服务没起来就只提示一行
+        print("msmonitor is not running")
+        return EXIT_OK
     saved = _read_started_config(cfg)
     if not saved or not saved.get("output_dir"):
         raise ConfigError(
@@ -540,7 +794,7 @@ def cmd_collect_start(args) -> int:
     }
 
     _ensure_dir(cfg.output_dir)
-    pid = _ensure_collector(cfg)
+    pid, _ = _ensure_collector(cfg)
 
     sock_path = _socket_path(cfg)
     if sock_path is None:
@@ -551,12 +805,22 @@ def cmd_collect_start(args) -> int:
             "failed to send collection config to collector (pid={}, socket={}): {}".format(pid, sock_path, reason)
         )
 
-    print("collection started (pid={})".format(pid))
-    print("output_dir: {}".format(cfg.output_dir))
-    print("activity_kind: {}".format(",".join(cfg.activity_kind or ())))
-    print(
-        "note: a training process that failed dyno registration will not pick up this config",
-    )
+    rows = [
+        ("Collector Pid", str(pid)),
+        ("Job Id", cfg.job_id or "-"),
+        ("Output Dir", cfg.output_dir),
+        ("Activity Kind", ",".join(cfg.activity_kind or ())),
+        (
+            "Jsonl Rotate Lines",
+            str(JSONL_ROTATE_LOG_LINES_DEFAULT if cfg.json_rotate_log_lines is None else cfg.json_rotate_log_lines),
+        ),
+        (
+            "Jsonl Rotate Files",
+            str(JSONL_ROTATE_LOG_FILES_DEFAULT if cfg.json_rotate_log_files is None else cfg.json_rotate_log_files),
+        ),
+        ("Note", "a training process without dyno registration will not pick up this config"),
+    ]
+    render.print_result(rows)
     return EXIT_OK
 
 
@@ -583,7 +847,12 @@ def cmd_collect_stop(args) -> int:
         except OSError as exc:
             raise ConfigError(f"stop config sent, but could not request trace flush: {exc}") from exc
 
-    print("stop config sent (pid={}), each rank stops collecting after its next poll".format(pid))
+    render.print_result(
+        [
+            ("Output Dir", _started_output_dir(cfg)),
+            ("Note", "each rank stops collecting after its next poll"),
+        ]
+    )
     return EXIT_OK
 
 
@@ -591,28 +860,19 @@ def cmd_stop(args) -> int:
     """关闭 collector。
 
     先下发停止配置让已启动的 monitor 停下，再 SIGTERM 回收进程。各 rank 是否
-    来得及拿到停止配置取决于自己的轮询间隔；需要确定性停止时先执行
+    来得及拿到停止配置取决于自己的轮询间隔；要确保各 rank 都拿到，先执行
     ``msmonitor collect stop``。
     """
     cfg = load_config(args)
-    processor_pid = _stop_processor(cfg)
-    pid = _running_pid(cfg)
-    if not pid:
-        _purge_runtime_files(cfg)
-        _remove_started_config(cfg)
-        if processor_pid:
-            print("processor stopped (pid={})".format(processor_pid))
+    # stop 会清掉落盘配置，output_dir 要先读
+    output_dir = _started_output_dir(cfg)
+    processor_pid, pid, delivered = _stop_all(cfg)
+    if not pid and not processor_pid:
         print("msmonitor is not running")
         return EXIT_OK
 
-    sock_path = _socket_path(cfg)
-    if sock_path is not None and not _send_ctrl(sock_path, {"enabled": False})[0]:
-        print("warning: stop config not delivered; training processes may keep collecting", file=sys.stderr)
-
-    _terminate(pid)
-    _purge_runtime_files(cfg)
-    _remove_started_config(cfg)
-    if processor_pid:
-        print("processor stopped (pid={})".format(processor_pid))
-    print("collector stopped (pid={})".format(pid))
+    rows = [("Output Dir", output_dir)] + _stopped_rows(processor_pid, pid)
+    if pid and not delivered:
+        rows.append(("Stop Config", "not delivered; training processes may keep collecting"))
+    render.print_result(rows)
     return EXIT_OK
