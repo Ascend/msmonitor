@@ -16,6 +16,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
   const API = '/api/datasources/proxy/uid/msmonitor-summary/summary/';
   const groupOrder = new Intl.Collator(undefined, { numeric: true });
   const RANK_PAGE_SIZE = 32;
+  const MIN_STEP_HIT_RADIUS = 4;
   const PALETTE = ['#5794f2', '#73bf69', '#f2cc0c', '#b877d9', '#ff9830', '#56c0a9'];
   const requests = new Map();
   const EMPTY_GROUPS = [];
@@ -142,16 +143,37 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
   }
 
   function chartScale(rows, series, unit) {
-    let maximum = 0;
+    const isDuration = unit === 'ms';
+    const durations = [];
+    let minimum = Infinity;
+    let maximum = -Infinity;
     for (const row of rows) {
       for (const line of series) {
         const value = line.get(row);
-        if (Number.isFinite(value)) maximum = Math.max(maximum, value);
+        if (!Number.isFinite(value)) continue;
+        minimum = Math.min(minimum, value);
+        maximum = Math.max(maximum, value);
+        if (isDuration) durations.push(value);
       }
     }
-    if (unit === 'ms' && maximum >= 1000) return { maximum, unit: 's', divisor: 1000 };
-    if (unit === 'ms' && maximum > 0 && maximum < 1) return { maximum, unit: 'μs', divisor: 0.001 };
-    return { maximum, unit, divisor: 1 };
+    if (!durations.length) return { minY: 0, maxY: maximum > 0 ? maximum : 1, unit, divisor: 1 };
+
+    const spread = maximum - minimum;
+    let span = spread * 1.1;
+    // Sort only when the median's 2% minimum span could exceed the padded data range.
+    if (span < Math.max(Math.abs(minimum), Math.abs(maximum)) * 0.02) {
+      durations.sort((a, b) => a - b);
+      const middle = (durations.length - 1) / 2;
+      const median = (durations[Math.floor(middle)] + durations[Math.ceil(middle)]) / 2;
+      span = Math.max(span, Math.abs(median) * 0.02);
+    }
+    if (!span) span = 0.001;
+    const lower = minimum - (span - spread) / 2;
+    const minY = minimum >= 0 ? Math.max(0, lower) : lower;
+    const bounds = { minY, maxY: minY + span };
+    if (maximum >= 1000) return { ...bounds, unit: 's', divisor: 1000 };
+    if (maximum > 0 && maximum < 1) return { ...bounds, unit: 'μs', divisor: 0.001 };
+    return { ...bounds, unit, divisor: 1 };
   }
 
   function paintChart(canvas, { rows, series, scale, colors, unitOnAxis }) {
@@ -177,21 +199,23 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
     const plotHeight = height - padding.top - padding.bottom;
     const bottom = padding.top + plotHeight;
     const x = (step) => padding.left + (last === first ? 0.5 : (step - first) / (last - first)) * plotWidth;
-    const { maximum, unit, divisor } = scale;
-    const maxY = maximum ? maximum * (unit === 'Rank' ? 1 : 1.08) : 1;
-    const y = (value) => bottom - value / maxY * plotHeight;
+    const { minY, maxY, unit, divisor } = scale;
+    const span = maxY - minY;
+    const y = (value) => bottom - (value - minY) / span * plotHeight;
     const gridCount = unit === 'Rank' && maxY < 4 ? Math.ceil(maxY) : 4;
+    const tickSize = span / gridCount / divisor;
+    const tickDigits = Math.min(20, Math.max(3, Math.ceil(-Math.log10(tickSize))));
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (let tick = 0; tick <= gridCount; tick++) {
-      const value = maxY * tick / gridCount;
+      const value = minY + span * tick / gridCount;
       ctx.strokeStyle = colors.border;
       ctx.beginPath();
       ctx.moveTo(padding.left, y(value));
       ctx.lineTo(width - padding.right, y(value));
       ctx.stroke();
       ctx.fillStyle = colors.muted;
-      ctx.fillText(number(value / divisor, 3), padding.left - 7, y(value));
+      ctx.fillText(number(value / divisor, tickDigits), padding.left - 7, y(value));
     }
 
     if (unitOnAxis) {
@@ -215,7 +239,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
       ctx.setLineDash(line.dash ?? []);
       ctx.strokeStyle = ctx.fillStyle = line.color ?? PALETTE[index % PALETTE.length];
       ctx.lineWidth = 1.8;
-      let started = false;
+      let previousStep;
       ctx.beginPath();
       for (const row of rows) {
         const value = line.get(row);
@@ -225,12 +249,12 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         if (line.bar) {
           const barWidth = Math.min(24, Math.max(2, 0.65 * plotWidth / Math.max(1, last - first + 1)));
           ctx.fillRect(pointX - barWidth / 2, Math.min(pointY, bottom - 2), barWidth, Math.max(2, bottom - pointY));
-        } else if (started) {
+        } else if (previousStep === row.step - 1) {
           ctx.lineTo(pointX, pointY);
         } else {
           ctx.moveTo(pointX, pointY);
-          started = true;
         }
+        previousStep = row.step;
       }
       ctx.stroke();
       if (!line.bar) {
@@ -261,7 +285,11 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
       else high = current;
     }
     if (low > 0 && Math.abs(axis(rows[low - 1].step) - cursor) < Math.abs(axis(rows[low].step) - cursor)) low--;
-    return rows[low];
+    const row = rows[low];
+    const center = axis(row.step);
+    const halfStep = Math.abs(axis(row.step + 1) - center) / 2;
+    const hitRadius = Math.max(halfStep, MIN_STEP_HIT_RADIUS);
+    return !halfStep || Math.abs(cursor - center) <= hitRadius ? row : undefined;
   }
 
   function seriesMark(line, index) {
@@ -280,7 +308,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
     const selected = highlightedStep === undefined ? localStep : highlightedStep;
     const selectedRow = selected == null ? null : rows.find((row) => row.step === selected);
     const hoveredRow = hover && rows.find((row) => row.step === hover.step);
-    const current = hoveredRow ?? (selectionDisplay === 'details' ? selectedRow : null);
+    const current = hoveredRow ?? (selectionDisplay === 'none' ? null : selectedRow);
     const scale = React.useMemo(() => chartScale(rows, series, unit), [rows, series, unit]);
     const duration = (ms) => ms == null ? '—' : `${number(ms / scale.divisor, 4)} ${scale.unit}`;
     React.useLayoutEffect(() => {
@@ -303,14 +331,24 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
     if (!rows.length) return h(Hint, null, '所选范围内没有 Step 样本。');
     const pointerRow = (event) => axis.current && nearest(rows, axis.current,
       event.clientX - event.currentTarget.getBoundingClientRect().left);
+    const clearHover = () => { setHover(null); onHoverStep?.(null); };
     const move = (event) => {
       const row = pointerRow(event);
-      if (!row) return;
+      if (!row) {
+        clearHover();
+        return;
+      }
       const left = Math.max(4, Math.min(axis.current(row.step) + 12, event.currentTarget.clientWidth - 228));
       setHover((previous) => previous?.step === row.step && previous.left === left ? previous : { step: row.step, left });
       onHoverStep?.(row.step);
     };
-    const details = !current ? [] : seriesDetail ? series.map((line) => seriesDetail(line, current, duration)) : detail(current, duration);
+    const samples = current ? series.flatMap((line, index) => {
+      const value = line.get(current);
+      return Number.isFinite(value) ? [{ line, index, value }] : [];
+    }) : [];
+    const details = !samples.length ? [] : seriesDetail
+      ? samples.map(({ line, index, value }) => ({ line, index, text: seriesDetail(line, current, value, duration) }))
+      : detail(current, duration, samples).map((text) => ({ text }));
     const focused = hoveredRow?.step ?? hoverStep ?? selected;
     const span = rows[rows.length - 1].step - rows[0].step;
     const fraction = span ? (focused - rows[0].step) / span : 0.5;
@@ -319,7 +357,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
       h('div', { className: 'msm-chart-plot' },
         h('canvas', {
           ref: canvas, 'aria-label': `${label}（${scale.unit}）`, role: 'img',
-          onMouseMove: move, onMouseLeave: () => { setHover(null); onHoverStep?.(null); },
+          onMouseMove: move, onMouseLeave: clearHover,
           onClick: (event) => {
             const row = pointerRow(event);
             if (!row) return;
@@ -329,18 +367,18 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         }),
         focused != null && h('i', { className: 'msm-crosshair', 'aria-hidden': true,
           style: { left: `calc(${fraction * 100}% + ${padding - fraction * (padding + 20)}px)` } }),
-        hoveredRow && h('div', { className: 'msm-tooltip', style: { left: hover.left } },
+        hoveredRow && details.length > 0 && h('div', { className: 'msm-tooltip', style: { left: hover.left } },
           h('strong', null, `Step ${hoveredRow.step}`),
-          details.map((text, index) => seriesDetail
-            ? h('div', { className: 'msm-tooltip-series', key: series[index].label }, seriesMark(series[index], index), h('span', null, text))
+          details.map(({ line, index, text }) => line
+            ? h('div', { className: 'msm-tooltip-series', key: line.label }, seriesMark(line, index), h('span', null, text))
             : h('div', { key: text }, text)))),
       h('div', { className: 'msm-legend' },
         series.map((line, index) => h('span', { key: line.label },
           seriesMark(line, index), line.label)),
         !unitOnAxis && h('span', { className: 'msm-muted' }, scale.unit),
         selectedRow && link && h('a', { href: link(selectedRow.step), className: 'msm-link' }, `查看 Step ${selectedRow.step} 的算子分析 →`)),
-      selectedRow && !hover && selectionDisplay !== 'none' && h('div', { className: 'msm-muted' },
-        `Step ${selectedRow.step} · ${selectionDisplay === 'count' ? series.length + ' 条曲线' : details.join(' · ')}`));
+      selectedRow && !hover && selectionDisplay !== 'none' && details.length > 0 && h('div', { className: 'msm-muted' },
+        `Step ${selectedRow.step} · ${selectionDisplay === 'count' ? samples.length + ' 条曲线' : details.map(({ text }) => text).join(' · ')}`));
   }
 
 
@@ -388,9 +426,9 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
       return (config.appSubUrl || '') + '/d/msmonitor-l3?' + params;
     };
     const details = (row, duration) => [
-      ...(selected.includes('mean') ? [`平均 ${duration(row.mean)}`] : []),
-      ...(row.slow && selected.includes('max') ? [`最慢 Rank ${row.slow.rank} · ${duration(row.slow.ms)}`] : []),
-      ...(row.fast && selected.includes('min') ? [`最快 Rank ${row.fast.rank} · ${duration(row.fast.ms)}`] : []),
+      ...(selected.includes('mean') && Number.isFinite(row.mean) ? [`平均 ${duration(row.mean)}`] : []),
+      ...(selected.includes('max') && Number.isFinite(row.slow?.ms) ? [`最慢 Rank ${row.slow.rank} · ${duration(row.slow.ms)}`] : []),
+      ...(selected.includes('min') && Number.isFinite(row.fast?.ms) ? [`最快 Rank ${row.fast.rank} · ${duration(row.fast.ms)}`] : []),
       `${number(row.count)} 个 Rank 已上报${row.expected == null ? '' : ` / 应报 ${number(row.expected)}`}`,
     ];
     return h(React.Fragment, null,
@@ -406,7 +444,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         diff && h('div', { className: 'msm-diff-title' }, 'Step 耗时差异'),
         diff && h(Chart, { rows, colors, unit: 'ms', series: [STEP_SERIES[3]], unitOnAxis: true,
           label: 'Step 耗时差异', hoverStep: hover, onHoverStep: setHover, link,
-          detail: (row, duration) => row.spread == null ? ['至少需要两个已上报 Rank'] : [
+          detail: (row, duration) => [
             `最慢 Rank ${row.slow.rank} · ${duration(row.slow.ms)}`, `最快 Rank ${row.fast.rank} · ${duration(row.fast.ms)}`,
             `差值 ${duration(row.spread)}`,
           ] }),
@@ -437,7 +475,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         rows: rows.filter((row) => (!first || row.step >= +first) && (!last || row.step <= +last)),
         colors, unit: 'ms', label: '单 Rank 与全体平均耗时',
         series: [{ label: `Rank ${rank}`, get: (row) => row.duration }, { label: '各 Rank 平均', get: (row) => row.mean }],
-        detail: (row, duration) => [`Rank ${rank} · ${row.duration == null ? '未上报' : duration(row.duration)}`, `各 Rank 平均 · ${duration(row.mean)}`],
+        detail: (_row, duration, samples) => samples.map(({ line, value }) => `${line.label} · ${duration(value)}`),
       })));
   }
 
@@ -739,10 +777,9 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         const keys = coverage ? Object.keys(COVERAGE_LABELS) : names.length ? names : allNames;
         const series = groupedSeries(keys, cohorts, aggregates, rows, coverage ? COVERAGE_LABELS : undefined);
         if (!series.length) return h(Hint, null, '筛选范围内没有符合条件的样本。');
-        const seriesDetail = (line, row, duration) => {
+        const seriesDetail = (line, row, value, duration) => {
           const stat = line.stat(row);
-          if (line.get(row) == null) return `${line.label} · 无有效样本`;
-          return `${line.label} · ${duration(line.get(row))}${coverage ? '' : ` · 共 ${number(stat.count)} 次`} · ${number(stat.ranks)} 个 Rank`;
+          return `${line.label} · ${duration(value)}${coverage ? '' : ` · 共 ${number(stat.count)} 次`} · ${number(stat.ranks)} 个 Rank`;
         };
         const selected = picked !== '' && rows.some((row) => row.step === Number(picked)) ? Number(picked) : null;
         return h(Chart, { rows, series, colors, seriesDetail, unit: 'ms', unitOnAxis: true, selectionDisplay: coverage ? 'none' : 'details',
@@ -1083,11 +1120,8 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
           return series.length ? h(Chart, {
             rows, colors, label: title, series, unit: 'ms', unitOnAxis: true,
             hoverStep, onHoverStep: setHoverStep, selectionDisplay: 'count',
-            seriesDetail: (line, row, duration) => {
-              const value = line.get(row);
-              return value == null ? `${line.label} · 无样本`
-                : `${line.label} · ${duration(value)} · ${number(line.stat(row).ranks)} 个实报 Rank`;
-            },
+            seriesDetail: (line, row, value, duration) =>
+              `${line.label} · ${duration(value)} · ${number(line.stat(row).ranks)} 个实报 Rank`,
           }) : h(Hint, null, '所选成员范围内没有此类算子的耗时样本。');
         }) : h(Hint, null, names.length ? '请选择算子类型。' : '所选范围内没有可用算子类型。'));
 
