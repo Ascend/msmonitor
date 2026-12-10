@@ -42,6 +42,10 @@ MONITOR_TARGETS = ("trace", "metric")
 ROTATE_LINES_MIN = 100
 ROTATE_LINES_MAX = 500000
 ROTATE_FILES_MIN = 2
+# 训练侧默认值：CLI 未下发且训练进程未设环境变量时生效，
+# 与 ipc_monitor/jsonl/JsonlDataDumper.cpp 的 DEFAULT_LINES / DEFAULT_NOT_ROTATE 一致
+JSONL_ROTATE_LOG_LINES_DEFAULT = 10000
+JSONL_ROTATE_LOG_FILES_DEFAULT = -1
 # 与 dyno npu-monitor 的 validate_string_max_len 保持一致
 STRING_MAX_LEN = 1024
 
@@ -117,6 +121,8 @@ class MonitorConfig:
     output_dir: str = ""
 
     activity_kind: List[str] = field(default_factory=lambda: ["Marker", "Communication", "Kernel"])
+    # 上报周期固定 60 秒，与 dyno 的默认值一致；CLI 不再提供 --report-interval-s，
+    # 训练侧把它当必填键接收，固定值由 build_reply 下发。
     report_interval_s: int = 60
     duration_s: float = 0.0
     json_rotate_log_lines: Optional[int] = None
@@ -146,7 +152,6 @@ def _apply_values(cfg: MonitorConfig, values: Dict[str, Any]) -> None:
             elif key == "monitor_target":
                 cfg.monitor_target = normalize_monitor_target(value)
             elif key in (
-                "report_interval_s",
                 "json_rotate_log_lines",
                 "json_rotate_log_files",
                 "trace_steps_per_file",
@@ -276,10 +281,6 @@ def validate_collect(cfg: MonitorConfig) -> None:
     """校验采集侧参数。"""
     if not cfg.activity_kind:
         raise ConfigError("--mspti-activity-kind must not be empty")
-
-    # 与 dyno 的 u32 保持一致：0 合法，表示沿用训练侧默认
-    if cfg.report_interval_s < 0 or cfg.report_interval_s > 0xFFFFFFFF:
-        raise ConfigError("--report-interval-s must be within [0, 4294967295] (uint32)")
 
     if not math.isfinite(cfg.duration_s) or cfg.duration_s < 0:
         raise ConfigError("--duration must be finite and non-negative")

@@ -163,19 +163,15 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | `--output-dir` | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
 | `--job-id` | 必选 | 作业名称，对应看板中的 `job_name`。 |
 | `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需提供显式 Token 或挂载共享接入目录。 |
-| `--remote-write-url` | metric 必填 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
+| `--remote-write-url` | 含 `metric` 时必选，仅采集 `trace` 时可省略 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
 | `--trace-steps-per-file` | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
 | `--trace-keep-files` | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
 | `--token-file` | 可选 | Remote Write 写入 Token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
 | `--token` | 可选 | 直接提供 Remote Write 写入 Token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
+| `-f, --follow` | 可选 | 指定后，`msmonitor start` 执行完不返回，终端实时输出 collector 与 processor 两个子进程的日志；`Ctrl+C` 或在另一终端执行 `msmonitor stop` 都会停止这两个进程。不指定时，`msmonitor start` 执行完立即返回。 |
 
-命令执行成功后会打印 collector 的 pid、采集结果目录与日志路径。
-
-> [!NOTE]
->
-> - `start` 只执行一次：实例已在运行时再次执行只打印现有 pid 与日志路径，不会拉起或补齐任何进程；若传入的 `--output-dir` 与运行时不一致，会提示先执行 `msmonitor stop`。
-> - `--output-dir` 不能包含 `=` 或换行，也不能与状态目录 `~/.msmonitor` 相同。
+命令执行后会打印 msmonitor 的 LOGO 和一张结果表格，给出输出目录、日志目录、进程 pid 等关键信息。
 
 团队独占部署时，把启动中心时填写的中心地址原样传给训练侧的 `--remote-write-url`，例如 `http://192.0.2.10:8443`。该模式无需共享目录或 Token。部署命令和连接问题排查见[中心安装指南](../install_guide/msmonitor_center.md#启动中心容器)。
 
@@ -194,24 +190,22 @@ msmonitor start --output-dir /path/to/output --job-id job-1 \
 # 按默认采集类型（Marker、Communication、Kernel）采集
 msmonitor collect start
 
-# 采集 Kernel 类数据，上报周期10s，单文件最多5000行，保留5份
+# 采集 Kernel 类数据，单文件最多5000行，保留5份
 msmonitor collect start --mspti-activity-kind Kernel \
-    --report-interval-s 10 --json-rotate-log-lines 5000 --json-rotate-log-files 5
+    --json-rotate-log-lines 5000 --json-rotate-log-files 5
 ```
 
 `collect start` 的参数如下：
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，默认为 `Marker,Communication,Kernel`，区分大小写。选择其他类型时会自动补充 `Marker`，用于识别训练 Step。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
-| `--report-interval-s` | 可选 | 采集上报周期，单位秒，默认值60，取值范围[0, 4294967295]，0表示沿用训练侧默认值60。 |
+| `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，区分大小写。默认采集 `Marker,Communication,Kernel`；`Marker` 用于识别训练 Step，始终下发，未指定时自动补充。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
 | `--json-rotate-log-lines` | 可选 | 单个JSONL文件的最大行数，取值范围[100, 500000]，默认值10000。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_LINES` > 默认值。 |
 | `--json-rotate-log-files` | 可选 | 保留的JSONL文件份数，取值为-1或大于等于2，-1表示不清理，默认值-1。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_FILES` > 默认值。 |
 
 > [!NOTE]
 >
-> - `collect start` 必须先执行过 `msmonitor start`：采集结果目录与 `--job-id` 复用 `start` 时保存的值，未执行过会提示配置错误。
-> - 先启动 collector，再启动训练进程。待训练进程完成注册后下发采集配置。
+> - 先启动服务，再启动训练进程。待训练进程完成注册后下发采集配置。
 > - 本工具独立使用，请勿同时使用 `npu-monitor` 和 `nputrace`。
 
 ### 停止采集
@@ -228,7 +222,7 @@ msmonitor collect stop
 msmonitor stop
 ```
 
-`stop` 先回收 processor，再向 collector 下发停止配置后回收 collector，并清理 `~/.msmonitor` 下的运行时状态文件。需要确定性停止采集时，建议先执行 `msmonitor collect stop` 再执行 `msmonitor stop`。
+`stop` 先回收 processor，再向 collector 下发停止配置后回收 collector，并清理 `~/.msmonitor` 下的运行时状态文件。若要确保所有训练进程都收到停止配置，先执行 `msmonitor collect stop`，再执行 `msmonitor stop`。
 
 ### 输出结果文件说明
 
@@ -253,6 +247,8 @@ collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/lo
 <output-dir>/log/msmonitor_processor.<host>.<user>.log.<timestamp>
 ```
 
+需要实时查看这两份日志时，在[启动服务](#启动服务)时加上 `--follow` 参数。
+
 `~/.msmonitor` 下的运行时状态文件由 CLI 自动管理，无需手工修改：
 
 | 文件 | 说明 |
@@ -261,20 +257,3 @@ collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/lo
 | `.socket` | collector 监听的 socket 路径。 |
 | `.config.json` | `msmonitor start` 的进程级参数，供 `collect start` 复用。 |
 | `.processor.pid` | processor 的 pid。 |
-
-### 退出码
-
-命令执行结束后通过进程退出码表示执行结果，可在执行后紧跟 `echo $?` 查看。退出码为 `0` 表示成功，非 `0` 表示失败，含义见下表。以缺少 `--output-dir` 为例，终端会打印如下内容并返回退出码 `2`：
-
-```bash
-$ msmonitor start --job-id job-1
-msmonitor start: error: the following arguments are required: --output-dir
-$ echo $?
-2
-```
-
-| 退出码 | 说明 |
-| --- | --- |
-| 0 | 执行成功，包括“未运行时执行停止”这类幂等场景。 |
-| 1 | 被 `Ctrl-C` 中断。 |
-| 2 | 参数、配置或后端交互错误，如 `--output-dir` 缺失、collector 拉起失败、配置下发失败；终端会输出 `config error: <原因>`。 |

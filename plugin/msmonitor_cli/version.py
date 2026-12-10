@@ -18,7 +18,10 @@
 
 The wheel ships ``msmonitor_cli/version.info`` generated at build time by
 ``setup.py``; when it is missing (source checkout) or carries no version, the
-installed package metadata is used as a fallback.
+installed package metadata is used as a fallback. The msmonitor logo printed by
+the commands is rendered by ``msmonitor_cli.render``; this module keeps the
+MindStudio banner for ``-V`` and the version data, so ``setup.py`` can import
+it at build time without pulling in the renderer.
 """
 
 from __future__ import annotations
