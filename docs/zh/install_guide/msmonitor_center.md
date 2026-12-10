@@ -133,6 +133,8 @@ docker logs -f msmonitor-center
 | `config/ca.pem` | 测试证书或私有 CA 的公共证书，供训练节点验证中心身份 |
 | `config/grafana-admin-password` | Grafana 初始管理员密码，登录账号为 `admin` |
 
+复用已有 `center.json` 时，脚本按 `TENANT_ID` 选择租户。该租户只有一个绑定的控制范围时自动选用，否则通过 `CONTROL_SCOPE` 指定。控制 Token 按 `[旧, 新]` 轮换时导出新 Token。
+
 内置 Grafana 已配置查询凭据，使用 Grafana 账号和密码登录即可；复用数据卷时沿用原密码。
 
 #### 证书配置
@@ -161,7 +163,7 @@ msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
 
 #### 使用共享目录自动接入（可选）
 
-需要自动读取地址和凭据时，中心首次启动指定已有共享目录：
+在中心服务器准备租户专用共享目录。目录组应为训练进程所属组，中心容器通过该组写入凭据。可用 `chmod 2770 /path/to/team-share` 赋予目录组写入和进入权限，并让新文件继承目录组。首次启动时传入该目录的绝对路径。
 
 ```bash
 bash deploy/center/start_auth.sh "$CENTER_IP" "$CENTER_IMAGE" /path/to/team-share
