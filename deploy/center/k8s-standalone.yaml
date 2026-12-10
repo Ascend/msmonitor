@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: msmonitor-center-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 30Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: msmonitor-center
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: msmonitor-center
+  template:
+    metadata:
+      labels:
+        app: msmonitor-center
+    spec:
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: center
+          image: swr.cn-north-4.myhuaweicloud.com/mindstudio-image/msmonitor-center:master-87d7650056df
+          args:
+            - --remote-write-url
+            - http://msmonitor-center.msmonitor-system:8443
+          ports:
+            - name: ingest
+              containerPort: 8443
+            - name: grafana
+              containerPort: 3000
+          startupProbe:
+            exec:
+              command: [python, /app/center.py, healthcheck]
+            failureThreshold: 60
+            periodSeconds: 5
+            timeoutSeconds: 10
+          readinessProbe:
+            exec:
+              command: [python, /app/center.py, healthcheck]
+            periodSeconds: 10
+            timeoutSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: msmonitor-center-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: msmonitor-center
+spec:
+  selector:
+    app: msmonitor-center
+  ports:
+    - name: ingest
+      port: 8443
+      targetPort: ingest
+    - name: grafana
+      port: 3000
+      targetPort: grafana

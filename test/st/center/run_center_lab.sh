@@ -26,7 +26,7 @@ mixed)
     ;;
 standalone)
     image="${CENTER_IMAGE:-msmonitor-center:acceptance}"
-    docker build --target center -t "$image" deploy/center/control
+    docker build --target center -t "$image" deploy/center
     python3 test/st/center/test_standalone.py --image "$image"
     python3 test/st/center/test_writer_health.py --docker-fixture
     ;;

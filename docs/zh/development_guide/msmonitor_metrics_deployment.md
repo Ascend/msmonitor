@@ -1,10 +1,12 @@
-# 指标写入与时序查询的 Kubernetes 部署（beta）
+# Kubernetes 指标读写服务部署与运维
 
-本指南用于独立部署指标写入（I3）和时序查询（I4）。HAProxy 在传输层（L4）按 TCP 连接分发写入流量。部署包含节点注册与控制服务（I8）的完整中心时，请使用[中心统一安装器](msmonitor_center.md)。
+[返回中心安装指南](../install_guide/msmonitor_center.md#kubernetes-独立部署指标读写服务)
+
+本节供只需指标写入和时序查询的平台管理员使用。已部署完整中心的用户可以跳过本节。HAProxy 在传输层（L4）按 TCP 连接分发写入流量。
 
 入口使用平台 HTTPS 网关，后端指向同一命名空间的 `msmonitor-i3-auth:8427`。vmauth 按租户及读写角色鉴权。写入通过 HAProxy 以 TCP 连接为单位轮询 vminsert Pod，查询交给 vmselect。Operator 管理 VMCluster 和 vmstorage 持久卷。[VMCluster 服务与端口](https://docs.victoriametrics.com/operator/resources/vmcluster/#services-and-urls)
 
-模板提供三个跨节点写入副本、两个查询副本和三个存储副本。存储复制因子为 2，查询按毫秒去重。1 天保留期、每存储副本 10Gi 和资源配置用于初始部署验证。连接数、吞吐、资源与 ≥50% 写入故障余量需在目标集群实测，生产配置按结果调整。单机 Docker POC 使用两个写入实例。[VictoriaMetrics 复制与数据安全](https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/#replication-and-data-safety)
+模板提供三个跨节点写入副本、两个查询副本和三个存储副本。存储复制因子为 2，查询按毫秒去重。30 天保留期、每存储副本 10Gi 和资源配置用于初始部署验证。连接数、吞吐、资源与 ≥50% 写入故障余量需在目标集群实测，生产配置按结果调整。单机 Docker POC 使用两个写入实例。[VictoriaMetrics 复制与数据安全](https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/#replication-and-data-safety)
 
 部署前确认：
 
@@ -34,9 +36,9 @@ python3 deploy/center/metrics/preflight.py -n msmonitor-system
 预检通过后还需确认 Operator 监听该命名空间、CNI 策略实际生效，并在部署后检查镜像拉取、PVC 绑定和 HTTPS 入口。部署前把 `auth.yaml.example` 复制到受控目录，替换租户和各自不同的读写 Token。配置文件保持仅当前用户可读，通过平台的凭据渠道分发。
 
 ```bash
+NS=msmonitor-system
 (
 set -euo pipefail
-NS=msmonitor-system
 AUTH_CONFIG=/path/to/private/auth.yaml
 python3 deploy/center/metrics/preflight.py -n "$NS"
 test -s "$AUTH_CONFIG" && ! grep -q 'REPLACE_' "$AUTH_CONFIG" || exit 1
@@ -59,7 +61,7 @@ kubectl -n "$NS" get vmcluster,pod,pvc,svc,networkpolicy
 3. 核对写入连接到达各 vminsert。可对某个 HAProxy Pod 做端口转发 `kubectl -n "$NS" port-forward pod/<haproxy-pod> 18404:8404`，从 `http://127.0.0.1:18404/stats;csv` 查看各后端的会话计数。使用多个独立连接，确认各后端均有增量。处置一个 vminsert 副本后继续上报，核对剩余实例接收流量和样本完整性。
 4. 从非授权命名空间确认无法直连 vmauth、HAProxy 或 VictoriaMetrics 后端。按平台的监控部署添加必要的抓取来源，再确认内部健康和指标接口可用。
 
-## I5 内部监控接入
+#### 监控读写服务的运行状态
 
 HAProxy 的业务监听保持 TCP 模式，后端通过独立的 `GET /-/healthy` 探活。状态端口 8404 提供 `/livez`、`/readyz`、`/stats` 和 `/metrics`。该端口用于内部监控和排障。
 
@@ -72,7 +74,7 @@ kubectl -n "$NS" apply -f /path/to/center-monitoring.yaml
 
 在采集端核对各预期副本的 `up` 和实际指标。重点看 HAProxy 健康后端与会话数，VM 写入速率、磁盘、查询延迟，以及控制服务的请求和连接池等待。再从非授权命名空间验证指标与控制端口不可直达，并确认正式网关下 指标写入、时序查询和节点注册/心跳仍正常。
 
-## 目标 K8s 单 Pod 故障演练
+#### 单 Pod 故障演练
 
 使用独立验收命名空间、测试租户和专用测试数据。确认当前没有升级、其他异常或故障演练。三个 vminsert、三个 vmstorage 及查询、鉴权和 TCP 负载均衡副本应全部就绪，存储复制因子为 2，PVC 均为 `Bound`。核对 `NODE` 列，写入和存储各自分散在三个不同节点。本节验证单 Pod 退出和重建，≥50% 写入故障余量按目标写入池和负载单独验证。
 

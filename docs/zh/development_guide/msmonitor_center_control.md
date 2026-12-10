@@ -1,6 +1,6 @@
 # 节点注册与控制服务（beta）
 
-节点注册与控制服务（I8）处理注册、心跳、任务领取和结果回报。`deploy/center/control/` 提供统一中心镜像的构建文件和 Kubernetes 安装器；完整中心部署见[中心部署说明](../install_guide/msmonitor_center.md)。
+节点注册与控制服务（I8）处理注册、心跳、任务领取和结果回报。`deploy/center/Dockerfile` 提供统一镜像构建，`deploy/center/control/` 提供节点控制服务和 Kubernetes 安装器；完整中心部署见[中心部署说明](../install_guide/msmonitor_center.md)。
 
 `app.py` 提供 daemon 注册和心跳接口。`registry.py` 在 PostgreSQL 中共享会话和最近状态。两个 API 副本之间可以重试同一会话。首次注册、实例替换和心跳成功均在事务提交后返回。
 

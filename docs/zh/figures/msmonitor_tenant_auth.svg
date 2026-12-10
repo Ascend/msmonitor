@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 400" role="img" aria-labelledby="title"><title id="title">训练节点验证中心证书，监控中心按租户 Token 检查写入权限</title><defs><pattern id="h" width="14" height="14" patternUnits="userSpaceOnUse"><path d="M0 14L14 0" stroke="#e4e9ec"/></pattern><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#41484e"/></marker></defs><rect width="1140" height="400" fill="white"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" text-anchor="middle" fill="#24282c">
+<text x="570" y="38" font-size="29" font-weight="700">共享中心的租户写入鉴权</text>
+<rect x="20" y="58" width="328" height="315" rx="13" fill="url(#h)" stroke="#5784bb" stroke-width="2"/>
+<rect x="535" y="58" width="584" height="315" rx="13" fill="url(#h)" stroke="#84919b" stroke-width="2"/>
+<text x="184" y="97" font-size="24" font-weight="700">训练节点</text>
+<text x="827" y="97" font-size="24" font-weight="700">msMonitor 监控中心</text>
+<rect x="41" y="122" width="286" height="65" rx="13" fill="white" stroke="#5784bb" stroke-width="2"/>
+<text x="184" y="162" font-size="21" font-weight="700">团队 A · 写入 Token A</text>
+<path d="M328 155H555" stroke="#41484e" stroke-width="2" marker-end="url(#a)"/>
+<text x="442" y="145" font-size="17" font-weight="400">HTTPS</text>
+<rect x="558" y="122" width="225" height="65" rx="13" fill="white" stroke="#d99b38" stroke-width="2"/>
+<text x="670" y="151" font-size="19" font-weight="700">校验写入 Token</text>
+<text x="670" y="174" font-size="17" font-weight="400">及目标租户路径</text>
+<path d="M784 155H865" stroke="#41484e" stroke-width="2" marker-end="url(#a)"/>
+<rect x="869" y="122" width="226" height="65" rx="13" fill="white" stroke="#638854" stroke-width="2"/>
+<text x="982" y="162" font-size="21" font-weight="700">租户 A 的指标</text>
+<rect x="41" y="221" width="286" height="65" rx="13" fill="white" stroke="#5784bb" stroke-width="2"/>
+<text x="184" y="261" font-size="21" font-weight="700">团队 B · 写入 Token B</text>
+<path d="M328 254H555" stroke="#41484e" stroke-width="2" marker-end="url(#a)"/>
+<text x="442" y="244" font-size="17" font-weight="400">HTTPS</text>
+<rect x="558" y="221" width="225" height="65" rx="13" fill="white" stroke="#d99b38" stroke-width="2"/>
+<text x="670" y="250" font-size="19" font-weight="700">校验写入 Token</text>
+<text x="670" y="273" font-size="17" font-weight="400">及目标租户路径</text>
+<path d="M784 254H865" stroke="#41484e" stroke-width="2" marker-end="url(#a)"/>
+<rect x="869" y="221" width="226" height="65" rx="13" fill="white" stroke="#638854" stroke-width="2"/>
+<text x="982" y="261" font-size="21" font-weight="700">租户 B 的指标</text>
+<text x="184" y="331" font-size="18" font-weight="400">两组节点均用受信任的 CA</text>
+<text x="184" y="357" font-size="18" font-weight="400">验证中心证书和访问地址</text>
+<text x="827" y="346" font-size="19" font-weight="400">Token B 请求写入租户 A 时，中心拒绝写入</text>
+</g></svg>

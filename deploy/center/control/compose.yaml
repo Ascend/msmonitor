@@ -1,7 +1,7 @@
 x-image: &i8-image
   image: "${I8_LAB_IMAGE:-msmonitor-i8:local}"
   build:
-    context: .
+    context: ..
     target: i8-service
   user: "${I8_UID:?Set I8_UID to your Linux UID}:${I8_GID:?Set I8_GID to your Linux GID}"
   read_only: true

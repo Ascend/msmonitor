@@ -2,7 +2,7 @@
 
 在万卡及以上的分布式训练集群中，基于全量 Profiling 排查慢节点和慢链路，定位耗时长，存储开销大。
 
-msMonitor 提供面向生产训练的作业级常态监控，可随训练作业持续开启。系统结合在线指标（Metric）和节点本地 Trace，支持从作业总览下钻到单 rank 的事件时间线。训练变慢时，可以先通过 Grafana 看板定位慢 step、慢卡和慢节点，再结合通信域与算子指标缩小慢链路的排查范围。需要核对具体执行过程时，可查看对应 rank 的本地 Trace。
+msMonitor 支持在生产训练中持续监控作业。单个 Rank 每个 Step 向中心上报的指标数据通常小于 100 KB。通过这些轻量指标，可以快速找出快慢卡，比较不同通信域中被计算掩盖的通信时间占比，并查看计算、通信算子的耗时分布及核密度估计（KDE）分簇统计。需要核对具体执行过程时，可查看对应 Rank 的本地 Trace。
 
 ## 1. 整体架构
 
@@ -14,60 +14,71 @@ msMonitor 提供面向生产训练的作业级常态监控，可随训练作业�
 
 图中各组件按以下流程协作：
 
-1. **配置与采集**：`msmonitor` CLI 启动 collector 和 processor。collector 向训练进程提供采集配置，MSPTI 按 rank 将事件写入本地 JSONL。此链路无需安装 Dynolog。
+1. **配置与采集**：`msmonitor` CLI 启动 collector 和 processor。collector 向训练进程提供采集配置，MSPTI 按 rank 将事件写入本地 JSONL。
 2. **节点内处理**：processor 增量读取 JSONL，按各 rank 的 step 区间归集事件，计算逐 step 指标，并将 Chrome Trace 写入节点本地输出目录。
 3. **中心查询**：启用指标上报时，processor 通过 Prometheus Remote Write 将指标写入中心的 VictoriaMetrics，由 Grafana 查询并展示。
 
 每个节点的 processor 读到任一 rank 的首个完整 step 后，向本节点的训练进程广播一次通信域采集请求。训练进程在后续 step 处理请求并写入当时的通信域信息；停止采集时仍会按原流程落盘最新的通信域信息。
 
-## 2. 查看监控结果
+## 2. 监控内容说明
 
-- **指标看板（Metric）**。在 Grafana 中选择训练作业和时间范围，先定位慢 step 和异常 rank，再通过打点、并行域和算子指标缩小排查范围。
-- **事件时间线（Trace）**。找到可疑的 rank 和 step 后，打开训练节点导出的 `trace.json`，查看该 rank 上的 Host、Device 打点以及计算、通信事件的先后和重叠关系。可使用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document)，或在 [Perfetto UI](https://ui.perfetto.dev/) 中选择 **Open trace file** 导入文件。
+msMonitor 提供指标看板（Metric）和事件时间线（Trace）。通过 Metric 可以从整个作业中找出耗时异常的 Step 和 Rank，再通过 Trace 查看对应 Rank 在该 Step 内的执行过程。两者默认同时启用，也可在启动时使用 `--monitor-target metric` 或 `--monitor-target trace` 单独启用其中一项。
 
-### L1：Step 耗时
+### 2.1 指标看板（Metric）
+
+Grafana 提供 L1～L3 三级监控看板。选择训练作业和时间范围后，可以先定位慢 Step 和快慢卡，再逐级排查耗时差异。
+
+| 看板 | 查看内容 | 定位内容 |
+| --- | --- | --- |
+| L1：Step 耗时监控 | 各 Step 的平均、最大、最小耗时及快慢卡耗时差，节点连接和 Rank 上报情况 | 识别耗时异常的 Step 和缺报的 Rank。 |
+| L2：打点与通算掩盖监控 | 按通信域和成员 Rank 对比自定义打点、计算、通信、重叠及空闲耗时 | 在慢 Step 中定位空闲时间较长或未掩盖通信耗时较高的 Rank。 |
+| L3：并行域与算子监控 | 计算和通信算子的累计耗时趋势、域内 Rank 对比及单 Rank 的 KDE 分簇统计 | 定位耗时差异集中的算子类型，分析慢 Rank 上这些算子的调用次数和耗时分布变化。 |
+
+#### L1：Step 耗时监控
 
 在“Step 耗时”中查看每步平均耗时，勾选 `max`、`min` 可叠加最慢和最快 Rank 的曲线，勾选 `max_diff` 可查看两者的耗时差。在“节点连接”中展开 IP 查看该节点的 Rank，输入作业总 Rank 数可查缺报编号。
 
 ![图 2　L1 Step 耗时看板](../figures/msmonitor_grafana_l1_step.png)
 
-*图 2　L1 Step 耗时看板*
+<p align="center"><em>图 2　L1 Step 耗时看板</em></p>
 
-### L2：打点与通算掩盖
+#### L2：打点与通算掩盖监控
 
 选择框架通信域（如 `dp`）和成员 Rank 范围，对比各组的 MSTX 打点耗时和计算、通信的重叠时间。排查慢 Step 时，在“Overlap Analysis”中选中该步，按 `Free` 或 `Communication(Not Overlapped)` 降序排列，找出空闲时间或未重叠通信时间最长的 Rank。
 
 ![图 3　L2 打点与通算掩盖看板](../figures/msmonitor_grafana_l2_overlap.png)
 
-*图 3　L2 打点与通算掩盖看板*
+<p align="center"><em>图 3　L2 打点与通算掩盖看板</em></p>
 
-### L3：并行域与算子
+#### L3：并行域与算子监控
 
 在算子趋势中找出耗时上升的计算或通信算子，再在“域内 Rank 算子耗时对比”中固定该 Step 和通信域，比较各 Rank 的算子累计耗时。选择可疑的 Rank 和算子类型，在 KDE 分布中查看各耗时簇的调用次数和 P50、P99。
 
 ![图 4　L3 并行域与算子看板](../figures/msmonitor_grafana_l3_operators.png)
 
-*图 4　L3 并行域与算子看板*
+<p align="center"><em>图 4　L3 并行域与算子看板</em></p>
 
-### 单 Rank Trace 时间线
+### 2.2 事件时间线（Trace）
 
-在采集节点的 `--output-dir` 下按作业查找 Trace。以下示例为作业 `job-42` 的 rank 0、step 1–5。
+找到可疑的 Rank 和 Step 后，打开训练节点导出的 `trace.json`，查看该 Rank 上的 Host、Device 打点以及计算、通信事件的先后和重叠关系。可使用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document)，或在 [Perfetto UI](https://ui.perfetto.dev/) 中选择 **Open trace file** 导入文件。
+
+在采集节点的 `--output-dir` 下按作业查找 Trace。以下示例为作业 `job-1` 的 rank 0、step 1–5。
 
 ```text
-<output-dir>/trace/job-42/step_1_5/rank_0/trace.json
+<output-dir>/trace/job-1/step_1_5/rank_0/trace.json
 ```
 
-MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/job-42/step_1/rank_0/rank_0_trace.db`。
+MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/job-1/step_1/rank_0/rank_0_trace.db`。
 
 ![图 5　MindStudio Insight 中多个 Rank 的 Step 1–5 时间线](../figures/msmonitor_insight_trace.png)
 
-*图 5　MindStudio Insight 中多个 Rank 的 Step 1–5 时间线*
+<p align="center"><em>图 5　MindStudio Insight 中多个 Rank 的 Step 1–5 时间线</em></p>
 
 ## 3. 快速部署
 
 ### 1. 部署监控中心
 
-按[中心部署指南](../install_guide/msmonitor_center.md)部署监控中心。需要在单个容器中同时启动中心和 Grafana 时，请参见[带 Grafana 的单容器部署说明](../../../deploy/center/grafana/README.md)。部署完成后，准备中心的 HTTPS 写入 URL 和对应租户的写入 Token。中心使用私有 CA 时，还需准备 CA 公共证书。
+查看指标看板（Metric）时，需按[中心部署指南](../install_guide/msmonitor_center.md)部署监控中心。仅导出本地 Trace 时，可跳过此步骤。
 
 ### 2. 安装 msMonitor
 
@@ -79,7 +90,7 @@ MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/j
 
 ```bash
 TENANT_ID=10  # 替换为中心分配的租户编号
-msmonitor start --output-dir /data/msmonitor/job-42 --job-id job-42 \
+msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
     --remote-write-url "https://monitor.example.com/insert/$TENANT_ID/prometheus/api/v1/write" \
     --token-file /run/secrets/msmonitor-write-token
 ```
@@ -91,6 +102,9 @@ msmonitor start --output-dir /data/msmonitor/job-42 --job-id job-42 \
 ```bash
 #!/usr/bin/env bash
 export MSMONITOR_USE_DAEMON=1
+
+# CANN 9.0.0 及以上版本会自动加载 msPTI。使用更早版本时，请按实际安装路径取消注释下一行。
+# export LD_PRELOAD="/usr/local/Ascend/cann/lib64/libmspti.so${LD_PRELOAD:+:${LD_PRELOAD}}"
 
 torchrun ... train.py ...
 ```
@@ -106,12 +120,12 @@ msmonitor collect start
 ### 4. 查看结果
 
 1. 在 Grafana L1 中选择实际作业和训练时间范围，再进入 L2 和 L3 查看明细。
-2. 在训练节点的输出目录中检查各 rank 的 JSONL，并查看[单 Rank Trace 时间线](#单-rank-trace-时间线)。Chrome Trace 默认按每个 rank 最多 5 个 step 分文件。
+2. 在训练节点的输出目录中检查各 rank 的 JSONL，并查看[事件时间线（Trace）](#22-事件时间线trace)。Chrome Trace 默认按每个 rank 最多 5 个 step 分文件。
 3. 验证结束时，先[停止采集](#停止采集)，再[停止服务](#停止服务)。
 
-## 4. 命令参考
+## 4. msmonitor 采集命令与输出说明
 
-### 命令格式和运行约束
+### 命令用法与采集启动条件
 
 ```bash
 msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
@@ -148,13 +162,13 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | --- | --- | --- |
 | `--output-dir` | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
 | `--job-id` | 必选 | 作业名称，对应看板中的 `job_name`。 |
+| `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需提供显式 Token 或挂载共享接入目录。 |
+| `--remote-write-url` | metric 必填 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
 | `--trace-steps-per-file` | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
 | `--trace-keep-files` | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
-| `--remote-write-url` | metric 必填 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
 | `--token-file` | 可选 | Remote Write 写入 Token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
 | `--token` | 可选 | 直接提供 Remote Write 写入 Token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
-| `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需提供显式 Token 或挂载共享接入目录。 |
 
 命令执行成功后会打印 collector 的 pid、采集结果目录与日志路径。
 
@@ -163,24 +177,16 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 > - `start` 只执行一次：实例已在运行时再次执行只打印现有 pid 与日志路径，不会拉起或补齐任何进程；若传入的 `--output-dir` 与运行时不一致，会提示先执行 `msmonitor stop`。
 > - `--output-dir` 不能包含 `=` 或换行，也不能与状态目录 `~/.msmonitor` 相同。
 
-团队独占部署时，把启动中心时填写的中心地址原样传给训练侧的 `--remote-write-url`，例如 `http://192.0.2.10:8443`。该模式无需共享目录或 Token。部署命令和连接问题排查见[中心安装指南](../install_guide/msmonitor_center.md#单-docker-团队独占部署)。
+团队独占部署时，把启动中心时填写的中心地址原样传给训练侧的 `--remote-write-url`，例如 `http://192.0.2.10:8443`。该模式无需共享目录或 Token。部署命令和连接问题排查见[中心安装指南](../install_guide/msmonitor_center.md#启动中心容器)。
 
 ### 使用共享目录接入中心
 
-中心按[单 Docker 部署说明](../install_guide/msmonitor_center.md#单-docker-使用共享接入目录)发布接入文件。训练作业模板将同一个共享目录只读挂载到 `/etc/msmonitor/enrollment`。用 Docker 时，向训练容器启动命令加入下述参数。
+如果训练环境已按[中心部署指南](../install_guide/msmonitor_center.md#单-docker-使用共享接入目录)配置共享接入目录 `/etc/msmonitor/enrollment`，启动时只需在 `--remote-write-url` 中填写中心的 HTTPS 地址。msMonitor 会从共享目录读取指标上报所需的配置和凭据。
 
 ```bash
---mount type=bind,src=/mnt/share/team-a/msmonitor,dst=/etc/msmonitor/enrollment,readonly
-```
-
-运行 `msmonitor start` 时，将中心的 HTTPS 地址填入 `--remote-write-url`。CLI 从共享目录读取租户和写入路径。填写完整的 HTTPS 写入 URL 时，该 URL 须与清单一致。
-
-```bash
-msmonitor start --output-dir /path/to/output --job-id job-42 \
+msmonitor start --output-dir /path/to/output --job-id job-1 \
   --remote-write-url https://monitor.example.com:8443
 ```
-
-CLI 根据中心地址校验共享配置，然后将写入凭据和可选 CA 的文件路径传给指标处理组件。共享目录中的 `control.token` 供实现了注册和心跳的客户端读取，指标上报只使用写入 Token。共享目录已挂载但缺少 `client.json` 时，CLI 会提示先检查挂载并启动中心。独占作业使用无需凭据的启动方式时，请省略该目录挂载。凭据文件权限不足或地址不符时，检查共享配置和中心部署地址。作业模板只需配置一次，所有节点共用。
 
 ### 下发采集配置
 
@@ -261,7 +267,7 @@ collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/lo
 命令执行结束后通过进程退出码表示执行结果，可在执行后紧跟 `echo $?` 查看。退出码为 `0` 表示成功，非 `0` 表示失败，含义见下表。以缺少 `--output-dir` 为例，终端会打印如下内容并返回退出码 `2`：
 
 ```bash
-$ msmonitor start --job-id job-42
+$ msmonitor start --job-id job-1
 msmonitor start: error: the following arguments are required: --output-dir
 $ echo $?
 2
