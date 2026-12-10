@@ -155,7 +155,7 @@ fi
 
 用故障时间对照 `sample_visible` 里的样本时间戳，确认故障前、单实例期间和恢复后均有正常写入并可查。默认通过条件为零跳过、零写入和查询失败、零已接收样本回查超时，且最终 `final_verified` 等于 `accepted`，缺失和未预期样本数均为零。临时失败受允许阈值约束时，仍需单独报告失败次数和恢复时间。探针每个样本只发送一次，测的是中心链路的接收与可见性。客户端补传另由真实 daemon 联验。
 
-访问 HTTPS 入口时，将 `--origin` 设置为网关地址，用 `--ca` 指向信任的 CA 文件，并分别配置写入与查询凭据。存储副本退出按 [I3 Kubernetes 演练说明](../install_guide/msmonitor_center_metrics.md)在独立的三存储测试集群操作。当前单存储 Docker 环境用于写入实例故障演练。
+访问 HTTPS 入口时，将 `--origin` 设置为网关地址，用 `--ca` 指向信任的 CA 文件，并分别配置写入与查询凭据。存储副本退出按 [I3 Kubernetes 演练说明](./msmonitor_metrics_deployment.md#单-pod-故障演练)在独立的三存储测试集群操作。当前单存储 Docker 环境用于写入实例故障演练。
 
 ### 9 MB/s 带宽和半数写入实例故障
 

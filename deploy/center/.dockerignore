@@ -9,3 +9,14 @@ grafana/backend/test_*.py
 !grafana/dashboards/*.json
 !grafana/plugins/
 !grafana/plugins/**
+!control/
+!control/requirements.txt
+!control/app.py
+!control/registry.py
+!control/center.py
+!control/visualization.py
+!control/center_config.py
+!control/enrollment.py
+!control/standalone-haproxy.cfg
+!control/wheelhouse/
+!control/wheelhouse/*.whl

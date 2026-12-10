@@ -12,7 +12,7 @@ bash test/st/center/run_center_lab.sh standalone
 
 ## 多机 Kubernetes 与 M5
 
-平台提供专用 context、namespace、Ingress、VictoriaMetrics Operator、存储卷及可切换主备的 PostgreSQL。按 [部署步骤](../install_guide/msmonitor_center.md) 执行服务端预检、部署和 TLS 检查，然后执行 [I3/I5 故障与网络验证](../install_guide/msmonitor_center_metrics.md)。在网关外部用两租户的独立读写凭据执行 test_tenant_queries.py；在无授权 Pod 中检查无法绕过网关直连 vminsert/vmselect/I8。用平台监控核对 VM 分片指标、HAProxy 后端健康/会话和 I8 池指标实际可抓取。凭据轮转、滚动更新期间持续注册、心跳和提交相同批次，核对旧凭据撤销及数据持久化。
+平台提供专用 context、namespace、Ingress、VictoriaMetrics Operator、存储卷及可切换主备的 PostgreSQL。按 [部署步骤](../install_guide/msmonitor_center.md) 执行服务端预检、部署和 TLS 检查，然后执行 [I3/I5 故障与网络验证](./msmonitor_metrics_deployment.md#监控读写服务的运行状态)。在网关外部用两租户的独立读写凭据执行 test_tenant_queries.py；在无授权 Pod 中检查无法绕过网关直连 vminsert/vmselect/I8。用平台监控核对 VM 分片指标、HAProxy 后端健康/会话和 I8 池指标实际可抓取。凭据轮转、滚动更新期间持续注册、心跳和提交相同批次，核对旧凭据撤销及数据持久化。
 
 准备测试租户的 WRITE、READ 凭据映射文件及 CA，设置 HOST、PORT、TENANT。下列命令会产生大量时序，仅在容量验收集群运行。在独立压测机同时运行两个进程，分别保留退出码；若单机临时端口不足，将连接数分摊至多台机器，同时记录入口连接峰值。查询结果禁止部分响应。
 
