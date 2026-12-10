@@ -181,7 +181,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 
 ### 使用共享目录接入中心
 
-如果训练环境已按[中心部署指南](../install_guide/msmonitor_center.md#单-docker-使用共享接入目录)配置共享接入目录 `/etc/msmonitor/enrollment`，启动时只需在 `--remote-write-url` 中填写中心的 HTTPS 地址。msMonitor 会从共享目录读取指标上报所需的配置和凭据。
+如果训练环境已按[中心部署指南](../install_guide/msmonitor_center.md#使用共享目录自动接入可选)配置共享接入目录 `/etc/msmonitor/enrollment`，启动时只需在 `--remote-write-url` 中填写中心的 HTTPS 地址。msMonitor 会从共享目录读取指标上报所需的配置和凭据。
 
 ```bash
 msmonitor start --output-dir /path/to/output --job-id job-1 \

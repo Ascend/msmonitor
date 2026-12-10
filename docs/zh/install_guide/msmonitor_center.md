@@ -108,7 +108,7 @@ ssh -N -L 3000:127.0.0.1:3000 用户名@中心服务器IP
 
 多个训练作业或团队同时使用一个中心时，管理员按租户分发写入和查询 Token。这样，各团队可以使用同一地址上报指标，中心只允许凭据持有者访问授权租户的数据。下图以写入为例：训练节点先用受信任的 CA 验证中心证书，再通过 HTTPS 发送本租户的写入 Token。
 
-![共享中心按租户验证指标写入权限](../figures/msmonitor_tenant_auth.svg)
+![共享中心按租户验证指标写入权限](../figures/msmonitor_tenant_auth.png)
 
 **首次启动。** 在中心服务器进入与镜像版本对应的仓库根目录，把下面的 IP 换成训练节点可访问的中心服务器地址，镜像名换成本机已有的标签：
 
@@ -158,8 +158,6 @@ msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
 ```
 
 凭据也可放在同租户的共享存储中，将上述文件路径改为训练环境中的共享路径即可。
-
-<a id="单-docker-使用共享接入目录"></a>
 
 #### 使用共享目录自动接入（可选）
 
@@ -237,7 +235,7 @@ Docker 中心可用 `docker stop -t 45 "$NAME"` 停止，用 `docker start "$NAM
 | --- | --- |
 | 容器名已占用 | 用 `docker ps -a` 找原容器。继续使用已停止的中心可执行 `docker start 容器名`。另起实例时，回到[Docker 部署](#docker-部署)修改 `NAME`，卷名和配置目录会随之更改。 |
 | Docker 提示端口已被占用 | 对照报错里的宿主机 IP 和端口。中心入口改 `CENTER_PORT`，Grafana 改 `GRAFANA_PORT`。首次部署在[Docker 部署](#docker-部署)中修改端口。 |
-| 独占启动也提示 `Authenticated center requires /etc/msmonitor/tls.pem` | 检查是否挂载了鉴权配置、共享目录或以前用于鉴权的卷。鉴权卷重启时须挂回原证书和配置；测独占模式可换新卷。没有访问模式标记且已有 PostgreSQL 数据的旧卷也按鉴权处理。 |
+| 独占启动也提示 `Authenticated center requires /etc/msmonitor/tls.pem` | 检查是否挂载了鉴权配置、共享目录或以前用于鉴权的卷。鉴权卷重启时须挂回原证书和配置；测独占模式可换新卷。 |
 | 证书校验失败 | 使用证书覆盖的 IP 或域名。测试或私有 CA 的客户端需信任相应公共证书；测试证书有效期为 7 天。 |
 | 注册返回 401 | 检查 daemon 使用的 `control.token`；指标上报使用同一租户的 `write.token`。 |
 | 从训练节点连不上，但宿主机自测成功 | 在训练节点核对中心 IP 和宿主机发布端口。鉴权部署同时核对 HTTPS 地址、CA 和对应租户的写入 Token。 |
