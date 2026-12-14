@@ -41,8 +41,6 @@ from . import render
 from .config import (
     CONFIG_FILE,
     DEFAULT_STATE_DIR,
-    JSONL_ROTATE_LOG_FILES_DEFAULT,
-    JSONL_ROTATE_LOG_LINES_DEFAULT,
     PROCESSOR_PID_FILE,
     READY_FILE,
     SOCKET_FILE,
@@ -275,9 +273,8 @@ def build_reply(cfg: MonitorConfig) -> str:
             "NPU_MONITOR_STOP=false",
             "NPU_MONITOR_LOG_FILE={}".format(cfg.output_dir),
             "NPU_MONITOR_EXPORT_TYPE=Jsonl",
-            # 与 dyno 一致：未指定时留空，让训练侧读取自己的环境变量/默认值
-            "JSONL_ROTATE_LOG_LINES={}".format("" if cfg.json_rotate_log_lines is None else cfg.json_rotate_log_lines),
-            "JSONL_ROTATE_LOG_FILES={}".format("" if cfg.json_rotate_log_files is None else cfg.json_rotate_log_files),
+            f"JSONL_ROTATE_LOG_LINES={cfg.json_rotate_log_lines}",
+            f"JSONL_ROTATE_LOG_FILES={cfg.json_rotate_log_files}",
         ]
     )
 
@@ -810,14 +807,8 @@ def cmd_collect_start(args) -> int:
         ("Job Id", cfg.job_id or "-"),
         ("Output Dir", cfg.output_dir),
         ("Activity Kind", ",".join(cfg.activity_kind or ())),
-        (
-            "Jsonl Rotate Lines",
-            str(JSONL_ROTATE_LOG_LINES_DEFAULT if cfg.json_rotate_log_lines is None else cfg.json_rotate_log_lines),
-        ),
-        (
-            "Jsonl Rotate Files",
-            str(JSONL_ROTATE_LOG_FILES_DEFAULT if cfg.json_rotate_log_files is None else cfg.json_rotate_log_files),
-        ),
+        ("Jsonl Rotate Lines", str(cfg.json_rotate_log_lines)),
+        ("Jsonl Rotate Files", str(cfg.json_rotate_log_files)),
         ("Note", "a training process without dyno registration will not pick up this config"),
     ]
     render.print_result(rows)

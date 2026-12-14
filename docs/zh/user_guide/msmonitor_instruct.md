@@ -187,10 +187,10 @@ msmonitor start --output-dir /path/to/output --job-id job-1 \
 ### 下发采集配置
 
 ```bash
-# 按默认采集类型（Marker、Communication、Kernel）采集
+# 默认采集 Marker、Communication 和 Kernel，每份 JSONL 最多 100,000 行，保留 10 份
 msmonitor collect start
 
-# 采集 Kernel 类数据，单文件最多5000行，保留5份
+# 自定义采集示例：每份 JSONL 最多 5,000 行，保留 5 份
 msmonitor collect start --mspti-activity-kind Kernel \
     --json-rotate-log-lines 5000 --json-rotate-log-files 5
 ```
@@ -200,8 +200,8 @@ msmonitor collect start --mspti-activity-kind Kernel \
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
 | `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，区分大小写。默认采集 `Marker,Communication,Kernel`；`Marker` 用于识别训练 Step，始终下发，未指定时自动补充。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
-| `--json-rotate-log-lines` | 可选 | 单个JSONL文件的最大行数，取值范围[100, 500000]，默认值10000。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_LINES` > 默认值。 |
-| `--json-rotate-log-files` | 可选 | 保留的JSONL文件份数，取值为-1或大于等于2，-1表示不清理，默认值-1。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_FILES` > 默认值。 |
+| `--json-rotate-log-lines` | 可选 | 每份 JSONL 的最大行数，默认 100,000，取值范围为 100～500,000。 |
+| `--json-rotate-log-files` | 可选 | 每个训练进程默认保留最近 10 份 JSONL（含正在写入的文件），超出后自动删除最早的文件。可设为大于等于 2 的整数，设为 `-1` 则保留全部文件。 |
 
 > [!NOTE]
 >
@@ -228,7 +228,7 @@ msmonitor stop
 
 `collect start` 下发的配置生效后，训练进程开始采集并落盘。在用户设置的 `--output-dir` 下，即可找到采集到的性能数据文件：
 
-- JSONL 格式：每行数据包含一条采集到的性能数据，方便用户后续分析；单个文件的最大行数与保留份数由 `--json-rotate-log-lines`、`--json-rotate-log-files` 控制。
+每行 JSONL 记录一条性能数据。
 
 启用 Trace 时，目录示例如下。每个 rank 通过 MSTX 的 `default` 域中名为 `step N` 的区间识别 step，`N` 为数字。Host 和 Device 事件按各自的打点区间归集。step 耗时优先使用 Device 区间，只有 Host 打点时使用 Host 区间。
 

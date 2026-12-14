@@ -345,9 +345,7 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         type=_rotate_lines,
         default=None,
         metavar="<LINES>",
-        help="maximum lines per JSONL file, range [{}, {}]; left to the "
-        "training side when omitted; only effective for Jsonl "
-        "export".format(ROTATE_LINES_MIN, ROTATE_LINES_MAX),
+        help=f"maximum lines per JSONL file, range [{ROTATE_LINES_MIN}, {ROTATE_LINES_MAX}]",
         default_text=str(JSONL_ROTATE_LOG_LINES_DEFAULT),
     )
     _add_option(
@@ -356,8 +354,7 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         type=_rotate_files,
         default=None,
         metavar="<COUNT>",
-        help="JSONL files to keep, -1 means no cleanup; left to the "
-        "training side when omitted; only effective for Jsonl export",
+        help="JSONL files to keep per training process, including the active file; -1 disables cleanup",
         default_text=str(JSONL_ROTATE_LOG_FILES_DEFAULT),
     )
 

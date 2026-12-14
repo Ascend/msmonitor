@@ -113,10 +113,14 @@ class ReplyFormatTest(unittest.TestCase):
             parsed = _dyno_parse(self._reply(output_dir=tmp))
         self.assertEqual(parsed["NPU_MONITOR_LOG_FILE"], str(Path(tmp).resolve()))
 
-    def test_rotate_should_render_empty_value_when_not_specified(self):
+    def test_rotate_should_send_default_limits_when_not_specified(self):
         parsed = _dyno_parse(self._reply())
-        self.assertEqual(parsed["JSONL_ROTATE_LOG_LINES"], "")
-        self.assertEqual(parsed["JSONL_ROTATE_LOG_FILES"], "")
+        self.assertEqual(parsed["JSONL_ROTATE_LOG_LINES"], "100000")
+        self.assertEqual(parsed["JSONL_ROTATE_LOG_FILES"], "10")
+
+    def test_rotate_should_disable_cleanup_when_requested(self):
+        parsed = _dyno_parse(self._reply(json_rotate_log_files=-1))
+        self.assertEqual(parsed["JSONL_ROTATE_LOG_FILES"], "-1")
 
     def test_rotate_should_render_given_values_when_specified(self):
         parsed = _dyno_parse(self._reply(json_rotate_log_lines=5000, json_rotate_log_files=3))
@@ -429,7 +433,9 @@ class ParserTest(unittest.TestCase):
 
     def test_collect_start_should_show_rotate_values_when_specified_or_not(self):
         cases = (
-            ({}, "10000", "-1"),
+            ({}, "100000", "10"),
+            ({"json_rotate_log_files": -1}, "100000", "-1"),
+            ({"json_rotate_log_lines": 5000}, "5000", "10"),
             ({"json_rotate_log_lines": 5000, "json_rotate_log_files": 3}, "5000", "3"),
         )
         for kwargs, lines, files in cases:
