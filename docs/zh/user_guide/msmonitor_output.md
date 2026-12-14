@@ -78,7 +78,7 @@ dp.set_state({"cur_step": iteration})
 
 ### 2.2 自定义打点
 
-用 `range_start` 和 `range_end` 标记取数、前向计算等阶段的起止位置。同一阶段在不同 Step 中使用相同名称。
+用 `range_start` 和 `range_end` 标记取数、前向计算等阶段的起止位置。同一阶段在不同 Step 中使用相同名称。自定义名称请避开小写 `step` 加空格的前缀。
 
 以取数打点 `dataloader` 为例。
 
@@ -123,7 +123,9 @@ for _ in range(num_steps):
 
 - `forward` 传入当前 Stream，同时记录主机侧（Host）的调用耗时和设备侧（Device）的执行区间。两条记录对应同一次调用，耗时不能相加。
 
-瞬时打点 `mark` 不计入自定义打点耗时。区间名称若以 `step` 后接一个空格开头，也不计入统计。
+Step 标记必须是 `default` 域内的 Host 或 Device 区间，结束时间晚于开始时间。名称由小写 `step`、一个空格和无符号十进制整数构成，例如 `step 1`。
+
+`step warmup` 和 `step 1 forward` 不符合 Step 命名规则，但因使用了保留前缀，也不计入自定义打点耗时。瞬时打点 `mark` 同样不计入耗时。
 
 接口说明见 [range_start](https://www.hiascend.com/document/detail/en/Pytorch/2610/apiref/customapi/docs/en/custom_APIs/torch_npu-npu/torch_npu-npu-mstx-range_start.md) 和 [range_end](https://www.hiascend.com/document/detail/en/Pytorch/2610/apiref/customapi/docs/en/custom_APIs/torch_npu-npu/torch_npu-npu-mstx-range_end.md)。
 
@@ -173,7 +175,7 @@ for _ in range(num_steps):
 计算与通信同时执行的部分称为已掩盖通信。各区间在 Trace 中的位置见[时间线泳道说明](#42-时间线泳道说明)。
 
 <details>
-<summary>聚合方式与通算掩盖的计算规则</summary>
+<summary>聚合方式、跨步归属与通算掩盖</summary>
 
 | 面板 | `mean` | `min` / `max` |
 | --- | --- | --- |
@@ -182,7 +184,13 @@ for _ in range(num_steps):
 
 同一次调用可能同时产生 Host 和 Device 记录。统计调用次数时，选定其中一种来源，避免重复计数。
 
-通算掩盖按设备计算。计算和通信区间只保留落在当前 Step 内的部分，同类事件重叠的时间只计一次。同一 Rank 有多个设备时，先对设备取平均。
+| 指标 | 事件跨越多个 Step 时的统计方式 |
+| --- | --- |
+| L2 自定义打点 | 调用次数和完整耗时只计入打点开始时所在的 Step。 |
+| L2 通算掩盖 | 每个 Step 只统计与该步相交的计算和通信区间。 |
+| L3 算子 | 调用次数和完整耗时只计入算子开始执行时所在的 Step。 |
+
+通算掩盖按设备计算，同类事件重叠的时间只计一次。同一 Rank 有多个设备时，先对设备取平均。
 
 - 已掩盖通信 `Communication(Overlapped)` 是计算和通信的重叠区间。
 
@@ -253,7 +261,9 @@ msMonitor 根据每一步的耗时分布，将耗时相近的调用归为一簇�
 | 谷值切分 | 谷底与两侧较低峰的高度差至少为全局峰高的 2%，相邻切分点至少相距半个带宽，每次切分后两侧至少各有 5 个样本。 |
 | 簇内统计 | P50、P99 分别为簇内原始耗时的第 50、99 百分位数，按排序后相邻样本线性插值。 |
 
-L3 按调用起点将全部耗时计入所属 Step，并发调用的累计耗时可超过整步耗时。L2 仅统计与该步相交的区间。
+**簇调用占比 = 簇内调用次数 ÷ 同组原始总调用次数。** 零耗时调用计入分母，但不参与分簇，因此各簇调用占比之和可能小于 100%。
+
+L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整步耗时。跨步统计规则见 [L2 打点与通算掩盖监控](#32-l2打点与通算掩盖监控)。
 
 分组数或样本数超出预算时，该步不发布算子分布。
 
@@ -274,9 +284,15 @@ L3 按调用起点将全部耗时计入所属 Step，并发调用的累计耗时
 用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 `trace.json`。文件采用 Chrome Trace JSON 格式。
 
 <details>
-<summary>Trace 分文件规则</summary>
+<summary>Trace 分文件与保留规则</summary>
 
-默认每个 Rank 的一份文件最多包含 5 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，文件格式不变。执行 `msmonitor collect stop` 时，处理进程会收到写出剩余 Step 的请求。
+默认每份 Trace 最多包含 5 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，文件格式不变。
+
+`--trace-keep-files` 默认为 `100`。本次运行中，每个 Rank 的 worker 写出新文件后，若文件数超过上限，就删除最早写出的文件。设为 `0` 时不自动清理。
+
+保留份数相同时，按单步分文件会缩短可回溯的步数范围。本地 Trace 清理后，Grafana 中仍可能查到对应的历史指标。
+
+执行 `msmonitor collect stop` 时，处理进程会收到写出剩余 Step 的请求。
 
 </details>
 
