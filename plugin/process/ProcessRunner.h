@@ -28,6 +28,7 @@ struct RunnerConfig
     static constexpr std::chrono::milliseconds ScanInterval{2000};
 
     std::filesystem::path inputDir;
+    std::filesystem::path traceDir;
     std::string jobId;
     // trace 产物切分：每个 trace 文件包含的 step 数、保留的 trace 文件数。
     int traceStepsPerFile{5};

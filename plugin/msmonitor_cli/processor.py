@@ -11,7 +11,7 @@
 """数据处理子进程入口。
 
 ``msmonitor start`` 以 ``sys.executable -m msmonitor_cli.processor`` 拉起本进程，
-把 start 的参数原样转交给编译进 ``msmonitor_cli_C`` 扩展的数据处理组件；
+把作业目录和上报配置转交给编译进 ``msmonitor_cli_C`` 扩展的数据处理组件；
 ``msmonitor stop`` 通过 SIGTERM 通知本进程调用 ``process_stop`` 排空退出。
 
 扩展侧约定（非阻塞）：
@@ -19,8 +19,7 @@
 * ``process_start(config: dict)``  按 rank 起处理线程后立即返回；
 * ``process_stop()``               置停止位并等待各 rank 线程退出。
 
-config 的键为 snake_case：采集产物目录以 ``input_dir`` 传入（对应 ``--output-dir``），
-产物目录与上报细节由扩展内负责，CLI 只传参。
+input_dir 和 trace_dir 分别指向当前作业的 JSONL 输入目录和 Trace 输出目录。
 """
 
 from __future__ import annotations
@@ -52,9 +51,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         required=True,
-        help="collection output directory, i.e. the input directory of the data processing component",
+        help="root directory for job outputs",
     )
-    parser.add_argument("--job-id", default=_DEFAULTS.job_id)
+    parser.add_argument("--job-id", required=True)
     parser.add_argument(
         "--trace-steps-per-file",
         type=int,
@@ -80,8 +79,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _config(args) -> dict:
     targets = normalize_monitor_target(args.monitor_target)
+    cfg = MonitorConfig(output_dir=args.output_dir, job_id=args.job_id)
     return {
-        "input_dir": args.output_dir,
+        "input_dir": str(cfg.jsonl_dir),
+        "trace_dir": str(cfg.trace_dir),
         "job_id": args.job_id,
         "enable_trace": "trace" in targets,
         "enable_metric": "metric" in targets,
@@ -114,7 +115,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     stop_signal = install_stop_signals()
 
     try:
-        if not start(_config(args)):
+        config = _config(args)
+        if not start(config):
             print(
                 "failed to start data processing component: already running",
                 file=sys.stderr,
@@ -130,7 +132,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "=== msmonitor processor start pid={} input_dir={} job_id={} "
         "trace_steps_per_file={} trace_keep_files={} monitor_target={} remote_write={} ===".format(
             os.getpid(),
-            args.output_dir,
+            config["input_dir"],
             args.job_id,
             args.trace_steps_per_file,
             args.trace_keep_files,

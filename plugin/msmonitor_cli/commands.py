@@ -271,7 +271,7 @@ def build_reply(cfg: MonitorConfig) -> str:
             "DURATION={}".format(cfg.duration_s or 0),
             "NPU_MONITOR_START=true",
             "NPU_MONITOR_STOP=false",
-            "NPU_MONITOR_LOG_FILE={}".format(cfg.output_dir),
+            f"NPU_MONITOR_LOG_FILE={cfg.jsonl_dir}",
             "NPU_MONITOR_EXPORT_TYPE=Jsonl",
             f"JSONL_ROTATE_LOG_LINES={cfg.json_rotate_log_lines}",
             f"JSONL_ROTATE_LOG_FILES={cfg.json_rotate_log_files}",
@@ -319,7 +319,7 @@ def _user_name() -> str:
 def _log_dir(cfg: MonitorConfig) -> Path:
     """日志目录：默认采集产物目录下的 log 子目录，可用 ``MSMONITOR_LOG_PATH`` 覆盖。"""
     override = os.environ.get("MSMONITOR_LOG_PATH", "").strip()
-    return Path(os.path.expanduser(override)) if override else Path(cfg.output_dir) / "log"
+    return Path(os.path.expanduser(override)) if override else cfg.job_dir / "log"
 
 
 def _log_path(cfg: MonitorConfig, name: str) -> Path:
@@ -380,6 +380,12 @@ def _ensure_dir(path: str) -> None:
         raise ConfigError(str(exc))
 
 
+def _ensure_input_dir(cfg: MonitorConfig) -> None:
+    _ensure_dir(cfg.output_dir)
+    _ensure_dir(str(cfg.job_dir))
+    _ensure_dir(str(cfg.jsonl_dir))
+
+
 def _ensure_collector(cfg: MonitorConfig) -> Tuple[int, Optional[Path]]:
     """确保 collector 存活，返回 ``(pid, 本次拉起用的日志路径)``。
 
@@ -424,13 +430,15 @@ def _running_processor_pid(cfg: MonitorConfig) -> Optional[int]:
 
 
 def _processor_argv(cfg: MonitorConfig) -> List[str]:
-    """start 的参数原样透传给数据处理子进程，产物目录/上报细节由扩展自行处理。"""
+    """将输出根目录和原始作业名传给处理进程。"""
     argv = [
         sys.executable,
         "-m",
         PROCESSOR_MODULE,
         "--output-dir",
         cfg.output_dir,
+        "--job-id",
+        cfg.job_id,
         "--monitor-target",
         ",".join(cfg.monitor_target),
         "--trace-steps-per-file",
@@ -438,8 +446,6 @@ def _processor_argv(cfg: MonitorConfig) -> List[str]:
         "--trace-keep-files",
         str(cfg.trace_keep_files),
     ]
-    if cfg.job_id:
-        argv += ["--job-id", cfg.job_id]
     if cfg.remote_write_url:
         argv += ["--remote-write-url", cfg.remote_write_url]
     if cfg.token_file:
@@ -748,7 +754,10 @@ def cmd_start(args) -> int:
     apply_shared_enrollment(cfg)
     validate_collector(cfg)
     _ensure_dir(cfg.state_dir)
-    _ensure_dir(cfg.output_dir)
+    _ensure_input_dir(cfg)
+    if "trace" in cfg.monitor_target:
+        _ensure_dir(str(cfg.trace_dir))
+    _ensure_dir(str(_log_dir(cfg)))
 
     warnings: List[str] = []
     pid, collector_log = _ensure_collector(cfg)
@@ -772,14 +781,13 @@ def cmd_collect_start(args) -> int:
         print("msmonitor is not running")
         return EXIT_OK
     saved = _read_started_config(cfg)
-    if not saved or not saved.get("output_dir"):
+    if not saved or not saved.get("output_dir") or not saved.get("job_id"):
         raise ConfigError(
             "'msmonitor start' has not been run, or it did not set "
-            "--output-dir; run 'msmonitor start --output-dir <dir> --job-id <id>' first"
+            "--output-dir and --job-id; run 'msmonitor start --output-dir <dir> --job-id <id>' first"
         )
     cfg.output_dir = saved["output_dir"]
-    if not cfg.job_id:
-        cfg.job_id = saved.get("job_id") or ""
+    cfg.job_id = saved["job_id"]
     marker_added = "Marker" not in cfg.activity_kind
     validate_collect(cfg)
 
@@ -790,7 +798,7 @@ def cmd_collect_start(args) -> int:
         "stop_reply": build_stop_reply(cfg),
     }
 
-    _ensure_dir(cfg.output_dir)
+    _ensure_input_dir(cfg)
     pid, _ = _ensure_collector(cfg)
 
     sock_path = _socket_path(cfg)

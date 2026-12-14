@@ -65,10 +65,10 @@ Grafana 提供 L1～L3 三级监控看板。选择训练作业和时间范围后
 在采集节点的 `--output-dir` 下按作业查找 Trace。以下示例为作业 `job-1` 的 rank 0、step 1–5。
 
 ```text
-<output-dir>/trace/job-1/step_1_5/rank_0/trace.json
+<output-dir>/job-1/trace/step_1_5/rank_0/trace.json
 ```
 
-MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/job-1/step_1/rank_0/rank_0_trace.db`。
+MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `job-1/trace/step_1/rank_0/rank_0_trace.db`。
 
 ![图 5　MindStudio Insight 中多个 Rank 的 Step 1–5 时间线](../figures/msmonitor_insight_trace.png)
 
@@ -90,7 +90,7 @@ MindStudio DB 按单步导出，沿用相同的 rank 子目录，例如 `trace/j
 
 ```bash
 TENANT_ID=10  # 替换为中心分配的租户编号
-msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
+msmonitor start --output-dir /data/msmonitor --job-id job-1 \
     --remote-write-url "https://monitor.example.com/insert/$TENANT_ID/prometheus/api/v1/write" \
     --token-file /run/secrets/msmonitor-write-token
 ```
@@ -160,7 +160,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| `--output-dir` | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
+| `--output-dir` | 必选 | 采集结果根目录。每个作业的数据保存在独立的 `<output-dir>/<job-id>/` 子目录下。 |
 | `--job-id` | 必选 | 作业名称，对应看板中的 `job_name`。 |
 | `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需提供显式 Token 或挂载共享接入目录。 |
 | `--remote-write-url` | 含 `metric` 时必选，仅采集 `trace` 时可省略 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
@@ -226,25 +226,26 @@ msmonitor stop
 
 ### 输出结果文件说明
 
-`collect start` 下发的配置生效后，训练进程开始采集并落盘。在用户设置的 `--output-dir` 下，即可找到采集到的性能数据文件：
+`collect start` 下发的配置生效后，训练进程开始采集并落盘。不同作业可以共用一个输出根目录。重复使用同一个 `--job-id` 会复用该作业的目录，如需分开保存，请使用新的作业名或输出根目录。
 
-每行 JSONL 记录一条性能数据。
+每行 JSONL 记录一条性能数据。作业名中的特殊字符会转义为安全的目录名，例如 `team/train` 对应 `team%2Ftrain`。超长目录名使用摘要，看板仍显示原始作业名。
 
 启用 Trace 时，目录示例如下。每个 rank 通过 MSTX 的 `default` 域中名为 `step N` 的区间识别 step，`N` 为数字。Host 和 Device 事件按各自的打点区间归集。step 耗时优先使用 Device 区间，只有 Host 打点时使用 Host 区间。
 
 ```text
-<output-dir>/
-├── msmonitor_<pid>_<timestamp>_<rank>.jsonl
-└── trace/<job_id>/step_1_5/rank_<rank>/trace.json
+<output-dir>/<job-id>/
+├── jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl
+├── trace/step_1_5/rank_<rank>/trace.json
+└── log/
 ```
 
 ### 日志说明
 
-collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/log`。每次启动新建一个文件，每类日志只保留最近 5 份，避免无限堆积：
+collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/<job-id>/log`。每次启动新建一个文件，每类日志只保留最近 5 份，避免无限堆积：
 
 ```text
-<output-dir>/log/msmonitor_collector.<host>.<user>.log.<timestamp>
-<output-dir>/log/msmonitor_processor.<host>.<user>.log.<timestamp>
+<output-dir>/<job-id>/log/msmonitor_collector.<host>.<user>.log.<timestamp>
+<output-dir>/<job-id>/log/msmonitor_processor.<host>.<user>.log.<timestamp>
 ```
 
 需要实时查看这两份日志时，在[启动服务](#启动服务)时加上 `--follow` 参数。

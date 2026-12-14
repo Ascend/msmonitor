@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -25,7 +26,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 # 采集数据只导出 Jsonl，仅支持这些类型。
 JSONL_EXPORTABLE_KINDS = (
@@ -137,6 +138,26 @@ class MonitorConfig:
     token: str = ""
     ca_file: str = ""
 
+    @property
+    def job_dir(self) -> Path:
+        # Keep the original ID for metrics and encode it as a single directory name.
+        if not self.job_id:
+            raise ConfigError("missing required argument: --job-id")
+        name = quote(self.job_id, safe="")
+        if name in (".", ".."):
+            name = name.replace(".", "%2E")
+        if len(name) > 255:
+            name = "%job-" + hashlib.sha256(self.job_id.encode()).hexdigest()
+        return Path(self.output_dir) / name
+
+    @property
+    def jsonl_dir(self) -> Path:
+        return self.job_dir / "jsonl"
+
+    @property
+    def trace_dir(self) -> Path:
+        return self.job_dir / "trace"
+
 
 def _apply_values(cfg: MonitorConfig, values: Dict[str, Any]) -> None:
     for key, value in values.items():
@@ -176,7 +197,7 @@ def validate_output(cfg: MonitorConfig) -> None:
 
     output_path = Path(cfg.output_dir).expanduser().resolve()
     state_path = Path(cfg.state_dir).expanduser().resolve()
-    if state_path == output_path:
+    if state_path in (output_path, output_path / cfg.job_dir.name):
         raise ConfigError("output directory must not be the msmonitor state directory")
 
     # reply 是逐行 KEY=VALUE，值里出现 '=' 或换行会把整条配置解析坏
