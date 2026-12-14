@@ -25,7 +25,7 @@ struct ProcessConstants final
     static constexpr std::size_t QueueCapacity{8};
     static constexpr std::size_t ReadChunkBytes{256 * 1024};
     static constexpr std::size_t MaxLineBytes{4 * 1024 * 1024};
-    static constexpr std::size_t MaxBufferedInputBytes{128 * 1024 * 1024};
+    static constexpr std::size_t MaxBufferedInputBytes{512 * 1024 * 1024};
     static constexpr std::size_t QuietBatches{1};
     static constexpr std::int64_t Unranked{-1};
     static constexpr std::int64_t UnspecifiedRank{-2};
