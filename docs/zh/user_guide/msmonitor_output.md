@@ -2,20 +2,20 @@
 
 ## 1. 交付件概述
 
-msMonitor 按训练迭代（Step）汇总各训练进程（Rank）的事件。默认同时输出指标和时间线。
+msMonitor 将各训练进程（Rank）的事件写入本地 JSONL 文件，默认按迭代（Step）生成指标和时间线。
 
-| 交付件 | 查看内容 | 查看位置 |
-| --- | --- | --- |
-| [逐步指标（Metric）](#3-指标看板metric) | 各步耗时趋势、同一步内的 Rank 耗时差 | Grafana 看板 |
-| [事件时间线（Trace）](#4-事件时间线trace) | 单次调用的起止时间、计算与通信的重叠区间 | 训练节点的 `trace/` 目录 |
-| 原始事件（JSONL） | 打点、计算和通信记录 | 训练节点的输出目录 |
+![训练节点从 JSONL 读取事件，在本地导出 Trace，并将 Metric 上报到监控中心](../figures/msmonitor_output_flow.png)
 
-先在 Grafana 中选定 Step 和 Rank，再到对应的训练节点打开 Trace。
+<p align="center"><em>图 1　训练节点的本地文件与监控中心的指标看板</em>　<a href="../../en/figures/msmonitor_output_flow.png">英文译图</a></p>
+
+- **[逐步指标（Metric）](#3-指标看板metric)**　由远端 VictoriaMetrics 存储。在 Grafana 中对比各 Step 和 Rank 的耗时。
+
+- **[事件时间线（Trace）](#4-事件时间线trace)**　保存在训练节点。用 MindStudio Insight 打开 `trace.json`，查看单次调用。
 
 <details>
 <summary>输出路径与启动选项</summary>
 
-指标由 VictoriaMetrics 存储。Trace 和 JSONL 保存在训练节点的输出目录 `<output-dir>` 下。
+JSONL 和 Trace 均保存在训练节点的输出目录 `<output-dir>` 下。
 
 ```text
 <output-dir>/
@@ -37,23 +37,44 @@ msMonitor 按训练迭代（Step）汇总各训练进程（Rank）的事件。�
 
 ### 2.1 自动识别 Step
 
-**Metric 和 Trace 都需要完整的 Step 区间。** msMonitor 根据 MSTX 标记确定每一步的起止时间。
+**Metric 和 Trace 都需要完整的 Step 区间。** msMonitor 通过 MSTX 标记识别每一步的起止时间。
 
-使用 PyTorch 原生优化器或其派生类时，在启动训练前执行以下命令。
+#### 启用自动打点
+
+使用 PyTorch 原生优化器或其派生类时，在启动训练前设置环境变量。
 
 ```bash
 export MSMONITOR_USE_DAEMON=1
 ```
 
-`torch_npu` 会自动注册回调，在 `optimizer.step()` 执行后标记 Step 边界。
-
-启用自动打点后，请检查训练脚本和框架代码，避免重复标记 Step。
-
-- 无需再手动添加 `step N` 区间。
-
-- 无需再调用 `torch_npu.profiler.dynamic_profile.step()`（即 `dp.step()`）。
+`torch_npu` 会在 `optimizer.step()` 执行后自动标记 Step 边界。请检查训练脚本和框架代码，避免重复添加 `step N` 区间或手动调用 `torch_npu.profiler.dynamic_profile.step()`。
 
 自定义优化器若未触发上述回调，参见[训练场景使用案例](../best_practices/msmonitor_basic_cases.md)。
+
+#### 断点续训
+
+各 Rank 加载检查点后，在首次执行 `optimizer.step()` 前调用一次 `dp.set_state()`，恢复监控步号。
+
+```python
+from torch_npu.profiler import dynamic_profile as dp
+
+dp.set_state({"cur_step": iteration})
+```
+
+`iteration` 为**已完成的全局训练步数**，各 Rank 取值一致。梯度累积时按优化器更新次数计步。
+
+<details>
+<summary>步号示例与回滚重训</summary>
+
+进程重启后，动态采集默认从 0 计步。`cur_step` 应为非负整数。例如，已完成 1000 步时传入 `1000`。恢复后的第一次优化器回调开启 `step 1001` 区间，下一次回调结束该区间。自动打点模式下无需额外调用 `dp.init()` 或 `dp.step()`。
+
+`dp.set_state()` 只恢复步号。若回滚后要重跑已上报的 Step，建议同时调整以下两项。
+
+- `--job-id`　为本次续训指定新的作业名称，所有节点保持一致，避免看板混入历史数据。
+
+- `--output-dir`　使用新的输出目录，避免与原有 JSONL 和 Trace 文件混用。
+
+</details>
 
 ### 2.2 自定义打点
 
@@ -118,9 +139,9 @@ for _ in range(num_steps):
 
 ![Grafana L1 看板，Step 5 平均耗时下降，最快与最慢 Rank 的耗时差增大](../figures/msmonitor_replay_l1.png)
 
-<p align="center"><em>图 1　Step 耗时与 Rank 间耗时差</em></p>
+<p align="center"><em>图 2　Step 耗时与 Rank 间耗时差</em>　<a href="../../en/figures/msmonitor_replay_l1.png">英文译图</a></p>
 
-图 1 中，Step 5 的平均耗时低于 Step 3，但最快与最慢 Rank 之间的差距更大。
+图 2 中，Step 5 的平均耗时低于 Step 3，但最快与最慢 Rank 之间的差距更大。
 
 - **连续多步**　在“单 Rank 趋势”中对比目标 Rank 与全体均值。
 
@@ -145,9 +166,9 @@ for _ in range(num_steps):
 
 ![Grafana L2 看板，dataloader 平均耗时、计算与通信活动耗时及 Step 3 各 Rank 排名](../figures/msmonitor_replay_l2.png)
 
-<p align="center"><em>图 2　取数耗时、通算掩盖与 Step 3 的 Rank 排名</em></p>
+<p align="center"><em>图 3　取数耗时、通算掩盖与 Step 3 的 Rank 排名</em>　<a href="../../en/figures/msmonitor_replay_l2.png">英文译图</a></p>
 
-图 2 中，Step 3 的各 Rank 整步耗时接近，但 Rank 0 的空闲时间最长，Rank 1 的未掩盖通信时间最长。
+图 3 中，Step 3 的各 Rank 整步耗时接近，但 Rank 0 的空闲时间最长，Rank 1 的未掩盖通信时间最长。
 
 计算与通信同时执行的部分称为已掩盖通信。各区间在 Trace 中的位置见[时间线泳道说明](#42-时间线泳道说明)。
 
@@ -198,30 +219,30 @@ msMonitor 根据每一步的耗时分布，将耗时相近的调用归为一簇�
 
 #### Qwen3-1.7B 训练中的 MatMulV2
 
-图 3 取自同一 Rank、同一 Step 和同一 Stream。左图底部的短竖线代表 1,344 次 `MatMulV2` 调用。
+图 4 取自同一 Rank、同一 Step 和同一 Stream。左图底部的短竖线代表 1,344 次 `MatMulV2` 调用。
 
 ![MatMulV2 对数耗时的核密度分布及四个簇的调用次数、累计耗时占比](../figures/msmonitor_matmulv2_kde.png)
 
-<p align="center"><em>图 3　MatMulV2 单次调用耗时分布及各簇占比</em></p>
+<p align="center"><em>图 4　MatMulV2 单次调用耗时分布及各簇占比</em>　<a href="../../en/figures/msmonitor_matmulv2_kde.png">英文译图</a></p>
 
-- **图 3(a)**　核密度估计（KDE）曲线的峰表示调用集中的耗时范围。相邻峰之间的三个谷底对应图中的虚线，将样本分成四簇。
+- **图 4(a)**　核密度估计（KDE）曲线的峰表示调用集中的耗时范围。相邻峰之间的三个谷底对应图中的虚线，将样本分成四簇。
 
-- **图 3(b)**　簇 3 只占调用次数的 **9.75%**，却占累计耗时的 **23.54%**。它的累计耗时与调用次数最多的簇 0 接近。
+- **图 4(b)**　簇 3 只占调用次数的 **9.75%**，却占累计耗时的 **23.54%**。它的累计耗时与调用次数最多的簇 0 接近。
 
 #### 看板中的分簇结果
 
-图 4 展示同一组样本在 Grafana 中的分簇结果。线段表示各簇的耗时范围，圆点表示中位数（P50）。
+图 5 展示同一组样本在 Grafana 中的分簇结果。线段表示各簇的耗时范围，圆点表示中位数（P50）。
 
 ![Grafana L3 计算算子 KDE 分布，MatMulV2 四个簇的耗时范围和分位数](../figures/msmonitor_replay_l3_kde.png)
 
-<p align="center"><em>图 4　MatMulV2 各簇的耗时范围与中位数（ms）</em></p>
+<p align="center"><em>图 5　MatMulV2 各簇的耗时范围与中位数（ms）</em>　<a href="../../en/figures/msmonitor_replay_l3_kde.png">英文译图</a></p>
 
 各步独立分簇，簇编号不对应固定的网络层。比较不同 Step 时，在同一 Stream 上匹配耗时范围相近的簇，再对比调用占比和 P50。
 
 <details>
 <summary>样本配置与 KDE 分簇规则</summary>
 
-图 3、图 4 来自 8 卡 Ascend 910B3 的 Qwen3-1.7B SFT 训练（TP=2、PP=2、DP=2）。样本取自 Rank 0、Step 3、Device 0、Stream 47，执行类型为 `KERNEL_AICORE`。
+图 4、图 5 来自 8 卡 Ascend 910B3 的 Qwen3-1.7B SFT 训练（TP=2、PP=2、DP=2）。样本取自 Rank 0、Step 3、Device 0、Stream 47，执行类型为 `KERNEL_AICORE`。
 
 在每个 Rank 的每个 Step 内，msMonitor 按设备、Stream、事件类别、执行类型、算子名称和通信组分组。计算算子名取首个下划线前的部分，通信算子保留全名。
 
@@ -267,7 +288,7 @@ MindStudio Insight 将各类事件分行显示，每一行称为一条泳道。�
 
 ![Rank 0 的时间线，依次展示主机线程、设备流、通信和通算掩盖泳道](../figures/msmonitor_trace_rank0_steps.png)
 
-<p align="center"><em>图 5　Rank 0 的 Step 1～5 时间线</em></p>
+<p align="center"><em>图 6　Rank 0 的 Step 1～5 时间线</em></p>
 
 | 分组 | 图中泳道 | 展示内容 |
 | --- | --- | --- |
@@ -277,7 +298,7 @@ MindStudio Insight 将各类事件分行显示，每一行称为一条泳道。�
 | Ascend Hardware | `Stream 47`、`Stream 93` | 各设备流上的算子执行区间。 |
 | Communication | 按通信组展开 | 每个通信组内的单次通信事件。 |
 
-图 5 中，主机侧和设备侧各有一条 Step 泳道。两侧按各自的边界归集事件，整步耗时取设备侧区间长度。仅一侧有标记时，使用该侧边界。
+图 6 中，主机侧和设备侧各有一条 Step 泳道。两侧按各自的边界归集事件，整步耗时取设备侧区间长度。仅一侧有标记时，使用该侧边界。
 
 #### 通算掩盖（Overlap Analysis）
 
@@ -285,7 +306,7 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 ![Step 3 局部时间线，展示线程、设备流和 Overlap Analysis 的四条泳道](../figures/msmonitor_trace_step3_dataloader.png)
 
-<p align="center"><em>图 6　Step 3 的局部时间线</em></p>
+<p align="center"><em>图 7　Step 3 的局部时间线</em></p>
 
 | 泳道 | 展示内容 |
 | --- | --- |
