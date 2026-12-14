@@ -24,9 +24,11 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,9 +41,14 @@ from msmonitor_cli import collector  # noqa: E402
 from msmonitor_cli import commands  # noqa: E402
 
 
+def _entry(seen=None, pid=None):
+    """构造 known 里的客户端条目：(最近消息时间, pid)。"""
+    return (time.monotonic() if seen is None else seen, pid)
+
+
 class CollectorTest(unittest.TestCase):
     def test_only_implicit_marker_logs_a_warning(self):
-        state = {}
+        state = {"known": {"node-a": _entry()}}
         start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
         with self.assertLogs(level="WARNING") as logs:
             collector.apply_ctrl(state, {**start, "marker_added": True})
@@ -51,7 +58,7 @@ class CollectorTest(unittest.TestCase):
         self.assertIn("Marker activity is required", logs.records[0].getMessage())
 
     def test_group_request_preserves_start_and_stop_delivery(self):
-        state = {}
+        state = {"known": {"worker": _entry()}}
         collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
         state["delivered"].add("worker")
         self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
@@ -67,32 +74,149 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(state["reply"], "stop")
         self.assertFalse(state["group_reply"])
 
-    def test_apply_ctrl_should_store_reply_when_started(self):
-        state = {"reply": None, "stop_reply": None}
-        ok = collector.apply_ctrl(
-            state,
-            {
-                "enabled": True,
-                "reply": "is_valid=true",
-                "stop_reply": "is_valid=true\nNPU_MONITOR_STOP=true",
-            },
-        )
+    def test_start_should_arm_only_clients_registered_at_that_moment(self):
+        state = {"known": {"node-a": _entry()}, "reply": None, "stop_reply": None}
+        ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
         self.assertTrue(ok)
-        self.assertEqual(state["reply"], "is_valid=true")
-        self.assertEqual(state["stop_reply"], "is_valid=true\nNPU_MONITOR_STOP=true")
+        self.assertEqual(state["armed"], {"node-a"})
+        # 已注册的客户端能拿到配置
+        reply, delivered = collector._pending_reply(state, "node-a")
+        self.assertEqual(reply, "start")
+        self.assertIs(delivered, state["delivered"])
+        # 快照之后才出现的新客户端（新一轮训练）拿空，直到重新 collect start
+        self.assertEqual(collector._pending_reply(state, "node-b"), ("", None))
+        state["known"]["node-b"] = _entry()
+        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        self.assertEqual(collector._pending_reply(state, "node-b"), ("start", state["delivered"]))
 
-    def test_apply_ctrl_should_switch_to_stop_reply_when_stopped(self):
-        state = {"reply": "start", "stop_reply": "stop"}
-        ok = collector.apply_ctrl(state, {"enabled": False})
+    def test_start_without_registered_client_should_warn_and_arm_nothing(self):
+        state = {"known": {}}
+        with self.assertLogs(level="WARNING") as logs:
+            ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
         self.assertTrue(ok)
+        self.assertEqual(state["armed"], set())
+        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
+
+    def test_stale_client_should_not_suppress_the_empty_snapshot_warning(self):
+        # 上一轮客户端退出后只留下陈旧条目，快照必须把它排除，否则告警自第二轮起永久失效
+        state = {"known": {"dead-node": _entry(time.monotonic() - collector.KNOWN_CLIENT_TTL_S - 1)}}
+        with self.assertLogs(level="WARNING") as logs:
+            ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        self.assertTrue(ok)
+        self.assertEqual(state["armed"], set())
+        self.assertEqual(state["known"], {})
+        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
+        # 陈旧的客户端也拿不到配置
+        self.assertEqual(collector._pending_reply(state, "dead-node"), ("", None))
+
+    def test_active_client_should_stay_in_the_snapshot_and_drop_expired_ones(self):
+        now = time.monotonic()
+        state = {"known": {"live-node": _entry(now), "dead-node": _entry(now - collector.KNOWN_CLIENT_TTL_S - 1)}}
+        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        self.assertEqual(state["armed"], {"live-node"})
+        self.assertEqual(state["known"], {"live-node": _entry(now)})
+
+    def test_start_ctrl_ack_should_report_armed_count(self):
+        state = {"known": {"node-a": _entry(), "node-b": _entry()}, "reply": None, "stop_reply": None}
+        doc = {"enabled": True, "reply": "start", "stop_reply": "stop"}
+        self.assertTrue(collector.apply_ctrl(state, doc))
+        self.assertEqual(collector._ctrl_ack(doc, state), "ok armed=2")
+
+    def test_parse_client_pid_should_read_each_payload_layout(self):
+        # C++ 结构体原样透传：ctxt 的 pid 在偏移 4，req 的自身 pid 在 pids[0]（偏移 16），
+        # 其余消息（状态上报）的 pid 在偏移 16
+        self.assertEqual(collector._parse_client_pid("ctxt", struct.pack("<iiq", 0, 1234, 0)), 1234)
+        req = struct.pack("<iiq", 0, 2, 0) + struct.pack("<ii", 1234, 1)
+        self.assertEqual(collector._parse_client_pid("req", req), 1234)
+        status = struct.pack("<iiiii", 0, 0, 0, 0, 1234) + b"\0" * 64
+        self.assertEqual(collector._parse_client_pid("npuMonitorStatus", status), 1234)
+        # 长度不足/无 pid 时退回 TTL
+        self.assertIsNone(collector._parse_client_pid("ctxt", b""))
+        self.assertIsNone(collector._parse_client_pid("req", b"\0" * 4))
+        self.assertIsNone(collector._parse_client_pid("ctxt", struct.pack("<iiq", 0, 0, 0)))
+
+    def test_ctxt_should_register_client_pid(self):
+        state = {"known": {}}
+        collector._observe_client(state, "poller", 4321)
+        self.assertEqual(state["known"]["poller"][1], 4321)
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "requires /proc")
+    def test_dead_client_should_leave_snapshot_immediately(self):
+        # 进程退出（含崩溃，无 atexit 通知）后 pid 立即消失，不必等 300s TTL
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as proc:
+            proc.wait()
+            state = {"known": {"dead-node": _entry(pid=proc.pid)}}
+            with self.assertLogs(level="WARNING") as logs:
+                ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        self.assertTrue(ok)
+        self.assertEqual(state["armed"], set())
+        self.assertEqual(state["known"], {})
+        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "requires /proc")
+    def test_alive_client_should_stay_in_snapshot(self):
+        state = {"known": {"live-node": _entry(pid=os.getpid())}}
+        self.assertEqual(collector._active_clients(state), {"live-node"})
+
+    def test_unknown_pid_should_fall_back_to_ttl(self):
+        # pid 解析不出来（旧版客户端/collector 重启后仅收到 req 等）时不能判死，
+        # 交给 TTL 兜底，避免把活客户端误删
+        state = {"known": {"no-pid": _entry(pid=None)}}
+        self.assertEqual(collector._active_clients(state), {"no-pid"})
+
+    def test_stop_reply_should_reach_clients_outside_the_armed_snapshot(self):
+        state = {"known": {"node-a": _entry()}}
+        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        collector.apply_ctrl(state, {"enabled": False})
         self.assertEqual(state["reply"], "stop")
+        # 停止配置对任何客户端都下发：晚注册的也能停
+        self.assertEqual(collector._pending_reply(state, "node-b"), ("stop", state["delivered"]))
+
+    def test_stop_without_stop_reply_should_not_resend_the_start_reply(self):
+        # stop 分支必须无条件切换 reply 并清空 armed：否则残留的 start 配置在
+        # stop 后被再次下发（enabled=False 跳过 armed 判定），把采集重新拉起来
+        state = {
+            "known": {"node-a": _entry()},
+            "reply": "start",
+            "stop_reply": None,
+            "armed": {"node-a"},
+            "enabled": True,
+            "delivered": {"node-a"},
+        }
+        self.assertTrue(collector.apply_ctrl(state, {"enabled": False}))
+        self.assertIsNone(state["reply"])
+        self.assertEqual(state["armed"], set())
+        self.assertEqual(collector._pending_reply(state, "node-a"), ("", None))
+
+    def test_armed_client_should_receive_config_only_once_per_collect_start(self):
+        state = {"known": {"node-a": _entry()}}
+        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        _, delivered = collector._pending_reply(state, "node-a")
+        delivered.add("node-a")
+        # 取过一次后，同一次 collect start 内不再重复下发（无群组应答可发）
+        self.assertEqual(collector._pending_reply(state, "node-a"), ("", None))
+
+    def test_group_reply_should_be_delivered_only_once(self):
+        # 群组应答每个客户端只发一次：重复下发会让监控进程每个 step 都写共享内存
+        state = {"known": {"node-a": _entry()}}
+        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
+        _, delivered = collector._pending_reply(state, "node-a")
+        delivered.add("node-a")
+
+        self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
+        reply, group_delivered = collector._pending_reply(state, "node-a")
+        self.assertEqual(reply, state["group_reply"])
+        group_delivered.add("node-a")
+
+        # 拿过一次后不能再拿，否则每轮轮询都会重复写共享内存
+        self.assertEqual(collector._pending_reply(state, "node-a"), ("", None))
 
     def test_apply_ctrl_should_reject_start_without_reply(self):
         state = {"reply": None, "stop_reply": None}
         self.assertFalse(collector.apply_ctrl(state, {"enabled": True}))
 
     def test_apply_ctrl_should_clear_delivered_when_started(self):
-        state = {"reply": None, "stop_reply": None, "delivered": {b"rank0"}}
+        state = {"reply": None, "stop_reply": None, "delivered": {b"rank0"}, "known": {"rank0": _entry()}}
         collector.apply_ctrl(state, {"enabled": True, "reply": "is_valid=true"})
         self.assertEqual(state["delivered"], set())
 
@@ -137,6 +261,36 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(collector.main(), 0)
             stream.flush()
         self.assertIn(b"\\u4e2d\\u6587", raw.getvalue())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires pwd module")
+    def test_ctrl_src_should_not_count_as_registered_client(self):
+        # CLI 的 ctrl src 是 msmonitorctl<pid>，不应计入训练客户端，否则空快照告警失效
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        stop = mock.Mock()
+        stop.is_set.side_effect = [False, True]
+        payload = json.dumps({"enabled": True, "reply": "is_valid=true"}).encode("utf-8")
+        messages = iter([("ctrl", payload, "msmonitorctl123")])
+        ipc = SimpleNamespace(
+            serve_start=lambda _name: True,
+            serve_name=lambda: "dynolog",
+            serve_poll=lambda: next(messages, None),
+            serve_reply=lambda *_args: True,
+            serve_stop=lambda: None,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc}),
+            mock.patch.object(collector, "STATE_DIR", Path(tmp)),
+            mock.patch.object(collector, "install_stop_signals", return_value=stop),
+            mock.patch.object(collector.time, "sleep"),
+            mock.patch("sys.stdout", new=stream),
+            mock.patch("sys.stderr", new=stream),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            self.assertEqual(collector.main(), 0)
+            stream.flush()
+        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires abstract UNIX socket")

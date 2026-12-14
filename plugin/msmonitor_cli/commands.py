@@ -227,8 +227,9 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
     """直连 collector 的 UNIX socket 下发控制消息，等待 ack。
 
     帧格式与 PTA 侧一致：40 字节 Metadata + payload，type 固定为 ``ctrl``。
-    返回 ``(是否成功, 失败原因)``：失败原因用于区分 socket 不存在、连接被拒、
-    超时等不同修复方向，调用方直接拼进报错信息。
+    返回 ``(是否成功, ack 文本)``：成功时 ack 是 collector 应答原文
+    （``"ok"`` 或 start 附带计数的 ``"ok armed=N"``）；失败时是失败原因，
+    用于区分 socket 不存在、连接被拒、超时等不同修复方向。
     """
     payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
     if len(payload) > MAX_IPC_MESSAGE_SIZE:
@@ -253,9 +254,21 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
     if len(data) < METADATA_SIZE:
         return False, "ack shorter than {} bytes".format(METADATA_SIZE)
     size, _ = struct.unpack(METADATA_FMT, data[:METADATA_SIZE])
-    if data[METADATA_SIZE : METADATA_SIZE + size] != b"ok":
+    text = data[METADATA_SIZE : METADATA_SIZE + size].decode("utf-8", "replace")
+    if text != "ok" and not text.startswith("ok armed="):
         return False, "collector replied without ok"
-    return True, ""
+    return True, text
+
+
+def _parse_armed(ack: str) -> int:
+    """从 collector ack 解析 armed 数量；``"ok"`` 等看不出数量的旧版应答返回 -1。"""
+    prefix = "ok armed="
+    if not ack.startswith(prefix):
+        return -1
+    try:
+        return int(ack[len(prefix) :])
+    except ValueError:
+        return -1
 
 
 def build_reply(cfg: MonitorConfig) -> str:
@@ -799,11 +812,21 @@ def cmd_collect_start(args) -> int:
     sock_path = _socket_path(cfg)
     if sock_path is None:
         raise ConfigError("collector socket file not found (pid={})".format(pid))
-    ok, reason = _send_ctrl(sock_path, payload)
+    ok, ack = _send_ctrl(sock_path, payload)
     if not ok:
         raise ConfigError(
-            "failed to send collection config to collector (pid={}, socket={}): {}".format(pid, sock_path, reason)
+            "failed to send collection config to collector (pid={}, socket={}): {}".format(pid, sock_path, ack)
         )
+    armed = _parse_armed(ack)
+    if armed == 0:
+        # 快照为空说明此刻没有任何训练进程注册，配置下发后也不会被取走；
+        # 不打印成功表格、返回非 0，避免用户和脚本把"没人来取"当成采集已开始
+        print(
+            "WARNING: no active training client armed; run 'msmonitor collect start' "
+            "again after training processes register",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
 
     rows = [
         ("Collector Pid", str(pid)),
@@ -835,11 +858,9 @@ def cmd_collect_stop(args) -> int:
     sock_path = _socket_path(cfg)
     if sock_path is None:
         raise ConfigError("collector socket file not found (pid={})".format(pid))
-    ok, reason = _send_ctrl(sock_path, {"enabled": False})
+    ok, ack = _send_ctrl(sock_path, {"enabled": False})
     if not ok:
-        raise ConfigError(
-            "failed to send stop config to collector (pid={}, socket={}): {}".format(pid, sock_path, reason)
-        )
+        raise ConfigError("failed to send stop config to collector (pid={}, socket={}): {}".format(pid, sock_path, ack))
 
     if _running_processor_pid(cfg):
         try:
