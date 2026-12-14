@@ -256,7 +256,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         type=_bounded_text,
         metavar="<DIR>",
-        help="collection output directory; reused by 'collect start'",
+        help="output root; each job writes to its own subdirectory",
     )
     _add_option(
         parser,
@@ -345,9 +345,7 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         type=_rotate_lines,
         default=None,
         metavar="<LINES>",
-        help="maximum lines per JSONL file, range [{}, {}]; left to the "
-        "training side when omitted; only effective for Jsonl "
-        "export".format(ROTATE_LINES_MIN, ROTATE_LINES_MAX),
+        help=f"maximum lines per JSONL file, range [{ROTATE_LINES_MIN}, {ROTATE_LINES_MAX}]",
         default_text=str(JSONL_ROTATE_LOG_LINES_DEFAULT),
     )
     _add_option(
@@ -356,13 +354,15 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         type=_rotate_files,
         default=None,
         metavar="<COUNT>",
-        help="JSONL files to keep, -1 means no cleanup; left to the "
-        "training side when omitted; only effective for Jsonl export",
+        help="JSONL files to keep per training process, including the active file; -1 disables cleanup",
         default_text=str(JSONL_ROTATE_LOG_FILES_DEFAULT),
     )
 
 
-_OUTPUT_FILES = ("<output-dir>/msmonitor_<pid>_<timestamp>_<rank>.jsonl  collected events per rank",)
+_OUTPUT_FILES = (
+    "<output-dir>/<job-id>/jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl  collected events per rank",
+    "<output-dir>/<job-id>/trace/  per-step traces when enabled",
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -424,8 +424,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         output_lines=_OUTPUT_FILES
         + (
-            "<output-dir>/log/msmonitor_collector.<host>.<user>.log.<timestamp>  collector log",
-            "<output-dir>/log/msmonitor_processor.<host>.<user>.log.<timestamp>  data processing log",
+            "<output-dir>/<job-id>/log/msmonitor_collector.<host>.<user>.log.<timestamp>  collector log",
+            "<output-dir>/<job-id>/log/msmonitor_processor.<host>.<user>.log.<timestamp>  data processing log",
             "terminal  live collector and data processing logs when --follow is set",
         ),
         help="start collector and data processing process",

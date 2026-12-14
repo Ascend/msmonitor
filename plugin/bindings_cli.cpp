@@ -103,6 +103,7 @@ PYBIND11_MODULE(msmonitor_cli_C, m)
         {
             msmonitor::process_runner::RunnerConfig cfg;
             cfg.inputDir = DictString(config, "input_dir");
+            cfg.traceDir = DictString(config, "trace_dir");
             cfg.jobId = DictString(config, "job_id");
             cfg.traceStepsPerFile = DictInt(config, "trace_steps_per_file", cfg.traceStepsPerFile);
             cfg.traceKeepFiles = DictInt(config, "trace_keep_files", 100);

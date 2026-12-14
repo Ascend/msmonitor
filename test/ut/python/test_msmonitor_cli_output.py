@@ -41,7 +41,7 @@ from msmonitor_cli.config import MonitorConfig  # noqa: E402
 
 def _args(**kwargs):
     base = dict(
-        job_id=None,
+        job_id="job-1",
         output_dir=tempfile.gettempdir(),
         monitor_target="trace",
         token=None,
@@ -79,7 +79,7 @@ class StartOutputTest(unittest.TestCase):
         with (
             mock.patch.object(commands, "_running_pid", return_value=4321),
             mock.patch.object(
-                commands, "_read_started_config", return_value={"output_dir": os.path.abspath(tempfile.gettempdir())}
+                commands, "_read_started_config", return_value={"output_dir": os.path.realpath(tempfile.gettempdir())}
             ),
             mock.patch.object(commands, "_ensure_collector") as ensure_collector,
             mock.patch.object(commands, "_ensure_processor") as ensure_processor,
@@ -95,7 +95,7 @@ class StartOutputTest(unittest.TestCase):
         code, follow, _, _, _ = self._start(follow=True)
         self.assertEqual(code, commands.EXIT_OK)
         follow.assert_called_once()
-        self.assertEqual(follow.call_args.args[0].output_dir, os.path.abspath(tempfile.gettempdir()))
+        self.assertEqual(follow.call_args.args[0].output_dir, os.path.realpath(tempfile.gettempdir()))
         self.assertEqual(follow.call_args.args[1:], (Path("/log/collector.log"), Path("/log/processor.log")))
 
     def test_start_should_return_without_following_by_default(self):
@@ -113,7 +113,7 @@ class StartOutputTest(unittest.TestCase):
         # 日志只给目录，不给具体文件
         self.assertNotIn("Collector Log", rows)
         self.assertNotIn("Processor Log", rows)
-        self.assertEqual(rows["Log"], os.path.join(os.path.abspath(tempfile.gettempdir()), "log"))
+        self.assertEqual(rows["Log"], os.path.join(os.path.realpath(tempfile.gettempdir()), "job-1", "log"))
         # 字段名统一为首字母大写，不再混用全大写缩写
         self.assertNotIn("PID", rows)
         self.assertNotIn("ID", rows)

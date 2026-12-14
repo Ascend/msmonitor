@@ -55,7 +55,7 @@ def _dyno_parse(payload: str) -> dict:
 
 def _args(**kwargs):
     base = dict(
-        job_id=None,
+        job_id="job-1",
         output_dir=tempfile.gettempdir(),
         mspti_activity_kind=None,
         json_rotate_log_lines=None,
@@ -108,15 +108,19 @@ class ReplyFormatTest(unittest.TestCase):
         # 尾部换行会产生一个空行，dyno_str_to_json 虽会跳过，但报文应与 dyno 保持一致
         self.assertFalse(self._reply().endswith("\n"))
 
-    def test_log_file_should_equal_output_dir_when_built(self):
+    def test_log_file_should_use_job_jsonl_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             parsed = _dyno_parse(self._reply(output_dir=tmp))
-        self.assertEqual(parsed["NPU_MONITOR_LOG_FILE"], str(Path(tmp).resolve()))
+        self.assertEqual(Path(parsed["NPU_MONITOR_LOG_FILE"]), Path(tmp).resolve() / "job-1" / "jsonl")
 
-    def test_rotate_should_render_empty_value_when_not_specified(self):
+    def test_rotate_should_send_default_limits_when_not_specified(self):
         parsed = _dyno_parse(self._reply())
-        self.assertEqual(parsed["JSONL_ROTATE_LOG_LINES"], "")
-        self.assertEqual(parsed["JSONL_ROTATE_LOG_FILES"], "")
+        self.assertEqual(parsed["JSONL_ROTATE_LOG_LINES"], "100000")
+        self.assertEqual(parsed["JSONL_ROTATE_LOG_FILES"], "10")
+
+    def test_rotate_should_disable_cleanup_when_requested(self):
+        parsed = _dyno_parse(self._reply(json_rotate_log_files=-1))
+        self.assertEqual(parsed["JSONL_ROTATE_LOG_FILES"], "-1")
 
     def test_rotate_should_render_given_values_when_specified(self):
         parsed = _dyno_parse(self._reply(json_rotate_log_lines=5000, json_rotate_log_files=3))
@@ -169,6 +173,12 @@ class ValidateTest(unittest.TestCase):
     def test_validate_should_reject_output_dir_when_absent(self):
         with self.assertRaises(ConfigError):
             self._validate(output_dir="")
+
+    def test_validate_rejects_job_directory_matching_state_directory(self):
+        cfg = MonitorConfig(output_dir=tempfile.gettempdir(), job_id=".msmonitor")
+        cfg.state_dir = str(Path(cfg.output_dir) / ".msmonitor")
+        with self.assertRaises(ConfigError):
+            config.validate_output(cfg)
 
     def test_validate_should_reject_output_dir_when_contains_equals(self):
         with self.assertRaises(ConfigError):
@@ -338,6 +348,60 @@ class ParserTest(unittest.TestCase):
                 text = version.build_version_text()
         self.assertIn("msmonitor 9.9.9 (abc1234)", text)
 
+    def test_job_directory_is_one_component(self):
+        for job, name in (
+            ("train.8b-1", "train.8b-1"),
+            (".", "%2E"),
+            ("..", "%2E%2E"),
+            ("../team/job", "..%2Fteam%2Fjob"),
+            ("team%2Fjob", "team%252Fjob"),
+            ("team\\job", "team%5Cjob"),
+            ("a=b\n", "a%3Db%0A"),
+        ):
+            with self.subTest(job=job):
+                self.assertEqual(MonitorConfig(job_id=job).job_dir, Path(name))
+        longest = "a" * 255
+        self.assertEqual(MonitorConfig(job_id=longest).job_dir.name, longest)
+        short = MonitorConfig(job_id=longest + "/1").job_dir.name
+        self.assertLessEqual(len(short), 255)
+        self.assertNotEqual(short, MonitorConfig(job_id=longest + "/2").job_dir.name)
+        self.assertNotEqual(short, MonitorConfig(job_id=short).job_dir.name)
+
+    def test_jobs_sharing_output_root_use_separate_directories(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(commands, "DEFAULT_STATE_DIR", str(Path(tmp) / "state")),
+            mock.patch.object(commands, "_running_pid", return_value=None) as running,
+            mock.patch.object(commands, "_ensure_collector", return_value=(123, None)),
+            mock.patch.object(commands, "_ensure_processor", return_value=(456, None)) as launch,
+            mock.patch.object(commands, "_socket_path", return_value=Path("/collector.sock")),
+            mock.patch.object(commands, "_send_ctrl", return_value=(True, "")) as send,
+            mock.patch.object(commands.render, "print_result"),
+            mock.patch.dict(os.environ, {"MSMONITOR_LOG_PATH": ""}),
+        ):
+            root = Path(tmp).resolve() / "output"
+            root.mkdir()
+            filename = "msmonitor_1234_20261214100000000_0.jsonl"
+            (root / filename).touch()
+            for job in ("job-A", "job-B"):
+                running.return_value = None
+                self.assertEqual(commands.cmd_start(_args(job_id=job, output_dir=str(root))), commands.EXIT_OK)
+                cfg = launch.call_args.args[0]
+                args = processor._build_parser().parse_args(commands._processor_argv(cfg)[3:])
+                doc = processor._config(args)
+                folder = root / job
+                self.assertEqual(Path(doc["input_dir"]), folder / "jsonl")
+                self.assertEqual(Path(doc["trace_dir"]), folder / "trace")
+                self.assertEqual(commands._log_dir(cfg), folder / "log")
+                self.assertEqual(list(Path(doc["input_dir"]).iterdir()), [])
+                running.return_value = 123
+                self.assertEqual(commands.cmd_collect_start(_args(job_id=None)), commands.EXIT_OK)
+                payload = send.call_args.args[1]
+                for key in ("reply", "stop_reply"):
+                    self.assertEqual(_dyno_parse(payload[key])["NPU_MONITOR_LOG_FILE"], doc["input_dir"])
+                (Path(doc["input_dir"]) / filename).touch()
+            self.assertTrue((root / "job-A" / "jsonl" / filename).is_file())
+
     def test_started_config_should_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = commands.load_config(
@@ -409,7 +473,9 @@ class ParserTest(unittest.TestCase):
         with (
             mock.patch.object(commands, "_running_pid", return_value=123),
             mock.patch.object(commands, "_running_processor_pid", return_value=None),
-            mock.patch.object(commands, "_read_started_config", return_value={"output_dir": tempfile.gettempdir()}),
+            mock.patch.object(
+                commands, "_read_started_config", return_value={"output_dir": tempfile.gettempdir(), "job_id": "job-1"}
+            ),
             mock.patch.object(commands, "_ensure_dir"),
             mock.patch.object(commands, "_ensure_collector", return_value=(123, None)),
             mock.patch.object(commands, "_socket_path", return_value=Path("/collector.sock")),
@@ -418,6 +484,14 @@ class ParserTest(unittest.TestCase):
         ):
             self.assertEqual(commands.cmd_collect_start(_args(**kwargs)), commands.EXIT_OK)
         return dict(print_result.call_args.args[0])
+
+    def test_collect_start_rejects_missing_saved_job_id(self):
+        with (
+            mock.patch.object(commands, "_running_pid", return_value=123),
+            mock.patch.object(commands, "_read_started_config", return_value={"output_dir": tempfile.gettempdir()}),
+            self.assertRaises(ConfigError),
+        ):
+            commands.cmd_collect_start(_args(job_id=None))
 
     def test_collect_start_should_reject_when_running_without_saved_config(self):
         with (
@@ -429,7 +503,9 @@ class ParserTest(unittest.TestCase):
 
     def test_collect_start_should_show_rotate_values_when_specified_or_not(self):
         cases = (
-            ({}, "10000", "-1"),
+            ({}, "100000", "10"),
+            ({"json_rotate_log_files": -1}, "100000", "-1"),
+            ({"json_rotate_log_lines": 5000}, "5000", "10"),
             ({"json_rotate_log_lines": 5000, "json_rotate_log_files": 3}, "5000", "3"),
         )
         for kwargs, lines, files in cases:
@@ -460,13 +536,13 @@ class ParserTest(unittest.TestCase):
 class LogDirTest(unittest.TestCase):
     """日志目录默认落在产物目录下，可被 MSMONITOR_LOG_PATH 覆盖。"""
 
-    def test_log_dir_should_default_to_output_dir_when_unset(self):
-        cfg = MonitorConfig(output_dir=os.path.join(tempfile.gettempdir(), "msmonitor-out"))
+    def test_log_dir_should_default_to_job_dir_when_unset(self):
+        cfg = MonitorConfig(output_dir=tempfile.gettempdir(), job_id="job-1")
         with mock.patch.dict(os.environ, {"MSMONITOR_LOG_PATH": ""}):
-            self.assertEqual(commands._log_dir(cfg), Path(cfg.output_dir) / "log")
+            self.assertEqual(commands._log_dir(cfg), Path(cfg.output_dir) / "job-1" / "log")
 
     def test_log_dir_should_follow_env_when_set(self):
-        cfg = MonitorConfig(output_dir=os.path.join(tempfile.gettempdir(), "msmonitor-out"))
+        cfg = MonitorConfig(output_dir=tempfile.gettempdir(), job_id="job-1")
         target = os.path.join(tempfile.gettempdir(), "msmonitor-log")
         with mock.patch.dict(os.environ, {"MSMONITOR_LOG_PATH": target}):
             self.assertEqual(commands._log_dir(cfg), Path(target))
@@ -695,13 +771,17 @@ class ProcessorMainTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self._parse([])
 
-    def test_config_should_map_output_dir_to_input_dir_when_built(self):
-        doc = processor._config(self._parse(["--output-dir", "/data/out"]))
-        self.assertEqual(doc["input_dir"], "/data/out")
+    def test_config_should_isolate_input_and_trace_by_job(self):
+        doc = processor._config(self._parse(["--output-dir", "/data/out", "--job-id", "team/train"]))
+        job_dir = Path("/data/out/team%2Ftrain")
+        self.assertEqual(Path(doc["input_dir"]), job_dir / "jsonl")
+        self.assertEqual(Path(doc["trace_dir"]), job_dir / "trace")
+        self.assertEqual(doc["job_id"], "team/train")
         self.assertEqual(
             set(doc),
             {
                 "input_dir",
+                "trace_dir",
                 "job_id",
                 "enable_trace",
                 "enable_metric",
@@ -716,7 +796,7 @@ class ProcessorMainTest(unittest.TestCase):
 
     def test_config_should_use_monitorconfig_defaults_when_absent(self):
         defaults = MonitorConfig()
-        doc = processor._config(self._parse(["--output-dir", "/d"]))
+        doc = processor._config(self._parse(["--output-dir", "/d", "--job-id", "job-1"]))
         self.assertEqual(doc["trace_steps_per_file"], defaults.trace_steps_per_file)
         self.assertEqual(doc["trace_keep_files"], defaults.trace_keep_files)
         self.assertTrue(doc["enable_trace"])
@@ -730,7 +810,7 @@ class ProcessorMainTest(unittest.TestCase):
             mock.patch("sys.stdout", new_callable=io.StringIO),
             mock.patch("sys.stderr", new_callable=io.StringIO),
         ):
-            return processor.main(argv or ["--output-dir", "/d"])
+            return processor.main(argv or ["--output-dir", "/d", "--job-id", "job-1"])
 
     def test_collect_stop_requests_one_trace_flush_after_collector_ack(self):
         with (
@@ -786,7 +866,7 @@ class ProcessorMainTest(unittest.TestCase):
             mock.patch("sys.stdout", new=stream),
             mock.patch("sys.stderr", new=stream),
         ):
-            self.assertEqual(processor.main(["--output-dir", "/d"]), 1)
+            self.assertEqual(processor.main(["--output-dir", "/d", "--job-id", "job-1"]), 1)
             stream.flush()
         self.assertIn(b"\\u542f\\u52a8", raw.getvalue())
 
@@ -815,9 +895,9 @@ class ProcessorMainTest(unittest.TestCase):
             mock.patch.object(processor, "_socket_path", return_value="/collector.sock"),
             mock.patch.object(processor, "_send_ctrl", return_value=(True, "")) as send,
         ):
-            self.assertEqual(self._run_main(ipc, ["--output-dir", "/data/x"]), 0)
+            self.assertEqual(self._run_main(ipc, ["--output-dir", "/data/x", "--job-id", "job-1"]), 0)
         send.assert_called_once_with("/collector.sock", {"group_request": True})
-        self.assertEqual(called["input_dir"], "/data/x")
+        self.assertEqual(Path(called["input_dir"]), Path("/data/x/job-1/jsonl"))
         self.assertTrue(called["stopped"])
 
 

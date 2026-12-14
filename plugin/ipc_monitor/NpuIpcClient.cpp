@@ -36,11 +36,7 @@ bool IpcClient::Init()
 
 bool IpcClient::RegisterInstance(int32_t npu)
 {
-    NpuContext context{
-        .npu = npu,
-        .pid = getpid(),
-        .jobId = JOB_ID,
-    };
+    NpuContext context{npu, getpid(), JOB_ID};
     std::unique_ptr<Message> message = Message::ConstructMessage<decltype(context)>(context, MSG_TYPE_CONTEXT);
     try
     {

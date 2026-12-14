@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -24,8 +25,8 @@ import signal
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
-from urllib.parse import urlsplit
+from typing import Any, Dict, List, Sequence
+from urllib.parse import quote, urlsplit
 
 # 采集数据只导出 Jsonl，仅支持这些类型。
 JSONL_EXPORTABLE_KINDS = (
@@ -42,10 +43,8 @@ MONITOR_TARGETS = ("trace", "metric")
 ROTATE_LINES_MIN = 100
 ROTATE_LINES_MAX = 500000
 ROTATE_FILES_MIN = 2
-# 训练侧默认值：CLI 未下发且训练进程未设环境变量时生效，
-# 与 ipc_monitor/jsonl/JsonlDataDumper.cpp 的 DEFAULT_LINES / DEFAULT_NOT_ROTATE 一致
-JSONL_ROTATE_LOG_LINES_DEFAULT = 10000
-JSONL_ROTATE_LOG_FILES_DEFAULT = -1
+JSONL_ROTATE_LOG_LINES_DEFAULT = 100000
+JSONL_ROTATE_LOG_FILES_DEFAULT = 10
 # 与 dyno npu-monitor 的 validate_string_max_len 保持一致
 STRING_MAX_LEN = 1024
 
@@ -125,8 +124,8 @@ class MonitorConfig:
     # 训练侧把它当必填键接收，固定值由 build_reply 下发。
     report_interval_s: int = 60
     duration_s: float = 0.0
-    json_rotate_log_lines: Optional[int] = None
-    json_rotate_log_files: Optional[int] = None
+    json_rotate_log_lines: int = JSONL_ROTATE_LOG_LINES_DEFAULT
+    json_rotate_log_files: int = JSONL_ROTATE_LOG_FILES_DEFAULT
     # 数据处理阶段的 trace 产物切分：每个 trace 文件包含的 step 数、保留的 trace 文件数。
     trace_steps_per_file: int = 5
     trace_keep_files: int = 100
@@ -138,6 +137,26 @@ class MonitorConfig:
     # 明文 token，与 token_file 二选一；通过环境变量传给子进程，不写入命令行和状态文件。
     token: str = ""
     ca_file: str = ""
+
+    @property
+    def job_dir(self) -> Path:
+        # Keep the original ID for metrics and encode it as a single directory name.
+        if not self.job_id:
+            raise ConfigError("missing required argument: --job-id")
+        name = quote(self.job_id, safe="")
+        if name in (".", ".."):
+            name = name.replace(".", "%2E")
+        if len(name) > 255:
+            name = "%job-" + hashlib.sha256(self.job_id.encode()).hexdigest()
+        return Path(self.output_dir) / name
+
+    @property
+    def jsonl_dir(self) -> Path:
+        return self.job_dir / "jsonl"
+
+    @property
+    def trace_dir(self) -> Path:
+        return self.job_dir / "trace"
 
 
 def _apply_values(cfg: MonitorConfig, values: Dict[str, Any]) -> None:
@@ -178,7 +197,7 @@ def validate_output(cfg: MonitorConfig) -> None:
 
     output_path = Path(cfg.output_dir).expanduser().resolve()
     state_path = Path(cfg.state_dir).expanduser().resolve()
-    if state_path == output_path:
+    if state_path in (output_path, output_path / cfg.job_dir.name):
         raise ConfigError("output directory must not be the msmonitor state directory")
 
     # reply 是逐行 KEY=VALUE，值里出现 '=' 或换行会把整条配置解析坏
@@ -290,14 +309,10 @@ def validate_collect(cfg: MonitorConfig) -> None:
     if unsupported:
         raise ConfigError("unsupported activity type(s): {}".format(", ".join(unsupported)))
 
-    if cfg.json_rotate_log_lines is not None and not (
-        ROTATE_LINES_MIN <= cfg.json_rotate_log_lines <= ROTATE_LINES_MAX
-    ):
+    if not ROTATE_LINES_MIN <= cfg.json_rotate_log_lines <= ROTATE_LINES_MAX:
         raise ConfigError("--json-rotate-log-lines must be within [{}, {}]".format(ROTATE_LINES_MIN, ROTATE_LINES_MAX))
 
-    if cfg.json_rotate_log_files is not None and (
-        cfg.json_rotate_log_files != -1 and cfg.json_rotate_log_files < ROTATE_FILES_MIN
-    ):
+    if cfg.json_rotate_log_files != -1 and cfg.json_rotate_log_files < ROTATE_FILES_MIN:
         raise ConfigError("--json-rotate-log-files must be -1 (no cleanup) or at least {}".format(ROTATE_FILES_MIN))
 
     # Trace and metric export both use Marker records to identify training steps.

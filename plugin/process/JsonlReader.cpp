@@ -136,10 +136,10 @@ ReadBatch JsonlReader::Poll(const LineConsumer &consume)
         {
             ++snapshot;
         }
-        batch.hasPartialLine |= !state.pending.empty();
+        batch.hasPartialLine |= !state.consumed;
         if ((snapshot == files.end() || snapshot->file != file) && !std::filesystem::exists(file))
         {
-            if (!state.pending.empty())
+            if (!state.consumed)
             {
                 LOG(WARNING) << "Process JSONL removed with a partial line, rank: " << options_.rank
                              << ", file: " << file;
@@ -261,6 +261,11 @@ bool JsonlReader::ReadAppendedBytes(const FileSnapshot &snapshot, Cursor &cursor
         cursor.offset += static_cast<std::uintmax_t>(count);
         EmitCompleteLines(snapshot.file, cursor, consume);
     }
+    cursor.consumed = cursor.pending.empty();
+    if (cursor.consumed)
+    {
+        std::string{}.swap(cursor.pending);
+    }
     return true;
 }
 
@@ -310,7 +315,7 @@ void JsonlReader::Finish(bool inputComplete, const LineConsumer &consume)
             LOG(WARNING) << "Process stopped with partial JSONL line, rank: " << options_.rank << ", file: " << file
                          << ", line: " << cursor.line + 1 << ", bytes: " << cursor.pending.size();
         }
-        cursor.pending.clear();
     }
+    cursors_.clear();
 }
 }  // namespace msmonitor::process

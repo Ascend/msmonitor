@@ -93,7 +93,7 @@ class RankWorker
         if (config.enableTrace)
         {
             process::TraceOptions traceOptions;
-            traceOptions.outputDir = config.inputDir / "trace" / detail::TraceJobDirectory(config.jobId);
+            traceOptions.outputDir = config.traceDir;
             traceOptions.keepFiles = static_cast<std::size_t>(config.traceKeepFiles);
             traceOptions.stepsPerFile = std::max(1, config.traceStepsPerFile);
             traceExporter_ = std::make_unique<process::StepTraceExporter>(std::move(traceOptions));

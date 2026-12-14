@@ -15,12 +15,12 @@ msMonitor 将各训练进程（Rank）的事件写入本地 JSONL 文件，默�
 <details>
 <summary>输出路径与启动选项</summary>
 
-JSONL 和 Trace 均保存在训练节点的输出目录 `<output-dir>` 下。
+JSONL 和 Trace 均保存在训练节点的作业目录 `<output-dir>/<job-id>` 下。
 
 ```text
-<output-dir>/
-├── msmonitor_<pid>_<timestamp>_<rank>.jsonl
-└── trace/<job_id>/
+<output-dir>/<job-id>/
+├── jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl
+└── trace/
 ```
 
 执行 `msmonitor start` 时，可通过 `--monitor-target` 选择输出。
@@ -278,7 +278,7 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 例如，查看作业 `job-1` 中 Rank 0 的 Step 3 时，可打开以下文件。
 
 ```text
-<output-dir>/trace/job-1/step_1_5/rank_0/trace.json
+<output-dir>/job-1/trace/step_1_5/rank_0/trace.json
 ```
 
 用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 `trace.json`。文件采用 Chrome Trace JSON 格式。

@@ -37,6 +37,7 @@ class JsonlReader
         std::uintmax_t offset{0};
         std::uintmax_t line{0};
         std::string pending;
+        bool consumed{true};  // All bytes through offset have been delivered as complete lines.
     };
 
     struct FileSnapshot

@@ -77,7 +77,7 @@ KDE 在单个 Rank 的单个 Step 内分组计算。每组有效样本少于 12 
 在采集节点的 `--output-dir` 下按作业查找 Trace。以下示例为作业 `job-1` 的 rank 0、step 1–5。
 
 ```text
-<output-dir>/trace/job-1/step_1_5/rank_0/trace.json
+<output-dir>/job-1/trace/step_1_5/rank_0/trace.json
 ```
 
 设置 `--trace-steps-per-file 1` 后，每步单独保存为 `trace.json`，格式仍为 Chrome Trace JSON。已有 [MindStudio DB](msmonitor_output.md#43-mindstudio-db) 文件时，请用 **MindStudio Insight** 打开。
@@ -104,7 +104,7 @@ KDE 在单个 Rank 的单个 Step 内分组计算。每组有效样本少于 12 
 
 ```bash
 TENANT_ID=10  # 替换为中心分配的租户编号
-msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
+msmonitor start --output-dir /data/msmonitor --job-id job-1 \
     --remote-write-url "https://monitor.example.com/insert/$TENANT_ID/prometheus/api/v1/write" \
     --token-file /run/secrets/msmonitor-write-token
 ```
@@ -174,7 +174,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| `--output-dir` | 必选 | 采集结果目录，自动解析为绝对路径，同时作为 processor 的输入目录；后续 `collect start` 复用该值。 |
+| `--output-dir` | 必选 | 采集结果根目录。每个作业的数据保存在独立的 `<output-dir>/<job-id>/` 子目录下。 |
 | `--job-id` | 必选 | 作业名称，对应看板中的 `job_name`。 |
 | `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需提供显式 Token 或挂载共享接入目录。 |
 | `--remote-write-url` | 含 `metric` 时必选，仅采集 `trace` 时可省略 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
@@ -201,10 +201,10 @@ msmonitor start --output-dir /path/to/output --job-id job-1 \
 ### 下发采集配置
 
 ```bash
-# 按默认采集类型（Marker、Communication、Kernel）采集
+# 默认采集 Marker、Communication 和 Kernel，每份 JSONL 最多 100,000 行，保留 10 份
 msmonitor collect start
 
-# 采集 Kernel 类数据，单文件最多5000行，保留5份
+# 自定义采集示例：每份 JSONL 最多 5,000 行，保留 5 份
 msmonitor collect start --mspti-activity-kind Kernel \
     --json-rotate-log-lines 5000 --json-rotate-log-files 5
 ```
@@ -214,8 +214,8 @@ msmonitor collect start --mspti-activity-kind Kernel \
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
 | `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，区分大小写。默认采集 `Marker,Communication,Kernel`；`Marker` 用于识别训练 Step，始终下发，未指定时自动补充。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
-| `--json-rotate-log-lines` | 可选 | 单个JSONL文件的最大行数，取值范围[100, 500000]，默认值10000。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_LINES` > 默认值。 |
-| `--json-rotate-log-files` | 可选 | 保留的JSONL文件份数，取值为-1或大于等于2，-1表示不清理，默认值-1。<br>优先级：本参数 > 环境变量 `MSMONITOR_JSONL_ROTATE_LOG_FILES` > 默认值。 |
+| `--json-rotate-log-lines` | 可选 | 每份 JSONL 的最大行数，默认 100,000，取值范围为 100～500,000。 |
+| `--json-rotate-log-files` | 可选 | 每个训练进程默认保留最近 10 份 JSONL（含正在写入的文件），超出后自动删除最早的文件。可设为大于等于 2 的整数，设为 `-1` 则保留全部文件。 |
 
 > [!NOTE]
 >
@@ -240,25 +240,26 @@ msmonitor stop
 
 ### 输出结果文件说明
 
-`collect start` 下发的配置生效后，训练进程开始采集并落盘。在用户设置的 `--output-dir` 下，即可找到采集到的性能数据文件：
+`collect start` 下发的配置生效后，训练进程开始采集并落盘。不同作业可以共用一个输出根目录。重复使用同一个 `--job-id` 会复用该作业的目录，如需分开保存，请使用新的作业名或输出根目录。
 
-- JSONL 格式：每行数据包含一条采集到的性能数据，方便用户后续分析；单个文件的最大行数与保留份数由 `--json-rotate-log-lines`、`--json-rotate-log-files` 控制。
+每行 JSONL 记录一条性能数据。作业名中的特殊字符会转义为安全的目录名，例如 `team/train` 对应 `team%2Ftrain`。超长目录名使用摘要，看板仍显示原始作业名。
 
 启用 Trace 时，目录示例如下。每个 rank 通过 MSTX 的 `default` 域中名为 `step N` 的区间识别 step，`N` 为数字。Host 和 Device 事件按各自的打点区间归集。step 耗时优先使用 Device 区间，只有 Host 打点时使用 Host 区间。
 
 ```text
-<output-dir>/
-├── msmonitor_<pid>_<timestamp>_<rank>.jsonl
-└── trace/<job_id>/step_1_5/rank_<rank>/trace.json
+<output-dir>/<job-id>/
+├── jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl
+├── trace/step_1_5/rank_<rank>/trace.json
+└── log/
 ```
 
 ### 日志说明
 
-collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/log`。每次启动新建一个文件，每类日志只保留最近 5 份，避免无限堆积：
+collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/<job-id>/log`。每次启动新建一个文件，每类日志只保留最近 5 份，避免无限堆积：
 
 ```text
-<output-dir>/log/msmonitor_collector.<host>.<user>.log.<timestamp>
-<output-dir>/log/msmonitor_processor.<host>.<user>.log.<timestamp>
+<output-dir>/<job-id>/log/msmonitor_collector.<host>.<user>.log.<timestamp>
+<output-dir>/<job-id>/log/msmonitor_processor.<host>.<user>.log.<timestamp>
 ```
 
 需要实时查看这两份日志时，在[启动服务](#启动服务)时加上 `--follow` 参数。

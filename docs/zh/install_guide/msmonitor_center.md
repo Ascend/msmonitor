@@ -93,7 +93,7 @@ docker logs -f "$NAME"
 在训练节点执行，将示例地址替换为中心日志中 `Training (...)` 行显示的地址。
 
 ```bash
-msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 --remote-write-url http://192.0.2.10:8443
+msmonitor start --output-dir /data/msmonitor --job-id job-1 --remote-write-url http://192.0.2.10:8443
 ```
 
 #### 从个人电脑访问看板
@@ -154,7 +154,7 @@ install -d -m 0755 "$HOME/msmonitor-center/config"
 将 `write.token` 和 `ca.pem` 复制到训练环境（例如 `/data/msmonitor-auth/`），在训练节点执行。写入 URL 使用中心日志 `Training (...)` 行中的实际地址；使用系统已信任的证书时可省略 `--ca-file`。
 
 ```bash
-msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
+msmonitor start --output-dir /data/msmonitor --job-id job-1 \
   --remote-write-url https://192.0.2.10:8443/insert/10/prometheus/api/v1/write \
   --token-file /data/msmonitor-auth/write.token --ca-file /data/msmonitor-auth/ca.pem
 ```
@@ -178,7 +178,7 @@ bash deploy/center/start_auth.sh "$CENTER_IP" "$CENTER_IMAGE" /path/to/team-shar
 随后在训练容器内执行，CLI 自动读取完整写入地址、Token 和 CA：
 
 ```bash
-msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
+msmonitor start --output-dir /data/msmonitor --job-id job-1 \
   --remote-write-url https://192.0.2.10:8443
 ```
 
@@ -209,7 +209,7 @@ msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
 3. **启动上报。** 在同一 Kubernetes 集群的训练环境内执行。这个地址由 Service 名和命名空间组成，中心 Pod 重建后仍可使用。
 
    ```bash
-   msmonitor start --output-dir /data/msmonitor/job-1 --job-id job-1 \
+   msmonitor start --output-dir /data/msmonitor --job-id job-1 \
      --remote-write-url http://msmonitor-center.msmonitor-system:8443
    ```
 

@@ -105,7 +105,8 @@ void StepMetricReporter::ExportGroups(std::int64_t rank, const GroupSnapshot &gr
 void StepMetricReporter::AppendStep(const StepMetricData &step)
 {
     const auto &[id, start, end] = step.boundary;
-    const auto seconds = (end - start) / MetricConstants::NsPerSecond;
+    const auto durationNs = end - start;
+    const auto seconds = durationNs / MetricConstants::NsPerSecond;
     const auto labels = StepLabels(job_, step.rank);
     AppendSamples(samples_, labels, sampleTimestampMs_,
                   {{"step_index", static_cast<double>(id)}, {"iteration_duration_seconds", seconds}, {"rank_info", 1}});
@@ -116,9 +117,8 @@ void StepMetricReporter::AppendStep(const StepMetricData &step)
         const auto coverage = [&](const char *scope, const Intervals &intervals)
         {
             scoped["scope"] = scope;
-            AppendSamples(
-                samples_, scoped, sampleTimestampMs_,
-                {{"activity_coverage_ratio", static_cast<double>(IntervalLength(intervals)) / (end - start)}});
+            AppendSamples(samples_, scoped, sampleTimestampMs_,
+                          {{"activity_coverage_ratio", static_cast<double>(IntervalLength(intervals)) / durationNs}});
         };
         coverage("kernel_active", analysis.computing);
         coverage("communication", analysis.communication);
