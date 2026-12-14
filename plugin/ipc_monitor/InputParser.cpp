@@ -56,8 +56,8 @@ const std::unordered_map<std::string, msptiActivityKind> kindStrMap = {
 bool isValidKind(const std::string& kindStrs)
 {
     auto kindStrList = split(kindStrs, ',');
-    return std::all_of(kindStrList.begin(), kindStrList.end(), [&kindStrMap](const std::string& kindStr)
-                       { return kindStrMap.find(kindStr) != kindStrMap.end(); });
+    return std::all_of(kindStrList.begin(), kindStrList.end(),
+                       [](const std::string& kindStr) { return kindStrMap.find(kindStr) != kindStrMap.end(); });
 }
 
 bool isValidExportType(const std::string& s)
