@@ -85,6 +85,18 @@ docker logs -f "$NAME"
 
 从 `Training (...)` 行复制 `--remote-write-url` 参数给训练节点，从 `Grafana` 行查看看板地址。按 Ctrl+C 退出日志查看，容器会继续运行。要核对宿主机端口映射，可执行 `docker port "$NAME"`。免鉴权部署使用新数据卷时，Grafana 首次登录账号和密码均为 `admin`。
 
+**重置 Grafana 管理员密码（可选）**。复用数据卷时，Grafana 会保留原密码。若忘记密码，请在中心服务器的 Bash 终端中执行以下命令，按提示输入新密码。输入时不回显。若启动时修改了容器名，请将 `msmonitor-center` 替换为实际容器名。
+
+```bash
+read -rsp '输入新的 Grafana 密码: ' grafana_password
+printf '\n'
+docker exec msmonitor-center /usr/share/grafana/bin/grafana cli \
+  --homepath /usr/share/grafana \
+  --configOverrides cfg:default.paths.data=/data/grafana \
+  admin reset-admin-password "$grafana_password"
+unset grafana_password
+```
+
 - [训练侧启动示例](#训练侧启动示例)
 - [从个人电脑访问看板](#从个人电脑访问看板)
 
