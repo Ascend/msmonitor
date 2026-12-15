@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "MsptiDataProcessBase.h"
+#include "MstxData.h"
 
 namespace dynolog_npu
 {
@@ -24,18 +25,6 @@ namespace ipc_monitor
 {
 namespace monitor
 {
-
-struct MstxHostData
-{
-    uint64_t timestamp;
-    std::string domain;
-    std::string message;
-};
-
-struct MstxDeviceData
-{
-    uint64_t timestamp;
-};
 
 class MonitorProcessManager : public MsptiDataProcessBase
 {

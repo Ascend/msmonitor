@@ -292,7 +292,7 @@ void JsonlProcessManager::ProcessMstxHostData(msptiActivityMarker *record)
              record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE)
     {
         auto it = mstxRangeHostData_.find(connectionId);
-        if (it != mstxRangeHostData_.end() && it->second.ended != MstxHostData::Ended::Host)
+        if (it != mstxRangeHostData_.end() && !it->second.hostEnded)
         {
             nlohmann::json json = {{"kind", "Marker"},
                                    {"sourceKind", "Host"},
@@ -304,14 +304,9 @@ void JsonlProcessManager::ProcessMstxHostData(msptiActivityMarker *record)
                                    {"threadId", static_cast<uint32_t>(record->objectId.pt.threadId)},
                                    {"id", connectionId}};
             dataDumper_.Record(std::make_unique<nlohmann::json>(json));
-            if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END ||
-                it->second.ended == MstxHostData::Ended::Device)
+            if (it->second.MarkHostEnd(record->flag))
             {
                 mstxRangeHostData_.erase(it);
-            }
-            else
-            {
-                it->second.ended = MstxHostData::Ended::Host;
             }
         }
     }
@@ -364,17 +359,9 @@ void JsonlProcessManager::ProcessMstxDeviceData(msptiActivityMarker *record)
                 {"id", connectionId}};
             dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
             mstxRangeDeviceData_.erase(it);
-            if (hostIt != mstxRangeHostData_.end())
+            if (hostIt != mstxRangeHostData_.end() && hostIt->second.MarkDeviceEnd())
             {
-                // The host end may arrive after the device end in a later callback.
-                if (hostIt->second.ended == MstxHostData::Ended::Host)
-                {
-                    mstxRangeHostData_.erase(hostIt);
-                }
-                else
-                {
-                    hostIt->second.ended = MstxHostData::Ended::Device;
-                }
+                mstxRangeHostData_.erase(hostIt);
             }
         }
     }
