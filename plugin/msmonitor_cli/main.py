@@ -382,7 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace --follow",
             ),
             (
-                "Send collection config to running training processes",
+                "Configure collection before or during training",
                 "msmonitor collect start",
             ),
             (
@@ -454,7 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Manage the collection config delivered to training processes.",
         examples=(
             (
-                "Send collection config to running training processes",
+                "Configure collection before or during training",
                 "msmonitor collect start",
             ),
             ("Stop collection; the collector keeps running", "msmonitor collect stop"),
@@ -466,9 +466,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     collect_start = collect_sub.add_parser(
         "start",
-        description="Send collection config to running training processes. The "
-        "collector is started first when it is not running; run "
-        "'msmonitor start --output-dir <DIR> --job-id <ID>' before this command.",
+        description="Run 'msmonitor start' first. You can enable collection before or during training. "
+        "Training processes apply the configuration on their next poll. "
+        "Repeat for each training run.",
         examples=(
             ("Collect the default activity kinds", "msmonitor collect start"),
             (
@@ -489,7 +489,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     collect_stop = collect_sub.add_parser(
         "stop",
-        description="Send stop config to running training processes. The collector keeps running.",
+        description="Cancel pending collection or stop active collection. The collector keeps running.",
         examples=(("Stop collection; the collector keeps running", "msmonitor collect stop"),),
         help="send stop configuration (collector keeps running)",
     )

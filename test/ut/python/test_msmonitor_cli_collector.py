@@ -74,40 +74,55 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(state["reply"], "stop")
         self.assertFalse(state["group_reply"])
 
-    def test_start_should_arm_only_clients_registered_at_that_moment(self):
-        state = {"known": {"node-a": _entry()}, "reply": None, "stop_reply": None}
-        ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
-        self.assertTrue(ok)
-        self.assertEqual(state["armed"], {"node-a"})
-        # 已注册的客户端能拿到配置
-        reply, delivered = collector._pending_reply(state, "node-a")
-        self.assertEqual(reply, "start")
-        self.assertIs(delivered, state["delivered"])
-        # 快照之后才出现的新客户端（新一轮训练）拿空，直到重新 collect start
-        self.assertEqual(collector._pending_reply(state, "node-b"), ("", None))
-        state["known"]["node-b"] = _entry()
-        collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
-        self.assertEqual(collector._pending_reply(state, "node-b"), ("start", state["delivered"]))
-
-    def test_start_without_registered_client_should_warn_and_arm_nothing(self):
+    def test_early_start_waits_for_first_poll_and_includes_late_clients(self):
         state = {"known": {}}
-        with self.assertLogs(level="WARNING") as logs:
-            ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
-        self.assertTrue(ok)
-        self.assertEqual(state["armed"], set())
-        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
+        start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
+        with self.assertNoLogs(level="WARNING"):
+            self.assertTrue(collector.apply_ctrl(state, start))
+        self.assertEqual(collector._ctrl_ack(start, state), "ok waiting")
+        collector._observe_client(state, "a", os.getpid())
+        self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
+        for src in ("a", "b"):
+            collector._observe_client(state, src, os.getpid())
+            reply, delivered = collector._pending_reply(state, src)
+            self.assertEqual(reply, "start")
+            delivered.add(src)
+            self.assertEqual(collector._pending_reply(state, src)[0], state["group_reply"])
 
-    def test_stale_client_should_not_suppress_the_empty_snapshot_warning(self):
-        # 上一轮客户端退出后只留下陈旧条目，快照必须把它排除，否则告警自第二轮起永久失效
-        state = {"known": {"dead-node": _entry(time.monotonic() - collector.KNOWN_CLIENT_TTL_S - 1)}}
-        with self.assertLogs(level="WARNING") as logs:
-            ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
-        self.assertTrue(ok)
-        self.assertEqual(state["armed"], set())
+    def test_late_client_can_join_active_run_but_not_inherit_a_finished_run(self):
+        state = {"known": {"a": _entry(pid=os.getpid())}}
+        start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
+        collector.apply_ctrl(state, start)
+        collector._observe_client(state, "b", os.getpid())
+        self.assertEqual(collector._pending_reply(state, "b")[0], "start")
+        with mock.patch.object(collector, "_pid_alive", return_value=False):
+            collector._observe_client(state, "next", os.getpid())
+        self.assertEqual(collector._pending_reply(state, "next"), ("", None))
+        collector._observe_client(state, "next", os.getpid())
+        self.assertEqual(collector._pending_reply(state, "next"), ("", None))
+        collector.apply_ctrl(state, start)
+        self.assertEqual(collector._pending_reply(state, "next")[0], "start")
+
+    def test_stop_cancels_wait_and_a_new_start_supersedes_the_previous_one(self):
+        state = {"known": {}}
+        start = {"enabled": True, "reply": "old", "stop_reply": "stop"}
+        collector.apply_ctrl(state, start)
+        collector.apply_ctrl(state, {"enabled": False})
+        collector._observe_client(state, "a", os.getpid())
+        self.assertEqual(collector._pending_reply(state, "a")[0], "stop")
+        self.assertFalse(state["armed"])
+        collector.apply_ctrl(state, start)
+        collector.apply_ctrl(state, {**start, "reply": "latest"})
+        self.assertEqual(collector._pending_reply(state, "a")[0], "latest")
+
+    def test_stale_clients_do_not_block_early_start(self):
+        state = {"known": {"old": _entry(time.monotonic() - collector.KNOWN_CLIENT_TTL_S - 1)}}
+        start = {"enabled": True, "reply": "start"}
+        collector.apply_ctrl(state, start)
         self.assertEqual(state["known"], {})
-        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
-        # 陈旧的客户端也拿不到配置
-        self.assertEqual(collector._pending_reply(state, "dead-node"), ("", None))
+        self.assertEqual(collector._ctrl_ack(start, state), "ok waiting")
+        collector._observe_client(state, "new", os.getpid())
+        self.assertEqual(collector._pending_reply(state, "new")[0], "start")
 
     def test_active_client_should_stay_in_the_snapshot_and_drop_expired_ones(self):
         now = time.monotonic()
@@ -146,12 +161,10 @@ class CollectorTest(unittest.TestCase):
         with subprocess.Popen([sys.executable, "-c", "pass"]) as proc:
             proc.wait()
             state = {"known": {"dead-node": _entry(pid=proc.pid)}}
-            with self.assertLogs(level="WARNING") as logs:
-                ok = collector.apply_ctrl(state, {"enabled": True, "reply": "start", "stop_reply": "stop"})
-        self.assertTrue(ok)
-        self.assertEqual(state["armed"], set())
+            start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
+            self.assertTrue(collector.apply_ctrl(state, start))
+        self.assertEqual(collector._ctrl_ack(start, state), "ok waiting")
         self.assertEqual(state["known"], {})
-        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
 
     @unittest.skipUnless(os.path.isdir("/proc"), "requires /proc")
     def test_alive_client_should_stay_in_snapshot(self):
@@ -263,34 +276,35 @@ class CollectorTest(unittest.TestCase):
         self.assertIn(b"\\u4e2d\\u6587", raw.getvalue())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires pwd module")
-    def test_ctrl_src_should_not_count_as_registered_client(self):
-        # CLI 的 ctrl src 是 msmonitorctl<pid>，不应计入训练客户端，否则空快照告警失效
-        raw = io.BytesIO()
-        stream = io.TextIOWrapper(raw, encoding="ascii")
+    def test_control_before_registration_retries_failed_reply_and_deduplicates(self):
+        ctrl = json.dumps({"enabled": True, "reply": "start", "stop_reply": "stop"}).encode()
+        req = ("req", struct.pack("<iiqi", 0, 1, 0, os.getpid()), "worker")
+        messages = [
+            ("ctrl", ctrl, "msmonitorctl123"),
+            ("npuMonitorStatus", b"", "unregistered"),
+            ("ctxt", struct.pack("<iiq", 0, os.getpid(), 0), "worker"),
+            req,
+            req,
+            req,
+            ("ctrl", b'{"enabled":false}', "msmonitorctl123"),
+            req,
+        ]
         stop = mock.Mock()
-        stop.is_set.side_effect = [False, True]
-        payload = json.dumps({"enabled": True, "reply": "is_valid=true"}).encode("utf-8")
-        messages = iter([("ctrl", payload, "msmonitorctl123")])
-        ipc = SimpleNamespace(
-            serve_start=lambda _name: True,
-            serve_name=lambda: "dynolog",
-            serve_poll=lambda: next(messages, None),
-            serve_reply=lambda *_args: True,
-            serve_stop=lambda: None,
-        )
+        stop.is_set.side_effect = [False] * len(messages) + [True]
+        ipc = mock.Mock()
+        ipc.serve_name.return_value = "dynolog"
+        ipc.serve_poll.side_effect = messages
+        ipc.serve_reply.side_effect = [True, False, True, True, True, True]
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc}),
             mock.patch.object(collector, "STATE_DIR", Path(tmp)),
             mock.patch.object(collector, "install_stop_signals", return_value=stop),
-            mock.patch.object(collector.time, "sleep"),
-            mock.patch("sys.stdout", new=stream),
-            mock.patch("sys.stderr", new=stream),
-            self.assertLogs(level="WARNING") as logs,
+            mock.patch("sys.stdout", new=io.StringIO()),
         ):
             self.assertEqual(collector.main(), 0)
-            stream.flush()
-        self.assertTrue(any("no training process has registered" in r.getMessage() for r in logs.records))
+        replies = [call.args[2] for call in ipc.serve_reply.call_args_list]
+        self.assertEqual(replies, ["ok waiting", "start", "start", "", "ok", "stop"])
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires abstract UNIX socket")

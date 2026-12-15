@@ -469,7 +469,7 @@ class ParserTest(unittest.TestCase):
         self.assertNotIn("Command", output)
         self.assertNotIn("Status", output)
 
-    def _collect_start_rows(self, **kwargs):
+    def _collect_start_rows(self, ack="ok", expected=commands.EXIT_OK, **kwargs):
         with (
             mock.patch.object(commands, "_running_pid", return_value=123),
             mock.patch.object(commands, "_running_processor_pid", return_value=None),
@@ -479,11 +479,21 @@ class ParserTest(unittest.TestCase):
             mock.patch.object(commands, "_ensure_dir"),
             mock.patch.object(commands, "_ensure_collector", return_value=(123, None)),
             mock.patch.object(commands, "_socket_path", return_value=Path("/collector.sock")),
-            mock.patch.object(commands, "_send_ctrl", return_value=(True, "")),
+            mock.patch.object(commands, "_send_ctrl", return_value=(True, ack)),
             mock.patch.object(commands.render, "print_result") as print_result,
         ):
-            self.assertEqual(commands.cmd_collect_start(_args(**kwargs)), commands.EXIT_OK)
-        return dict(print_result.call_args.args[0])
+            self.assertEqual(commands.cmd_collect_start(_args(**kwargs)), expected)
+        return dict(print_result.call_args.args[0]) if print_result.called else {}
+
+    def test_collect_start_reports_waiting_before_training(self):
+        self.assertEqual(self._collect_start_rows(ack="ok waiting")["Note"], "Waiting for training registration")
+        self.assertIn("next poll", self._collect_start_rows(ack="ok armed=2")["Note"])
+
+    def test_old_collector_cannot_confirm_early_start(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            rows = self._collect_start_rows(ack="ok armed=0", expected=commands.EXIT_ERROR)
+        self.assertFalse(rows)
+        self.assertIn("Restart msmonitor", stderr.getvalue())
 
     def test_collect_start_rejects_missing_saved_job_id(self):
         with (

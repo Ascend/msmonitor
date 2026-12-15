@@ -226,7 +226,7 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
 
     帧格式与 PTA 侧一致：40 字节 Metadata + payload，type 固定为 ``ctrl``。
     返回 ``(是否成功, ack 文本)``：成功时 ack 是 collector 应答原文
-    （``"ok"`` 或 start 附带计数的 ``"ok armed=N"``）；失败时是失败原因，
+    （``"ok"``、``"ok waiting"`` 或 ``"ok armed=N"``）；失败时是失败原因，
     用于区分 socket 不存在、连接被拒、超时等不同修复方向。
     """
     payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
@@ -253,20 +253,9 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
         return False, "ack shorter than {} bytes".format(METADATA_SIZE)
     size, _ = struct.unpack(METADATA_FMT, data[:METADATA_SIZE])
     text = data[METADATA_SIZE : METADATA_SIZE + size].decode("utf-8", "replace")
-    if text != "ok" and not text.startswith("ok armed="):
+    if text not in ("ok", "ok waiting") and not text.startswith("ok armed="):
         return False, "collector replied without ok"
     return True, text
-
-
-def _parse_armed(ack: str) -> int:
-    """从 collector ack 解析 armed 数量；``"ok"`` 等看不出数量的旧版应答返回 -1。"""
-    prefix = "ok armed="
-    if not ack.startswith(prefix):
-        return -1
-    try:
-        return int(ack[len(prefix) :])
-    except ValueError:
-        return -1
 
 
 def build_reply(cfg: MonitorConfig) -> str:
@@ -822,17 +811,16 @@ def cmd_collect_start(args) -> int:
         raise ConfigError(
             "failed to send collection config to collector (pid={}, socket={}): {}".format(pid, sock_path, ack)
         )
-    armed = _parse_armed(ack)
-    if armed == 0:
-        # 快照为空说明此刻没有任何训练进程注册，配置下发后也不会被取走；
-        # 不打印成功表格、返回非 0，避免用户和脚本把"没人来取"当成采集已开始
-        print(
-            "WARNING: no active training client armed; run 'msmonitor collect start' "
-            "again after training processes register",
-            file=sys.stderr,
-        )
+    if ack == "ok armed=0":
+        # A collector started before upgrade cannot deliver a pre-start configuration.
+        print("Collector does not support early start. Restart msmonitor or retry after registration.", file=sys.stderr)
         return EXIT_ERROR
 
+    note = (
+        "Waiting for training registration"
+        if ack == "ok waiting"
+        else "Training clients apply the config on their next poll"
+    )
     rows = [
         ("Collector Pid", str(pid)),
         ("Job Id", cfg.job_id or "-"),
@@ -840,7 +828,7 @@ def cmd_collect_start(args) -> int:
         ("Activity Kind", ",".join(cfg.activity_kind or ())),
         ("Jsonl Rotate Lines", str(cfg.json_rotate_log_lines)),
         ("Jsonl Rotate Files", str(cfg.json_rotate_log_files)),
-        ("Note", "a training process without dyno registration will not pick up this config"),
+        ("Note", note),
     ]
     render.print_result(rows)
     return EXIT_OK

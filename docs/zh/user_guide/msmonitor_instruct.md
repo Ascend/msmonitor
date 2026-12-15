@@ -123,7 +123,7 @@ export MSMONITOR_USE_DAEMON=1
 torchrun ... train.py ...
 ```
 
-待训练进程完成注册后，在监控服务所在的环境中下发默认采集配置。
+训练前或训练过程中，均可在监控服务所在的环境中执行以下命令开启采集。
 
 ```bash
 msmonitor collect start
@@ -219,7 +219,8 @@ msmonitor collect start --mspti-activity-kind Kernel \
 
 > [!NOTE]
 >
-> - 先启动服务，再启动训练进程。待训练进程完成注册后下发采集配置。
+> - 监控服务启动后，可在训练前或训练过程中开启采集。训练进程在下一次轮询时获取采集配置。
+> - 每次启动新的训练任务时，需重新执行 `msmonitor collect start`。切换作业前请先停止采集。
 > - 本工具独立使用，请勿同时使用 `npu-monitor` 和 `nputrace`。
 
 ### 停止采集
