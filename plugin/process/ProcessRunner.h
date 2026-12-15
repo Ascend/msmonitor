@@ -35,8 +35,7 @@ struct RunnerConfig
     int traceKeepFiles{100};
     std::string remoteWriteUrl;
     std::string tokenFile;
-    // 明文 token，与 tokenFile 二选一，由 CLI 通过环境变量传入。
-    std::string token;
+    std::string token;  // Loaded once from tokenFile for metrics and heartbeats.
     std::string caFile;
     bool enableTrace{true};
     bool enableMetric{true};

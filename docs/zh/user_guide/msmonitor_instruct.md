@@ -176,12 +176,11 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | --- | --- | --- |
 | `--output-dir` | 必选 | 采集结果根目录。每个作业的数据保存在独立的 `<output-dir>/<job-id>/` 子目录下。 |
 | `--job-id` | 必选 | 作业名称，对应看板中的 `job_name`。 |
-| `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需提供显式 Token 或挂载共享接入目录。 |
+| `--monitor-target` | 可选 | 默认 `trace,metric`。<br/>• trace：导出本地 trace 文件，详见[输出结果文件说明](#输出结果文件说明)。<br/>• metric：通过 Remote Write 上报。独占部署只需填写中心地址到 `--remote-write-url`。鉴权部署还需指定 Token 文件或挂载共享接入目录。 |
 | `--remote-write-url` | 含 `metric` 时必选，仅采集 `trace` 时可省略 | 直接连接中心，忽略代理设置。独占部署填 HTTP(S) 地址（如 `https://[2001:db8::1]:8443`），共享接入填 HTTPS 地址，显式鉴权填含租户路径的完整 HTTPS 写入 URL。 |
 | `--trace-steps-per-file` | 可选 | 每个 rank 的单个 Chrome Trace 文件最多包含的 step 数，默认 5。 |
 | `--trace-keep-files` | 可选 | 本次运行中每个 rank worker 保留的最近 trace 文件数，默认值 100，0 表示不清理。 |
-| `--token-file` | 可选 | Remote Write 写入 Token 文件路径，与 `--token` 二选一，两者同时指定会报错。 |
-| `--token` | 可选 | 直接提供 Remote Write 写入 Token，与 `--token-file` 二选一，两者同时指定会报错；无需在每台机器上准备 token 文件。 |
+| `--token-file` | 可选 | Remote Write 写入 Token 的文件路径。使用共享接入目录时自动读取，无需指定。 |
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
 | `-f, --follow` | 可选 | 指定后，`msmonitor start` 执行完不返回，终端实时输出 collector 与 processor 两个子进程的日志；`Ctrl+C` 或在另一终端执行 `msmonitor stop` 都会停止这两个进程。不指定时，`msmonitor start` 执行完立即返回。 |
 

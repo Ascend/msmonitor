@@ -62,7 +62,6 @@ def _args(**kwargs):
         json_rotate_log_files=None,
         remote_write_url=None,
         token_file=None,
-        token=None,
         ca_file=None,
         monitor_target="trace",
     )
@@ -200,14 +199,6 @@ class ValidateTest(unittest.TestCase):
             ca_file="/ca",
         )
 
-    def test_validate_should_allow_metric_when_plain_token_given(self):
-        self._validate(
-            monitor_target="metric",
-            remote_write_url="https://center/api/write",
-            token="plain-token",
-            ca_file="/ca",
-        )
-
     def test_metric_accepts_dedicated_center_without_credentials(self):
         for url in (
             "http://center:8443",
@@ -239,10 +230,6 @@ class ValidateTest(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ConfigError):
                 self._validate(monitor_target="metric", remote_write_url=url, token_file="/t")
 
-    def test_validate_should_reject_both_token_and_token_file_when_given(self):
-        with self.assertRaises(ConfigError):
-            self._validate(token="plain-token", token_file="/t")
-
 
 class ParserTest(unittest.TestCase):
     """子命令拆分后每个入口必须绑定到正确的 handler。"""
@@ -256,6 +243,23 @@ class ParserTest(unittest.TestCase):
         self.assertIs(parser.parse_args(["stop"]).handler, commands.cmd_stop)
         self.assertIs(parser.parse_args(["collect", "start"]).handler, commands.cmd_collect_start)
         self.assertIs(parser.parse_args(["collect", "stop"]).handler, commands.cmd_collect_stop)
+
+    def test_removed_token_option_cannot_abbreviate_token_file(self):
+        for parser, prefix in ((main.build_parser(), ["start"]), (processor._build_parser(), [])):
+            argv = [*prefix, "--output-dir", "/data", "--job-id", "job"]
+            self.assertEqual(parser.parse_args([*argv, "--token-file", "/t"]).token_file, "/t")
+            for option in (["--token", "value"], ["--token=value"]):
+                with self.subTest(prefix=prefix, option=option), mock.patch("sys.stderr", new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        parser.parse_args([*argv, *option])
+                    self.assertEqual(error.exception.code, 2)
+
+    def test_legacy_token_value_is_not_printed(self):
+        for option in (["--token", "old-secret"], ["--token=old-secret"]):
+            with mock.patch("sys.stderr", new=io.StringIO()) as err, self.assertRaises(SystemExit):
+                main.main(["start", "--output-dir", "/data", "--job-id", "job", *option])
+            self.assertIn("--token-file", err.getvalue())
+            self.assertNotIn("old-secret", err.getvalue())
 
     def test_output_dir_should_be_required_when_start(self):
         # argparse 的报错信息走 stderr，这里屏蔽掉避免污染测试输出
@@ -557,20 +561,15 @@ class LogDirTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MSMONITOR_LOG_PATH": target}):
             self.assertEqual(commands._log_dir(cfg), Path(target))
 
-    def test_spawn_should_pass_log_directory_and_optional_token_to_child(self):
+    def test_spawn_should_pass_log_directory_and_preserve_environment(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.dict(os.environ, {"KEEP_EXISTING": "yes"}, clear=True),
             mock.patch.object(commands.subprocess, "Popen") as popen,
         ):
             log_path = Path(tmp) / "processor.log"
-            commands._spawn_detached(["collector"], log_path)
-            commands._spawn_detached(["processor"], log_path, token="test-token")
-        collector_env, processor_env = (call.kwargs["env"] for call in popen.call_args_list)
-        self.assertEqual(collector_env["MSMONITOR_LOG_PATH"], tmp)
-        self.assertEqual(collector_env["KEEP_EXISTING"], "yes")
-        self.assertNotIn("MSMONITOR_TOKEN", collector_env)
-        self.assertEqual(processor_env, dict(collector_env, MSMONITOR_TOKEN="test-token"))
+            commands._spawn_detached(["processor"], log_path)
+        self.assertEqual(popen.call_args.kwargs["env"], {"MSMONITOR_LOG_PATH": tmp, "KEEP_EXISTING": "yes"})
 
 
 class ProcessorTest(unittest.TestCase):
@@ -713,8 +712,8 @@ class ProcessorTest(unittest.TestCase):
             self.assertEqual(commands._ensure_collector(cfg), (2468, None))
         spawn.assert_not_called()
 
-    def test_processor_should_receive_output_log_directory_and_token(self):
-        cfg = self._cfg(token="test-secret")
+    def test_processor_should_receive_output_log_directory(self):
+        cfg = self._cfg()
         with tempfile.TemporaryDirectory() as tmp:
             pid_path = Path(tmp) / "processor.pid"
             process = mock.Mock(pid=2469)
@@ -731,9 +730,7 @@ class ProcessorTest(unittest.TestCase):
                 pid, log_path = commands._ensure_processor(cfg)
             self.assertEqual(pid, 2469)
             self.assertEqual(log_path, Path(tmp) / "processor.log")
-            spawn.assert_called_once_with(
-                commands._processor_argv(cfg), Path(tmp) / "processor.log", token="test-secret"
-            )
+            spawn.assert_called_once_with(commands._processor_argv(cfg), Path(tmp) / "processor.log")
 
     def _failing_processor(self, cfg, tmp):
         """processor 拉起后立刻退出的场景；返回 pid 文件路径与 stderr。"""
@@ -799,7 +796,6 @@ class ProcessorMainTest(unittest.TestCase):
                 "trace_keep_files",
                 "remote_write_url",
                 "token_file",
-                "token",
                 "ca_file",
             },
         )

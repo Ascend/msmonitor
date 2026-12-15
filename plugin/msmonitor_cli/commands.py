@@ -86,7 +86,6 @@ def _cli_values(args) -> Dict[str, Any]:
         "trace_keep_files": getattr(args, "trace_keep_files", None),
         "remote_write_url": getattr(args, "remote_write_url", None),
         "token_file": getattr(args, "token_file", None),
-        "token": getattr(args, "token", None),
         "ca_file": getattr(args, "ca_file", None),
         "monitor_target": getattr(args, "monitor_target", None),
     }
@@ -353,12 +352,10 @@ def _collector_log_path(cfg: MonitorConfig) -> Path:
     return _log_path(cfg, "collector")
 
 
-def _spawn_detached(argv: List[str], log_path: Path, *, token: str = "") -> subprocess.Popen:
+def _spawn_detached(argv: List[str], log_path: Path) -> subprocess.Popen:
     """Start a detached child with stdout, stderr and native logs in the same directory."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, MSMONITOR_LOG_PATH=str(log_path.parent))
-    if token:
-        env["MSMONITOR_TOKEN"] = token
     with open(log_path, "ab") as log:
         return subprocess.Popen(  # nosec B603
             argv,
@@ -473,7 +470,7 @@ def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) 
     # Discard requests left by a previous processor before publishing the new PID.
     state_file(cfg.state_dir, TRACE_FLUSH_FILE).unlink(missing_ok=True)
     # Keep bearer credentials out of argv and state files.
-    proc = _spawn_detached(_processor_argv(cfg), log_path, token=cfg.token)
+    proc = _spawn_detached(_processor_argv(cfg), log_path)
     _processor_pid_path(cfg).write_text(str(proc.pid), encoding="utf-8")
 
     deadline = time.time() + 0.5
@@ -717,7 +714,6 @@ def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> L
     """start 结果表格：进程级参数 + 两个子进程的 pid + 日志目录。
 
     日志只给目录，不给具体文件：文件名带主机名、用户名和时间戳，太长会折行，也不便复制。
-    ``--token`` 与 ``--token-file`` 二选一，各占一行，没用的那行显示 ``-``。
     """
     return [
         ("Job Id", cfg.job_id or "-"),
@@ -727,7 +723,6 @@ def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> L
         ("Trace Steps/File", str(cfg.trace_steps_per_file)),
         ("Trace Keep Files", str(cfg.trace_keep_files)),
         ("Center Url", cfg.remote_write_url or "-"),
-        ("Token", "provided (hidden)" if cfg.token else "-"),
         ("Token File", cfg.token_file or "-"),
         ("Ca File", cfg.ca_file or "-"),
         ("Collector Pid", str(pid)),

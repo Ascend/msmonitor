@@ -44,7 +44,6 @@ def _args(**kwargs):
         job_id="job-1",
         output_dir=tempfile.gettempdir(),
         monitor_target="trace",
-        token=None,
         token_file=None,
     )
     base.update(kwargs)
@@ -134,20 +133,13 @@ class StartOutputTest(unittest.TestCase):
                 ensure_processor.assert_not_called()
                 follow_mock.assert_not_called()
 
-    def test_start_should_show_token_and_token_file_rows_when_either_option_is_given(self):
-        # --token 与 --token-file 二选一，各占一行，没用的那行显示 -
-        cases = (
-            ({"token_file": "/run/secrets/token"}, "-", "/run/secrets/token"),
-            ({"token": "plain-secret"}, "provided (hidden)", "-"),
-            ({}, "-", "-"),
-        )
-        for kwargs, token, token_file in cases:
-            with self.subTest(**kwargs):
-                _, _, print_result, _, _ = self._start(**kwargs)
+    def test_start_should_only_show_token_file(self):
+        for token_file in ("/run/secrets/token", None):
+            with self.subTest(token_file=token_file):
+                _, _, print_result, _, _ = self._start(token_file=token_file)
                 rows = dict(print_result.call_args.args[0])
-                self.assertEqual(rows["Token"], token)
-                self.assertEqual(rows["Token File"], token_file)
-                self.assertNotIn("plain-secret", str(print_result.call_args))
+                self.assertEqual(rows["Token File"], token_file or "-")
+                self.assertNotIn("Token", rows)
 
     def test_start_should_report_processor_failure_after_the_table_when_processor_exits(self):
         out, err = io.StringIO(), io.StringIO()
