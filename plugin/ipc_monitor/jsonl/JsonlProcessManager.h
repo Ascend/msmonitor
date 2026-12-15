@@ -32,6 +32,13 @@ struct MstxHostData
     uint64_t timestamp;
     std::string domain;
     std::string message;
+    enum class Ended
+    {
+        None,
+        Host,
+        Device
+    };
+    Ended ended{Ended::None};
 };
 
 struct MstxDeviceData
