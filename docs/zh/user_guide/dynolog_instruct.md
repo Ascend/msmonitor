@@ -34,3 +34,15 @@ sudo systemctl start dynolog
 # 方法2：命令行执行
 dynolog --enable-ipc-monitor --certs-dir /home/ssl_certs
 ```
+
+**单实例约束与异常退出清理**
+
+同一用户、同一主机上只能运行一个启用 `--enable-ipc-monitor` 的 dynolog 实例。重复启动时，新实例会因 IPC socket 已被占用而启动失败，并在日志中提示：
+
+```text
+IPC socket is already in use by another dynolog instance: /home/<user>/dynolog_<hostUid>.sock
+```
+
+dynolog 未注册 SIGTERM/SIGINT 信号处理，异常终止（例如 `kill`、`SIGKILL`、进程崩溃）时不会执行 socket 清理，可能在用户主目录下残留 `dynolog_<hostUid>.sock`、`dynolog_data_<hostUid>.sock` 和 `dynolog_<hostUid>.sock.lock` 等文件。
+
+下一次启动 dynolog 时会自动检测残留 socket：若确认没有进程监听，则清理后重新绑定，无需手动删除。只有在确认没有 dynolog 进程运行、且自动清理失败时，才建议手动删除上述残留文件。

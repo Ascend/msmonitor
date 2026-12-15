@@ -630,7 +630,7 @@ MsptiMonitor::Run() 线程主循环
 ### 5.3.1 nputrace 异步解析时序
 
 ```text
-CLI (dyno nputrace --async-mode --analyse --duration-ms 10000)
+CLI (dyno nputrace --async-mode --analyse --start-step 20 --iterations 2)
   │
   ├─► RPC 请求 (setKinetOnDemandRequest, 含 PROFILE_ASYNC_MODE=true)
   │    │
@@ -820,18 +820,12 @@ Profiler 数据异步解析与模型训练并行进行，不阻塞训练流程�
         /// List of pids to capture trace for (comma separated).
         #[clap(long, value_parser = validate_string_max_len, default_value = "0")]
         pids: String,
-        /// Duration of trace to collect in ms.
-        #[clap(long, default_value_t = 500)]
-        duration_ms: u64,
-        /// Training iterations to collect, this takes precedence over duration.
+        /// Training iterations to collect.
         #[clap(long, value_parser = parse_iterations, allow_negative_numbers = true)]
         iterations: i64,
         /// Log file for trace.
         #[clap(long)]
         log_file: String,
-        /// Unix timestamp used for synchronized collection (milliseconds since epoch).
-        #[clap(long, default_value_t = 0)]
-        profile_start_time: u64,
         /// Number of steps to start profile, -1 means start from next step.
         #[clap(long, value_parser = parse_start_step, allow_negative_numbers = true)]
         start_step: i64,
@@ -859,9 +853,10 @@ Profiler 数据异步解析与模型训练并行进行，不阻塞训练流程�
         /// Profiler level.
         #[clap(long, value_parser = ["Level0", "Level1", "Level2", "Level_none"], default_value = "Level0")]
         profiler_level: String,
-        /// AIC metrics.
-        #[clap(long, value_parser = ["AiCoreNone", "PipeUtilization", "ArithmeticUtilization", "Memory", "MemoryL0", "ResourceConflictRatio", "MemoryUB", "L2Cache", "MemoryAccess"], default_value = "AiCoreNone")]
-        aic_metrics: String,
+        /// AIC metrics. Defaults to PipeUtilization for Level1/Level2,
+        /// and AiCoreNone for Level0/Level_none.
+        #[clap(long, value_parser = ["AiCoreNone", "PipeUtilization", "ArithmeticUtilization", "Memory", "MemoryL0", "ResourceConflictRatio", "MemoryUB", "L2Cache", "MemoryAccess"])]
+        aic_metrics: Option<String>,
         /// Whether to analyse the data after collection.
         #[clap(long, action)]
         analyse: bool,
@@ -916,8 +911,8 @@ Profiler 数据异步解析与模型训练并行进行，不阻塞训练流程�
 
 | 用例编号 | 测试场景 | 输入 | 预期结果 |
 |---------|---------|------|---------|
-| ASYNC-01 | 异步模式启动 | `--async-mode --duration-ms 10000` | 后台子进程启动异步解析，主进程不阻塞 |
-| ASYNC-02 | 同步模式（默认） | `--duration-ms 10000` (不指定async-mode) | 主进程同步解析 |
+| ASYNC-01 | 异步模式启动 | `--async-mode --start-step 20 --iterations 2` | 后台子进程启动异步解析，主进程不阻塞 |
+| ASYNC-02 | 同步模式（默认） | `--start-step 20 --iterations 2` (不指定async-mode) | 主进程同步解析 |
 | ASYNC-03 | 异步+analyse组合 | `--async-mode --analyse` | 异步采集后子进程自动完成分析 |
 | ASYNC-04 | 异步模式数据完整性 | `--async-mode` + 对比同步结果 | 异步和同步模式生成的trace数据内容一致 |
 | ASYNC-05 | 多次异步触发 | 连续两次nputrace async请求 | 两次异步解析独立进行，互不干扰 |

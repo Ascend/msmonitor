@@ -54,7 +54,7 @@ class ThreadManager
     ThreadManager() : still_alive_(true) {}
     ~ThreadManager() { stop(); }
 
-    void run(int argc, char** argv);
+    int run(int argc, char** argv);
 
    private:
     void start_threads();

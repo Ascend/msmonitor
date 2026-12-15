@@ -20,12 +20,16 @@
 
 #include <gtest/gtest.h>
 #include <pwd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <climits>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -170,6 +174,24 @@ TEST_F(PathUtilsTest, IsFileDistinguishesFilesAndDirectories)
     EXPECT_FALSE(PathUtils::IsFile(dir_.string()));
     EXPECT_FALSE(PathUtils::IsFile((dir_ / "missing").string()));
     EXPECT_FALSE(PathUtils::IsFile(""));
+
+    // A Unix domain socket is not a regular file. This guards against the
+    // regression where `st_mode & S_IFREG` also matched S_IFSOCK.
+    const std::string socket_path = (dir_ / "sock").string();
+    struct sockaddr_un addr
+    {
+    };
+    ASSERT_LT(socket_path.size() + 1, sizeof(addr.sun_path));
+    const int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    ASSERT_NE(-1, fd);
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
+    const socklen_t addrlen = static_cast<socklen_t>(sizeof(sa_family_t) + socket_path.size() + 1);
+    ASSERT_EQ(0, bind(fd, reinterpret_cast<const struct sockaddr *>(&addr), addrlen)) << std::strerror(errno);
+    ASSERT_EQ(0, close(fd));
+
+    EXPECT_TRUE(PathUtils::Exist(socket_path));
+    EXPECT_FALSE(PathUtils::IsFile(socket_path));
 }
 
 TEST_F(PathUtilsTest, IsSoftLinkDetectsSymlinks)

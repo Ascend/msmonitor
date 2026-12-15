@@ -111,7 +111,7 @@ bool PathUtils::IsFile(const std::string &path)
         LOG(ERROR) << "The file stat failed, path: " << path;
         return false;
     }
-    return fileStat.st_mode & S_IFREG;
+    return S_ISREG(fileStat.st_mode);
 }
 
 bool PathUtils::IsDirectory(const std::string &path)

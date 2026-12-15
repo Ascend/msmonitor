@@ -214,7 +214,7 @@ void ThreadManager::start_threads()
     }
 }
 
-void ThreadManager::run(int argc, char** argv)
+int ThreadManager::run(int argc, char** argv)
 {
     gflags::ParseCommandLineFlags(&argc, &argv, true);
     FLAGS_logtostderr = 1;
@@ -248,7 +248,9 @@ void ThreadManager::run(int argc, char** argv)
         {
             ipcmon_->release();
         }
+        return 1;
     }
+    return 0;
 }
 
 void ThreadManager::stop()
