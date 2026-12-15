@@ -85,6 +85,8 @@ docker logs -f "$NAME"
 
 从 `Training (...)` 行复制 `--remote-write-url` 参数给训练节点，从 `Grafana` 行查看看板地址。按 Ctrl+C 退出日志查看，容器会继续运行。要核对宿主机端口映射，可执行 `docker port "$NAME"`。免鉴权部署使用新数据卷时，Grafana 首次登录账号和密码均为 `admin`。
 
+默认密码无法登录？请参见[重置 Grafana 管理员密码](#重置-grafana-管理员密码)。
+
 - [训练侧启动示例](#训练侧启动示例)
 - [从个人电脑访问看板](#从个人电脑访问看板)
 
@@ -241,6 +243,22 @@ Docker 中心可用 `docker stop -t 45 "$NAME"` 停止，用 `docker start "$NAM
 | 证书校验失败 | 使用证书覆盖的 IP 或域名。测试或私有 CA 的客户端需信任相应公共证书；测试证书有效期为 7 天。 |
 | 注册返回 401 | 检查 daemon 使用的 `control.token`；指标上报使用同一租户的 `write.token`。 |
 | 从训练节点连不上，但宿主机自测成功 | 在训练节点核对中心 IP 和宿主机发布端口。鉴权部署同时核对 HTTPS 地址、CA 和对应租户的写入 Token。 |
+
+### 重置 Grafana 管理员密码
+
+免鉴权部署复用数据卷时，Grafana 会保留原密码。如果忘记密码，请在**中心服务器宿主机**的 Bash 终端执行以下命令。若容器名有变，请将 `msmonitor-center` 替换为实际容器名。
+
+```bash
+read -rsp '输入新的 Grafana 密码: ' grafana_password
+printf '\n'
+docker exec msmonitor-center /usr/share/grafana/bin/grafana cli \
+  --homepath /usr/share/grafana \
+  --configOverrides cfg:default.paths.data=/data/grafana \
+  admin reset-admin-password "$grafana_password"
+unset grafana_password
+```
+
+按提示输入新密码并按回车键，输入时不回显。重置成功后，使用 `admin` 和新密码登录 Grafana。
 
 ## 容器配置
 
