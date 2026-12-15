@@ -86,6 +86,12 @@ struct Message
     std::unique_ptr<unsigned char[]> buf{nullptr};
     // endpoint name of the sender
     std::string src;
+    // Raw sender address captured by recvmsg(). Replies use this verbatim so
+    // both POSIX and legacy abstract-name lengths are preserved.
+    struct sockaddr_un src_addr
+    {
+    };
+    socklen_t src_addr_len{0};
 };
 
 class FabricManager
@@ -106,6 +112,13 @@ class FabricManager
             LOG(ERROR) << "Error when initializing FabricManager: " << e.what();
         }
         return nullptr;
+    }
+
+    // Startup-critical variant: propagates endpoint initialization failures so
+    // the daemon can reject a duplicate instance instead of running without IPC.
+    static std::unique_ptr<FabricManager> create(std::string endpoint_name = "")
+    {
+        return std::make_unique<FabricManager>(std::move(endpoint_name));
     }
 
     // warning: this will block for user passed in time with exponential increase
@@ -135,6 +148,38 @@ class FabricManager
         catch (std::exception &e)
         {
             LOG(ERROR) << "Error when sync_send(): " << e.what();
+            return false;
+        }
+        return i < num_retries;
+    }
+
+    // Reply to the raw sender address captured from recvmsg(). Falls back to
+    // name-based sending when the peer address is unavailable.
+    bool sync_send_to(const Message &msg, const struct sockaddr_un &dest, socklen_t dest_len, int num_retries = 10,
+                      int sleep_time_us = 10000)
+    {
+        if (dest_len == 0 || dest_len > sizeof(dest))
+        {
+            return sync_send(msg, msg.src, num_retries, sleep_time_us);
+        }
+
+        std::vector<Payload> payload{Payload(sizeof(struct Metadata), (void *)&msg.metadata),
+                                     Payload(msg.metadata.size, msg.buf.get())};
+        int i = 0;
+        try
+        {
+            auto ctxt = ep_.buildSendCtxt(dest, dest_len, payload);
+            while (!ep_.trySendMsg(*ctxt) && i < num_retries)
+            {
+                i++;
+                /* sleep override */
+                usleep(sleep_time_us);
+                sleep_time_us += sleep_time_us;
+            }
+        }
+        catch (std::exception &e)
+        {
+            LOG(ERROR) << "Error when sync_send_to(): " << e.what();
             return false;
         }
         return i < num_retries;
@@ -177,6 +222,11 @@ class FabricManager
                     return false;
                 }
                 msg->src = std::string(src);
+                if (peek_ctxt->msghdr.msg_namelen > 0 && peek_ctxt->msghdr.msg_namelen <= sizeof(peek_ctxt->msg_name))
+                {
+                    msg->src_addr = peek_ctxt->msg_name;
+                    msg->src_addr_len = peek_ctxt->msghdr.msg_namelen;
+                }
                 std::vector<Payload> payload{Payload(sizeof(struct Metadata), (void *)&msg->metadata),
                                              Payload(receive_metadata.size, msg->buf.get())};
                 auto recv_ctxt = ep_.buildRcvCtxt(payload);

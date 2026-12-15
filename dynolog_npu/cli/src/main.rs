@@ -159,6 +159,17 @@ fn parse_iterations(src: &str) -> std::result::Result<i64, String> {
     Ok(iterations)
 }
 
+fn default_aic_metrics(profiler_level: &str) -> &'static str {
+    match profiler_level {
+        "Level1" | "Level2" => "PipeUtilization",
+        _ => "AiCoreNone",
+    }
+}
+
+fn resolve_aic_metrics(profiler_level: &str, aic_metrics: Option<String>) -> String {
+    aic_metrics.unwrap_or_else(|| default_aic_metrics(profiler_level).to_string())
+}
+
 fn parse_duration(src: &str) -> std::result::Result<f32, String> {
     let duration = src.trim().parse::<f32>().map_err(|e| format!("{}", e))?;
     if duration < 0.0 {
@@ -227,18 +238,12 @@ enum Command {
         /// List of pids to capture trace for (comma separated).
         #[clap(long, value_parser = validate_string_max_len, default_value = "0")]
         pids: String,
-        /// Duration of trace to collect in ms.
-        #[clap(long, default_value_t = 500)]
-        duration_ms: u64,
-        /// Training iterations to collect, this takes precedence over duration.
+        /// Training iterations to collect.
         #[clap(long, value_parser = parse_iterations, allow_negative_numbers = true)]
         iterations: i64,
         /// Log file for trace.
         #[clap(long)]
         log_file: String,
-        /// Unix timestamp used for synchronized collection (milliseconds since epoch).
-        #[clap(long, default_value_t = 0)]
-        profile_start_time: u64,
         /// Number of steps to start profile, -1 means start from next step.
         #[clap(long, value_parser = parse_start_step, allow_negative_numbers = true)]
         start_step: i64,
@@ -266,9 +271,10 @@ enum Command {
         /// Profiler level.
         #[clap(long, value_parser = ["Level0", "Level1", "Level2", "Level_none"], default_value = "Level0")]
         profiler_level: String,
-        /// AIC metrics.
-        #[clap(long, value_parser = ["AiCoreNone", "PipeUtilization", "ArithmeticUtilization", "Memory", "MemoryL0", "ResourceConflictRatio", "MemoryUB", "L2Cache", "MemoryAccess"], default_value = "AiCoreNone")]
-        aic_metrics: String,
+        /// AIC metrics. Defaults to PipeUtilization for Level1/Level2,
+        /// and AiCoreNone for Level0/Level_none.
+        #[clap(long, value_parser = ["AiCoreNone", "PipeUtilization", "ArithmeticUtilization", "Memory", "MemoryL0", "ResourceConflictRatio", "MemoryUB", "L2Cache", "MemoryAccess"])]
+        aic_metrics: Option<String>,
         /// Whether to analyse the data after collection.
         #[clap(long, action)]
         analyse: bool,
@@ -795,9 +801,7 @@ fn run() -> Result<()> {
             job_id,
             pids,
             log_file,
-            duration_ms,
             iterations,
-            profile_start_time,
             start_step,
             process_limit,
             record_shapes,
@@ -828,20 +832,21 @@ fn run() -> Result<()> {
                     return Err(err(format!("invalid value for '--rank-list': {}", err_msg)));
                 }
             }
+            if rank_list.is_some() && analyse && !async_mode {
+                println!(
+                    "WARNING: --analyse is ignored when --rank-list is used without --async-mode; \
+                    ranks in the list will be collected without parsing. Add --async-mode to enable parsing."
+                );
+            }
             if !PathUtils::check_dir(&log_file, false, false) {
                 return Err(err("--log-file must be a valid directory!"));
             }
-            let trigger_config = if iterations > 0 {
-                NpuTraceTriggerConfig::IterationBased {
-                    start_step,
-                    iterations,
-                }
-            } else {
-                NpuTraceTriggerConfig::DurationBased {
-                    profile_start_time,
-                    duration_ms,
-                }
+            let trigger_config = NpuTraceTriggerConfig::IterationBased {
+                start_step,
+                iterations,
             };
+
+            let aic_metrics = resolve_aic_metrics(&profiler_level, aic_metrics);
 
             let trace_options = NpuTraceOptions {
                 record_shapes,
@@ -953,5 +958,25 @@ mod test {
         assert!(!host.contains(".]"));
 
         assert_eq!(parse_duration("-1").unwrap_err(), "Must be a non-negative number");
+    }
+
+    #[test]
+    fn test_default_aic_metrics_follows_profiler_level() {
+        assert_eq!(default_aic_metrics("Level1"), "PipeUtilization");
+        assert_eq!(default_aic_metrics("Level2"), "PipeUtilization");
+        assert_eq!(default_aic_metrics("Level0"), "AiCoreNone");
+        assert_eq!(default_aic_metrics("Level_none"), "AiCoreNone");
+    }
+
+    #[test]
+    fn test_explicit_aic_metrics_overrides_profiler_level_default() {
+        assert_eq!(
+            resolve_aic_metrics("Level1", Some("AiCoreNone".to_string())),
+            "AiCoreNone"
+        );
+        assert_eq!(
+            resolve_aic_metrics("Level0", Some("Memory".to_string())),
+            "Memory"
+        );
     }
 }

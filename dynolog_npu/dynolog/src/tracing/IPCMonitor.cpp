@@ -53,8 +53,8 @@ const std::string kLibkinetoData = "data";
 
 IPCMonitor::IPCMonitor(const std::string& ipc_fabric_name)
 {
-    ipc_manager_ = FabricManager::factory(ipc_fabric_name);
-    data_ipc_manager_ = FabricManager::factory(ipc_fabric_name + "_data");
+    ipc_manager_ = FabricManager::create(ipc_fabric_name);
+    data_ipc_manager_ = FabricManager::create(ipc_fabric_name + "_data");
     // below ensures singleton exists
     LOG(INFO) << "Kineto config manager : active processes = "
               << LibkinetoConfigManager::getInstance()->processCount("0");
@@ -252,7 +252,7 @@ void IPCMonitor::getLibkinetoOnDemandRequest(std::unique_ptr<ipcfabric::Message>
         LOG(ERROR) << "Failed to construct message for config: IPC sync_send fail";
         return;
     }
-    if (!ipc_manager_->sync_send(*ret, msg->src))
+    if (!ipc_manager_->sync_send_to(*ret, msg->src_addr, msg->src_addr_len))
     {
         LOG(ERROR) << "Failed to return config to libkineto: IPC sync_send fail";
         return;
@@ -302,7 +302,7 @@ void IPCMonitor::registerLibkinetoContext(std::unique_ptr<ipcfabric::Message> ms
         LOG(ERROR) << "Failed to construct message for ctxt: IPC sync_send fail";
         return;
     }
-    if (!ipc_manager_->sync_send(*ret, msg->src))
+    if (!ipc_manager_->sync_send_to(*ret, msg->src_addr, msg->src_addr_len))
     {
         LOG(ERROR) << "Failed to send ctxt from dyno: IPC sync_send fail";
     }

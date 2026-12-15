@@ -60,6 +60,35 @@ target_link_options(test_DynologUtils PRIVATE
     -Wl,-z,relro,-z,now,-z,noexecstack
 )
 
+add_executable(test_Endpoint
+    test_Endpoint.cpp
+    ${MSMONITOR_DYNOLOG_DIR}/dynolog/src/utils.cpp
+)
+
+target_include_directories(test_Endpoint PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/stubs
+    ${MSMONITOR_DYNOLOG_DIR}
+)
+
+target_link_libraries(test_Endpoint PRIVATE
+    pthread
+    ${glog_LIBRARIES}
+    ${googletest_LIBRARIES}
+    ${fmt_LIBRARIES}
+)
+
+add_test(NAME test_Endpoint COMMAND test_Endpoint)
+
+target_compile_options(test_Endpoint PRIVATE
+    -fPIC
+    -fstack-protector-all
+    -ftrapv
+)
+
+target_link_options(test_Endpoint PRIVATE
+    -Wl,-z,relro,-z,now,-z,noexecstack
+)
+
 find_package(OpenSSL REQUIRED)
 
 add_executable(test_SimpleJsonServerTls

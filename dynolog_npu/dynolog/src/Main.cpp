@@ -26,7 +26,5 @@
 int main(int argc, char** argv)
 {
     dynolog::ThreadManager tm;
-    tm.run(argc, argv);
-
-    return 0;
+    return tm.run(argc, argv);
 }

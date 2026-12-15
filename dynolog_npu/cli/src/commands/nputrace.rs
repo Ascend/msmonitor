@@ -23,10 +23,6 @@ use super::utils;
 
 #[derive(Debug)]
 pub enum NpuTraceTriggerConfig {
-    DurationBased {
-        profile_start_time: u64,
-        duration_ms: u64,
-    },
     IterationBased {
         start_step: i64,
         iterations: i64,
@@ -36,13 +32,6 @@ pub enum NpuTraceTriggerConfig {
 impl NpuTraceTriggerConfig {
     fn config(&self) -> String {
         match *self {
-            NpuTraceTriggerConfig::DurationBased {
-                profile_start_time,
-                duration_ms,
-            } => format!(
-                "PROFILE_START_TIME={}\nACTIVITIES_DURATION_MSECS={}",
-                profile_start_time, duration_ms
-            ),
             NpuTraceTriggerConfig::IterationBased {
                 start_step,
                 iterations,
@@ -245,16 +234,6 @@ mod test {
 
     #[test]
     fn test_nputrace_trigger_config() {
-        let trigger_config = NpuTraceTriggerConfig::DurationBased {
-            profile_start_time: 1000,
-            duration_ms: 1000,
-        };
-        assert_eq!(
-            trigger_config.config(),
-            r#"PROFILE_START_TIME=1000
-ACTIVITIES_DURATION_MSECS=1000"#
-        );
-
         let trigger_config = NpuTraceTriggerConfig::IterationBased {
             start_step: 1000,
             iterations: 1000,
@@ -271,9 +250,9 @@ ACTIVITIES_ITERATIONS=1000"#
     fn test_nputrace_config() {
         let config = NpuTraceConfig {
             log_file: "test.json".to_string(),
-            trigger_config: NpuTraceTriggerConfig::DurationBased {
-                profile_start_time: 1000,
-                duration_ms: 1000,
+            trigger_config: NpuTraceTriggerConfig::IterationBased {
+                start_step: 1000,
+                iterations: 1000,
             },
             trace_options: NpuTraceOptions {
                 record_shapes: true,
@@ -303,8 +282,9 @@ ACTIVITIES_ITERATIONS=1000"#
         assert_eq!(
             config.config(),
             r#"ACTIVITIES_LOG_FILE=test.json
-PROFILE_START_TIME=1000
-ACTIVITIES_DURATION_MSECS=1000
+PROFILE_START_ITERATION=0
+PROFILE_START_STEP=1000
+ACTIVITIES_ITERATIONS=1000
 PROFILE_RECORD_SHAPES=true
 PROFILE_PROFILE_MEMORY=false
 PROFILE_WITH_STACK=true
