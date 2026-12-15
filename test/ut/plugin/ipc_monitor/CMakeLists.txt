@@ -102,6 +102,7 @@ add_ipc_ut(test_DBRunner "${IPC_DIR}/db/DBRunner.cpp" "${IPC_DIR}/db/Connection.
 add_ipc_ut(test_DataBase "${IPC_DIR}/db/DataBase.cpp")
 add_ipc_ut(test_JsonlDataDumper "${IPC_DIR}/jsonl/JsonlDataDumper.cpp" "${IPC_DIR}/jsonl/RotateLogger.cpp"
            "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp")
+target_link_options(test_JsonlDataDumper PRIVATE -Wl,--wrap=pthread_create)
 add_ipc_ut(test_DcmiMetrics "${IPC_DIR}/dcmi/DcmiApiLoader.cpp" "${IPC_DIR}/utils/utils.cpp")
 add_ipc_ut(test_Utils "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp")
 add_ipc_ut(test_MetricActivity ${IPC_RUNTIME_SOURCES})

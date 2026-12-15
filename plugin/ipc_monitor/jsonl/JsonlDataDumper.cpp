@@ -149,11 +149,16 @@ void JsonlDataDumper::UnInit()
 
 void JsonlDataDumper::Start()
 {
-    if (!init_.load() || Thread::Start() != 0)
+    // Run may execute before pthread_create returns to this thread.
+    if (!init_.load() || start_.exchange(true))
     {
         return;
     }
-    start_.store(true);
+    if (Thread::Start() != 0)
+    {
+        start_.store(false);
+        LOG(ERROR) << "JsonlDataDumper failed to start the writer thread";
+    }
 }
 
 void JsonlDataDumper::Stop()
