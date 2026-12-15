@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "MsptiDataProcessBase.h"
+#include "MstxData.h"
 #include "jsonl/JsonlDataDumper.h"
 
 namespace dynolog_npu
@@ -26,18 +27,6 @@ namespace ipc_monitor
 {
 namespace jsonl
 {
-
-struct MstxHostData
-{
-    uint64_t timestamp;
-    std::string domain;
-    std::string message;
-};
-
-struct MstxDeviceData
-{
-    uint64_t timestamp;
-};
 
 class JsonlProcessManager : public MsptiDataProcessBase
 {

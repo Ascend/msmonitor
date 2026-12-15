@@ -292,7 +292,7 @@ void JsonlProcessManager::ProcessMstxHostData(msptiActivityMarker *record)
              record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE)
     {
         auto it = mstxRangeHostData_.find(connectionId);
-        if (it != mstxRangeHostData_.end())
+        if (it != mstxRangeHostData_.end() && !it->second.hostEnded)
         {
             nlohmann::json json = {{"kind", "Marker"},
                                    {"sourceKind", "Host"},
@@ -304,7 +304,7 @@ void JsonlProcessManager::ProcessMstxHostData(msptiActivityMarker *record)
                                    {"threadId", static_cast<uint32_t>(record->objectId.pt.threadId)},
                                    {"id", connectionId}};
             dataDumper_.Record(std::make_unique<nlohmann::json>(json));
-            if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END)
+            if (it->second.MarkHostEnd(record->flag))
             {
                 mstxRangeHostData_.erase(it);
             }
@@ -359,7 +359,7 @@ void JsonlProcessManager::ProcessMstxDeviceData(msptiActivityMarker *record)
                 {"id", connectionId}};
             dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
             mstxRangeDeviceData_.erase(it);
-            if (hostIt != mstxRangeHostData_.end())
+            if (hostIt != mstxRangeHostData_.end() && hostIt->second.MarkDeviceEnd())
             {
                 mstxRangeHostData_.erase(hostIt);
             }

@@ -120,12 +120,12 @@ void MonitorProcessManager::ProcessMstxHostData(msptiActivityMarker *record)
              record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE)
     {
         auto it = mstxRangeHostData_.find(connectionId);
-        if (it != mstxRangeHostData_.end())
+        if (it != mstxRangeHostData_.end() && !it->second.hostEnded)
         {
             Monitor::GetInstance()->ReportMarkerData({it->second.message, "Host", it->second.domain, connectionId,
                                                       it->second.timestamp, timestamp, record->objectId.pt.processId,
                                                       record->objectId.pt.threadId, 0, 0});
-            if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END)
+            if (it->second.MarkHostEnd(record->flag))
             {
                 mstxRangeHostData_.erase(it);
             }
@@ -165,7 +165,7 @@ void MonitorProcessManager::ProcessMstxDeviceData(msptiActivityMarker *record)
                  hostIt != mstxRangeHostData_.end() ? hostIt->second.domain : SafeCstrToString(record->domain),
                  connectionId, it->second.timestamp, timestamp, 0, 0, deviceId, record->objectId.ds.streamId});
             mstxRangeDeviceData_.erase(it);
-            if (hostIt != mstxRangeHostData_.end())
+            if (hostIt != mstxRangeHostData_.end() && hostIt->second.MarkDeviceEnd())
             {
                 mstxRangeHostData_.erase(hostIt);
             }

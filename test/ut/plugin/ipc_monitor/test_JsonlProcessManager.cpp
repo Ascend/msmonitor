@@ -21,7 +21,9 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mockcpp/mockcpp.hpp>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -163,6 +165,65 @@ TEST_F(JsonlProcessManagerTest, NullUnsupportedAndEnvCapacity)
     JsonlProcessManager bad(dir_.Path(), "abc", "0");
     bad.RunPreTask();
     bad.RunPostTask();
+}
+
+TEST_F(JsonlProcessManagerTest, RangeEndsInEitherOrderEmitOneMarkerPerSide)
+{
+    JsonlProcessManager mgr(dir_.Path(), "200", "3");
+    mgr.RunPreTask();
+    // Reuse the ID to verify that a completed pair releases its start data.
+    for (uint64_t ts : {kEnd, kEnd + 10})
+    {
+        auto hostStart =
+            MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_START_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_HOST, 5, ts, 0);
+        auto devStart =
+            MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_START_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_DEVICE, 5, ts + 1, 2);
+        auto hostEnd =
+            MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_HOST, 5, ts + 2, 0);
+        auto devEnd =
+            MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_DEVICE, 5, ts + 3, 2);
+        devEnd.name = nullptr;
+        devEnd.domain = nullptr;
+        Feed(mgr, &hostStart);
+        Feed(mgr, &devStart);
+        if (ts == kEnd)
+        {
+            Feed(mgr, &devEnd);
+            Feed(mgr, &hostEnd);
+        }
+        else
+        {
+            Feed(mgr, &hostEnd);
+            Feed(mgr, &hostEnd);
+            Feed(mgr, &devEnd);
+        }
+    }
+    mgr.RunPostTask();
+
+    std::vector<uint64_t> hostStarts;
+    std::vector<uint64_t> deviceStarts;
+    for (const auto &ent : std::filesystem::directory_iterator(dir_.Path()))
+    {
+        if (ent.path().extension() != ".jsonl")
+        {
+            continue;
+        }
+        std::ifstream input(ent.path());
+        for (std::string line; std::getline(input, line);)
+        {
+            auto row = nlohmann::json::parse(line);
+            if (row.at("kind") != "Marker")
+            {
+                continue;
+            }
+            EXPECT_EQ(row.at("name"), "mark");
+            EXPECT_EQ(row.at("domain"), "dom");
+            auto &starts = row.at("sourceKind") == "Host" ? hostStarts : deviceStarts;
+            starts.push_back(row.at("startNs").get<uint64_t>());
+        }
+    }
+    EXPECT_EQ(hostStarts, (std::vector<uint64_t>{kEnd, kEnd + 10}));
+    EXPECT_EQ(deviceStarts, (std::vector<uint64_t>{kEnd + 1, kEnd + 11}));
 }
 
 TEST_F(JsonlProcessManagerTest, RecordsFlushedWithAndWithoutGroup)

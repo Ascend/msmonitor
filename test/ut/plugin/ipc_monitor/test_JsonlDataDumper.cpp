@@ -19,12 +19,16 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mockcpp/mockcpp.hpp>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "plugin/ipc_monitor/jsonl/JsonlDataDumper.h"
@@ -67,7 +71,26 @@ class TempDir
     std::string path_;
 };
 
+thread_local JsonlDataDumper *startingDumper = nullptr;
+thread_local bool failCreate = false;
+
 }  // namespace
+
+extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+
+extern "C" int __wrap_pthread_create(pthread_t *tid, const pthread_attr_t *attr, void *(*entry)(void *), void *arg)
+{
+    if (startingDumper != nullptr && arg == static_cast<dynolog_npu::ipc_monitor::Thread *>(startingDumper))
+    {
+        if (failCreate)
+        {
+            return EAGAIN;
+        }
+        // Exercise the running flag before pthread_create can return to Start().
+        startingDumper->Record(std::make_unique<nlohmann::json>(1));
+    }
+    return __real_pthread_create(tid, attr, entry, arg);
+}
 
 class JsonlDataDumperTest : public ::testing::Test
 {
@@ -90,6 +113,40 @@ TEST_F(JsonlDataDumperTest, RecordBeforeStartAndNullAreIgnored)
     dumper.Record(std::make_unique<nlohmann::json>(nlohmann::json{{"k", 1}}));
     dumper.Stop();
     dumper.UnInit();
+}
+
+TEST_F(JsonlDataDumperTest, RetryAfterCreateFailureWritesBeforeStop)
+{
+    JsonlDataDumper dumper;
+    dumper.Init(dir_.Path(), 16, 10, "200", "3");
+    startingDumper = &dumper;
+    failCreate = true;
+    dumper.Start();
+    dumper.Record(std::make_unique<nlohmann::json>(0));
+    failCreate = false;
+    dumper.Start();
+    startingDumper = nullptr;
+
+    // Stop() drains the queue synchronously and would hide an early writer exit.
+    std::string line;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (line.empty() && std::chrono::steady_clock::now() < deadline)
+    {
+        for (const auto &ent : std::filesystem::directory_iterator(dir_.Path()))
+        {
+            if (ent.path().extension() == ".jsonl")
+            {
+                std::ifstream input(ent.path());
+                std::getline(input, line);
+            }
+        }
+        if (line.empty())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    dumper.Stop();
+    EXPECT_EQ(line, "1");
 }
 
 TEST_F(JsonlDataDumperTest, InitStartRecordStopWritesFile)

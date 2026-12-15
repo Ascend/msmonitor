@@ -74,6 +74,9 @@ msptiActivityMarker MakeMarker(msptiActivityFlag flag, msptiActivitySourceKind s
 TEST(MonitorProcessManagerTest, NullEarlyAndUnsupported)
 {
     MonitorProcessManager mgr;
+    auto *monitor = Monitor::GetInstance();
+    const auto apiCount = monitor->GetAPIData().size();
+    const auto markerCount = monitor->GetMarkerData().size();
     EXPECT_EQ(mgr.ConsumeMsptiData(nullptr), ErrCode::VALUE);
     mgr.RunPreTask();
     auto early = MakeApi(MSPTI_ACTIVITY_KIND_API, 1);
@@ -83,8 +86,8 @@ TEST(MonitorProcessManagerTest, NullEarlyAndUnsupported)
     auto dropped = MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_INSTANTANEOUS, MSPTI_ACTIVITY_SOURCE_KIND_HOST, 1, 1, 0);
     Feed(mgr, &dropped);
     mgr.RunPostTask();
-    EXPECT_TRUE(Monitor::GetInstance()->GetAPIData().empty());
-    EXPECT_TRUE(Monitor::GetInstance()->GetMarkerData().empty());
+    EXPECT_EQ(monitor->GetAPIData().size(), apiCount);
+    EXPECT_EQ(monitor->GetMarkerData().size(), markerCount);
 }
 
 TEST(MonitorProcessManagerTest, ReportsApiKernelCommunicationAndMarkers)
@@ -92,6 +95,7 @@ TEST(MonitorProcessManagerTest, ReportsApiKernelCommunicationAndMarkers)
     MonitorProcessManager mgr;
     mgr.RunPreTask();
 
+    const auto markerCount = Monitor::GetInstance()->GetMarkerData().size();
     auto api = MakeApi(MSPTI_ACTIVITY_KIND_API, kEnd);
     auto acl = MakeApi(MSPTI_ACTIVITY_KIND_ACL_API, kEnd);
     auto node = MakeApi(MSPTI_ACTIVITY_KIND_NODE_API, kEnd);
@@ -174,7 +178,63 @@ TEST(MonitorProcessManagerTest, ReportsApiKernelCommunicationAndMarkers)
     EXPECT_EQ(monitor->GetRuntimeApiData().size(), 1u);
     EXPECT_EQ(monitor->GetKernelData().size(), 1u);
     EXPECT_EQ(monitor->GetCommunicationData().size(), 1u);
-    EXPECT_EQ(monitor->GetMarkerData().size(), 7u);
+    EXPECT_EQ(monitor->GetMarkerData().size(), markerCount + 7);
+}
+
+TEST(MonitorProcessManagerTest, RangeEndsInEitherOrderEmitOneMarkerPerSide)
+{
+    MonitorProcessManager mgr;
+    mgr.RunPreTask();
+    auto *monitor = Monitor::GetInstance();
+    const auto before = monitor->GetMarkerData().size();
+
+    // Reuse the ID after the device-first pair to check that both starts were released.
+    auto replay = [&mgr](uint64_t start, bool deviceFirst)
+    {
+        auto hostStart =
+            MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_START_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_HOST, 5, start, 0);
+        auto devStart = MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_START_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_DEVICE, 5,
+                                   start + 1, 2);
+        auto hostEnd =
+            MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_HOST, 5, start + 2, 0);
+        auto devEnd =
+            MakeMarker(MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE, MSPTI_ACTIVITY_SOURCE_KIND_DEVICE, 5, start + 3, 2);
+        devEnd.name = nullptr;
+        devEnd.domain = nullptr;
+        Feed(mgr, &hostStart);
+        Feed(mgr, &devStart);
+        if (deviceFirst)
+        {
+            Feed(mgr, &devEnd);
+            Feed(mgr, &hostEnd);
+        }
+        else
+        {
+            Feed(mgr, &hostEnd);
+            Feed(mgr, &hostEnd);
+            Feed(mgr, &devEnd);
+        }
+    };
+    replay(kEnd, true);
+    EXPECT_EQ(monitor->GetMarkerData().size(), before + 2);
+    replay(kEnd + 10, false);
+    mgr.RunPostTask();
+
+    const auto markers = monitor->GetMarkerData();
+    ASSERT_EQ(markers.size(), before + 4);
+    auto check = [&](size_t index, const char *source, uint64_t start)
+    {
+        const auto &marker = markers[before + index];
+        EXPECT_EQ(marker.sourceKind, source);
+        EXPECT_EQ(marker.name, "mark");
+        EXPECT_EQ(marker.domain, "dom");
+        EXPECT_EQ(marker.startNs, start);
+        EXPECT_EQ(marker.endNs, start + 2);
+    };
+    check(0, "Device", kEnd + 1);
+    check(1, "Host", kEnd);
+    check(2, "Host", kEnd + 10);
+    check(3, "Device", kEnd + 11);
 }
 
 int main(int argc, char **argv)
