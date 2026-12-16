@@ -47,6 +47,9 @@ class StepTraceExporter final : public TraceExporter
     std::map<std::string, std::string> groupNames_;
     TraceOptions options_;
     std::vector<StepDataPtr> steps_;
+    // Filename timestamp of the last export (serialized on the export thread); keeps names monotonic
+    // when two exports land in the same millisecond or the clock regresses.
+    std::uint64_t lastStamp_{0};
     std::deque<std::filesystem::path> traceFiles_;
 };
 }  // namespace msmonitor::process

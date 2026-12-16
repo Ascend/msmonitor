@@ -96,6 +96,9 @@ struct StepDataOutput
 {
     StepBoundary boundary;
     std::int64_t rank;
+    // pid of the collector that wrote the source JSONL; workers are rebuilt by pid so a single instance
+    // always produces same-origin step data.
+    std::uint64_t processId{0};
     StepCompletion completion{StepCompletion::Stopped};
     std::vector<StepEventPtr> events;
     std::vector<StepEventPtr> ownedEvents;

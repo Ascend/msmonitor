@@ -34,6 +34,24 @@ class StepTraceExporterTest : public ::testing::Test
     }
 
     std::filesystem::path outputDir;
+
+    // Trace filenames carry the export moment and the rank; match by prefix and by rank suffix to locate a file.
+    std::filesystem::path FindTraceFile(const std::filesystem::path &dir, int rank,
+                                        const std::string &suffix = ".json") const
+    {
+        const auto tail = "_" + std::to_string(rank) + suffix;
+        std::error_code error;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, error))
+        {
+            const auto &name = entry.path().filename().string();
+            if (name.rfind("msmonitor_trace_", 0) == 0 && name.size() > tail.size() &&
+                name.compare(name.size() - tail.size(), tail.size(), tail) == 0)
+            {
+                return entry.path();
+            }
+        }
+        return {};
+    }
 };
 
 TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles)
@@ -61,7 +79,7 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
     writeStep(1);
     EXPECT_FALSE(std::filesystem::exists(output / "step_1_2"));
     writeStep(2);
-    std::ifstream file(output / "step_1_2" / "rank_2" / "trace.json");
+    std::ifstream file(FindTraceFile(output / "step_1_2", 2));
     ASSERT_TRUE(file.is_open());
     const auto trace = nlohmann::json::parse(file);
     std::size_t crossingCount = 0;
@@ -75,9 +93,9 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
     writeStep(3);
     EXPECT_FALSE(std::filesystem::exists(output / "step_3"));
     exporter.Flush();
-    EXPECT_TRUE(std::filesystem::exists(output / "step_3" / "rank_2" / "trace.json"));
-    EXPECT_FALSE(std::filesystem::exists(output / "step_1_2" / "rank_2"));
-    EXPECT_TRUE(std::filesystem::exists(output / "step_1_2" / "rank_3" / "trace.json"));
+    EXPECT_FALSE(FindTraceFile(output / "step_3", 2).empty());
+    EXPECT_TRUE(FindTraceFile(output / "step_1_2", 2).empty());
+    EXPECT_FALSE(FindTraceFile(output / "step_1_2", 3).empty());
     writeStep(3, 3);
     otherRank.Flush();
     EXPECT_FALSE(std::filesystem::exists(output / "step_1_2"));
@@ -97,7 +115,7 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
         StepEvent{120, 180, {{"kind", "Marker"}, {"sourceKind", "Device"}, {"deviceId", 0}, {"streamId", 3}}}));
     exporter.WriteStep(step);
 
-    const auto path = outputDir / "step_7" / "rank_2" / "rank_2_trace.db";
+    const auto path = FindTraceFile(outputDir / "step_7", 2, ".db");
     sqlite3 *handle = nullptr;
     const int status = sqlite3_open_v2(path.c_str(), &handle, SQLITE_OPEN_READONLY, nullptr);
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
@@ -138,7 +156,7 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
              {{"kind", "Communication"}, {"name", "broadcast"}, {"deviceId", 0}, {"streamId", 64}, {"commName", "b"}});
     exporter.WriteStep(step);
 
-    std::ifstream file(outputDir / "step_7" / "rank_2" / "trace.json");
+    std::ifstream file(FindTraceFile(outputDir / "step_7", 2));
     ASSERT_TRUE(file.is_open());
     const auto trace = nlohmann::json::parse(file);
     std::map<std::uint64_t, std::string> groups;

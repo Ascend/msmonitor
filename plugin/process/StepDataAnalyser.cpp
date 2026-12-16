@@ -411,6 +411,7 @@ struct StepDataAnalyser::Impl
         const auto &boundary = step.Boundary(Device);
         output->boundary = boundary;
         output->rank = options_.rank;
+        output->processId = options_.processId.value_or(0);
         output->completion = completion;
         if (step.markers[Host])
         {
@@ -440,9 +441,9 @@ struct StepDataAnalyser::Impl
         const auto ownedEventCount = output->ownedEvents.size();
         const auto deviceCount = output->analysis->devices.size();
         emit(std::move(output));
-        LOG(INFO) << "Process step analysis complete, rank: " << options_.rank << ", step: " << boundary.stepId
-                  << ", events: " << eventCount << ", owned_events: " << ownedEventCount << ", devices: " << deviceCount
-                  << ", analysis_us: " << analysisUs.count() << ", completion: " << CompletionReason(completion);
+        VLOG(1) << "Process step analysis complete, rank: " << options_.rank << ", step: " << boundary.stepId
+                << ", events: " << eventCount << ", owned_events: " << ownedEventCount << ", devices: " << deviceCount
+                << ", analysis_us: " << analysisUs.count() << ", completion: " << CompletionReason(completion);
     }
 
     Options options_;

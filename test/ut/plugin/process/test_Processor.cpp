@@ -24,6 +24,23 @@ namespace
 {
 using namespace std::chrono_literals;
 
+// Trace filenames carry the export moment and the rank; match by prefix and by rank suffix to locate a file.
+std::filesystem::path FindTraceFile(const std::filesystem::path &dir, int rank)
+{
+    std::error_code error;
+    const auto tail = "_" + std::to_string(rank) + ".json";
+    for (const auto &entry : std::filesystem::directory_iterator(dir, error))
+    {
+        const auto &name = entry.path().filename().string();
+        if (name.rfind("msmonitor_trace_", 0) == 0 && name.size() > tail.size() &&
+            name.compare(name.size() - tail.size(), tail.size(), tail) == 0)
+        {
+            return entry.path();
+        }
+    }
+    return {};
+}
+
 // Turn each complete line into one synthetic step to exercise reader and queue behavior.
 class RecordingAnalyser final : public StepAnalyser
 {
@@ -67,6 +84,7 @@ class RecordingAnalyser final : public StepAnalyser
             auto step = std::make_shared<StepDataOutput>();
             step->boundary = {++published_, 1, 2};
             step->rank = Rank();
+            step->processId = 10;
             emit(std::move(step));
         }
     }
@@ -198,6 +216,7 @@ TEST_F(ProcessorTest, RejectsNullStep)
 
 TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
 {
+    options.processId = 10;
     Append("msmonitor_10_100_2.jsonl", "{}\n{}\n{}\n{}\n{}\n");
     TraceOptions traceOptions;
     traceOptions.outputDir = options.inputDir / "traces";
@@ -212,7 +231,9 @@ TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
     for (const auto &[directory, expected] :
          std::map<std::string, std::vector<std::uint64_t>>{{"step_1_2", {1, 2}}, {"step_3_4", {3, 4}}, {"step_5", {5}}})
     {
-        std::ifstream file(output / directory / "rank_2" / "trace.json");
+        const auto traceFile = FindTraceFile(output / directory, 2);
+        EXPECT_TRUE(traceFile.filename().string().rfind("msmonitor_trace_10_", 0) == 0);
+        std::ifstream file(traceFile);
         ASSERT_TRUE(file.is_open());
         const auto document = nlohmann::json::parse(file);
         std::vector<std::uint64_t> ids;
@@ -241,6 +262,7 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
             Append("msmonitor_10_100_2.jsonl", marker.dump() + "\n");
         }
     };
+    options.processId = 10;
     appendStep(38);
     appendStep(39);
     StepDataAnalyser stepAnalyser(options);
@@ -251,13 +273,20 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
     Processor processor(options, stepAnalyser, metrics, traceExporter);
     const auto waitForTrace = [&](const char *batch)
     {
-        const auto file = traceOptions.outputDir / batch / "rank_2" / "trace.json";
         const auto deadline = std::chrono::steady_clock::now() + 3s;
-        while (!std::filesystem::exists(file) && std::chrono::steady_clock::now() < deadline)
+        for (;;)
         {
+            const auto file = FindTraceFile(traceOptions.outputDir / batch, 2);
+            if (!file.empty())
+            {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                return false;
+            }
             std::this_thread::sleep_for(2ms);
         }
-        return std::filesystem::exists(file);
     };
 
     processor.RequestTraceFlush();

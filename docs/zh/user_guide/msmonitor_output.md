@@ -10,7 +10,7 @@ msMonitor 将各训练进程（Rank）的事件写入本地 JSONL 文件，默�
 
 - **[逐步指标（Metric）](#3-指标看板metric)**　由远端 VictoriaMetrics 存储。在 Grafana 中对比各 Step 和 Rank 的耗时。
 
-- **[事件时间线（Trace）](#4-事件时间线trace)**　保存在训练节点。用 MindStudio Insight 打开 `trace.json`，查看单次调用。
+- **[事件时间线（Trace）](#4-事件时间线trace)**　保存在训练节点。用 MindStudio Insight 打开导出的 Trace 文件，查看单次调用。
 
 <details>
 <summary>输出路径与启动选项</summary>
@@ -273,15 +273,15 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 
 ### 4.1 文件组织与查看方式
 
-在目标 Rank 所在的训练节点上，按作业、步号范围和 Rank 查找 `trace.json`。
+在目标 Rank 所在的训练节点上，按作业、步号范围和 Rank 查找 Trace 文件。文件名与 JSONL 同源：`msmonitor_trace_<pid>_<timestamp>_<rank>.json`，`pid` 为采集进程进程号，`timestamp` 为导出时刻。
 
 例如，查看作业 `job-1` 中 Rank 0 的 Step 3 时，可打开以下文件。
 
 ```text
-<output-dir>/job-1/trace/step_1_5/rank_0/trace.json
+<output-dir>/job-1/trace/step_1_5/msmonitor_trace_<pid>_<timestamp>_0.json
 ```
 
-用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 `trace.json`。文件采用 Chrome Trace JSON 格式。
+用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 Trace 文件。文件采用 Chrome Trace JSON 格式。
 
 <details>
 <summary>Trace 分文件与保留规则</summary>
