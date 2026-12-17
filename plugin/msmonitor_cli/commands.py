@@ -86,7 +86,6 @@ def _cli_values(args) -> Dict[str, Any]:
         "trace_keep_files": getattr(args, "trace_keep_files", None),
         "remote_write_url": getattr(args, "remote_write_url", None),
         "token_file": getattr(args, "token_file", None),
-        "token": getattr(args, "token", None),
         "ca_file": getattr(args, "ca_file", None),
         "monitor_target": getattr(args, "monitor_target", None),
     }
@@ -226,7 +225,7 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
 
     帧格式与 PTA 侧一致：40 字节 Metadata + payload，type 固定为 ``ctrl``。
     返回 ``(是否成功, ack 文本)``：成功时 ack 是 collector 应答原文
-    （``"ok"`` 或 start 附带计数的 ``"ok armed=N"``）；失败时是失败原因，
+    （``"ok"``、``"ok waiting"`` 或 ``"ok armed=N"``）；失败时是失败原因，
     用于区分 socket 不存在、连接被拒、超时等不同修复方向。
     """
     payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
@@ -253,20 +252,9 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
         return False, "ack shorter than {} bytes".format(METADATA_SIZE)
     size, _ = struct.unpack(METADATA_FMT, data[:METADATA_SIZE])
     text = data[METADATA_SIZE : METADATA_SIZE + size].decode("utf-8", "replace")
-    if text != "ok" and not text.startswith("ok armed="):
+    if text not in ("ok", "ok waiting") and not text.startswith("ok armed="):
         return False, "collector replied without ok"
     return True, text
-
-
-def _parse_armed(ack: str) -> int:
-    """从 collector ack 解析 armed 数量；``"ok"`` 等看不出数量的旧版应答返回 -1。"""
-    prefix = "ok armed="
-    if not ack.startswith(prefix):
-        return -1
-    try:
-        return int(ack[len(prefix) :])
-    except ValueError:
-        return -1
 
 
 def build_reply(cfg: MonitorConfig) -> str:
@@ -364,12 +352,10 @@ def _collector_log_path(cfg: MonitorConfig) -> Path:
     return _log_path(cfg, "collector")
 
 
-def _spawn_detached(argv: List[str], log_path: Path, *, token: str = "") -> subprocess.Popen:
+def _spawn_detached(argv: List[str], log_path: Path) -> subprocess.Popen:
     """Start a detached child with stdout, stderr and native logs in the same directory."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, MSMONITOR_LOG_PATH=str(log_path.parent))
-    if token:
-        env["MSMONITOR_TOKEN"] = token
     with open(log_path, "ab") as log:
         return subprocess.Popen(  # nosec B603
             argv,
@@ -484,7 +470,7 @@ def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) 
     # Discard requests left by a previous processor before publishing the new PID.
     state_file(cfg.state_dir, TRACE_FLUSH_FILE).unlink(missing_ok=True)
     # Keep bearer credentials out of argv and state files.
-    proc = _spawn_detached(_processor_argv(cfg), log_path, token=cfg.token)
+    proc = _spawn_detached(_processor_argv(cfg), log_path)
     _processor_pid_path(cfg).write_text(str(proc.pid), encoding="utf-8")
 
     deadline = time.time() + 0.5
@@ -728,7 +714,6 @@ def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> L
     """start 结果表格：进程级参数 + 两个子进程的 pid + 日志目录。
 
     日志只给目录，不给具体文件：文件名带主机名、用户名和时间戳，太长会折行，也不便复制。
-    ``--token`` 与 ``--token-file`` 二选一，各占一行，没用的那行显示 ``-``。
     """
     return [
         ("Job Id", cfg.job_id or "-"),
@@ -738,7 +723,6 @@ def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> L
         ("Trace Steps/File", str(cfg.trace_steps_per_file)),
         ("Trace Keep Files", str(cfg.trace_keep_files)),
         ("Center Url", cfg.remote_write_url or "-"),
-        ("Token", "provided (hidden)" if cfg.token else "-"),
         ("Token File", cfg.token_file or "-"),
         ("Ca File", cfg.ca_file or "-"),
         ("Collector Pid", str(pid)),
@@ -822,17 +806,16 @@ def cmd_collect_start(args) -> int:
         raise ConfigError(
             "failed to send collection config to collector (pid={}, socket={}): {}".format(pid, sock_path, ack)
         )
-    armed = _parse_armed(ack)
-    if armed == 0:
-        # 快照为空说明此刻没有任何训练进程注册，配置下发后也不会被取走；
-        # 不打印成功表格、返回非 0，避免用户和脚本把"没人来取"当成采集已开始
-        print(
-            "WARNING: no active training client armed; run 'msmonitor collect start' "
-            "again after training processes register",
-            file=sys.stderr,
-        )
+    if ack == "ok armed=0":
+        # A collector started before upgrade cannot deliver a pre-start configuration.
+        print("Collector does not support early start. Restart msmonitor or retry after registration.", file=sys.stderr)
         return EXIT_ERROR
 
+    note = (
+        "Waiting for training registration"
+        if ack == "ok waiting"
+        else "Training clients apply the config on their next poll"
+    )
     rows = [
         ("Collector Pid", str(pid)),
         ("Job Id", cfg.job_id or "-"),
@@ -840,7 +823,7 @@ def cmd_collect_start(args) -> int:
         ("Activity Kind", ",".join(cfg.activity_kind or ())),
         ("Jsonl Rotate Lines", str(cfg.json_rotate_log_lines)),
         ("Jsonl Rotate Files", str(cfg.json_rotate_log_files)),
-        ("Note", "a training process without dyno registration will not pick up this config"),
+        ("Note", note),
     ]
     render.print_result(rows)
     return EXIT_OK

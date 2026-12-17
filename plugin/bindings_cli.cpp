@@ -109,7 +109,6 @@ PYBIND11_MODULE(msmonitor_cli_C, m)
             cfg.traceKeepFiles = DictInt(config, "trace_keep_files", 100);
             cfg.remoteWriteUrl = DictString(config, "remote_write_url");
             cfg.tokenFile = DictString(config, "token_file");
-            cfg.token = DictString(config, "token");
             cfg.caFile = DictString(config, "ca_file");
             cfg.enableTrace = DictBool(config, "enable_trace", true);
             cfg.enableMetric = DictBool(config, "enable_metric", true);

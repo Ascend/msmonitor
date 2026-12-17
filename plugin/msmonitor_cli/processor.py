@@ -47,7 +47,7 @@ _DEFAULTS = MonitorConfig()
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="msmonitor processor")
+    parser = argparse.ArgumentParser(prog="msmonitor processor", allow_abbrev=False)
     parser.add_argument(
         "--output-dir",
         required=True,
@@ -90,8 +90,6 @@ def _config(args) -> dict:
         "trace_keep_files": args.trace_keep_files,
         "remote_write_url": args.remote_write_url,
         "token_file": args.token_file,
-        # 明文 token 由 start 通过环境变量传递，不出现在命令行里
-        "token": os.environ.get("MSMONITOR_TOKEN", ""),
         "ca_file": args.ca_file,
     }
 

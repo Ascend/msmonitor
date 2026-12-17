@@ -302,14 +302,6 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
     )
     _add_option(
         parser,
-        "--token",
-        default=None,
-        type=_bounded_text,
-        metavar="<TOKEN>",
-        help="plaintext authentication token; mutually exclusive with --token-file",
-    )
-    _add_option(
-        parser,
         "--ca-file",
         default=None,
         type=_bounded_text,
@@ -382,7 +374,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace --follow",
             ),
             (
-                "Send collection config to running training processes",
+                "Configure collection before or during training",
                 "msmonitor collect start",
             ),
             (
@@ -398,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     start = subparsers.add_parser(
         "start",
+        allow_abbrev=False,
         description="Start the collector and the data processing process. No "
         "collection config is sent; run 'msmonitor collect start' "
         "afterwards. With --follow the terminal stays attached and "
@@ -454,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Manage the collection config delivered to training processes.",
         examples=(
             (
-                "Send collection config to running training processes",
+                "Configure collection before or during training",
                 "msmonitor collect start",
             ),
             ("Stop collection; the collector keeps running", "msmonitor collect stop"),
@@ -466,9 +459,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     collect_start = collect_sub.add_parser(
         "start",
-        description="Send collection config to running training processes. The "
-        "collector is started first when it is not running; run "
-        "'msmonitor start --output-dir <DIR> --job-id <ID>' before this command.",
+        description="Run 'msmonitor start' first. You can enable collection before or during training. "
+        "Training processes apply the configuration on their next poll. "
+        "Repeat for each training run.",
         examples=(
             ("Collect the default activity kinds", "msmonitor collect start"),
             (
@@ -489,7 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     collect_stop = collect_sub.add_parser(
         "stop",
-        description="Send stop config to running training processes. The collector keeps running.",
+        description="Cancel pending collection or stop active collection. The collector keeps running.",
         examples=(("Stop collection; the collector keeps running", "msmonitor collect stop"),),
         help="send stop configuration (collector keeps running)",
     )
@@ -501,6 +494,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     render.harden_output(sys.stdout, sys.stderr)
     parser = build_parser()
+    # argparse echoes unknown arguments, including credentials from older launch scripts.
+    argv = sys.argv[1:] if argv is None else argv
+    if any(arg == "--token" or arg.startswith("--token=") for arg in argv):
+        parser.error("--token was removed. Use --token-file instead.")
     args = parser.parse_args(argv)
     try:
         return args.handler(args)

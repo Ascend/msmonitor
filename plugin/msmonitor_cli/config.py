@@ -134,8 +134,6 @@ class MonitorConfig:
     monitor_target: List[str] = field(default_factory=lambda: ["trace", "metric"])
     remote_write_url: str = ""
     token_file: str = ""
-    # 明文 token，与 token_file 二选一；通过环境变量传给子进程，不写入命令行和状态文件。
-    token: str = ""
     ca_file: str = ""
 
     @property
@@ -209,8 +207,6 @@ def validate_output(cfg: MonitorConfig) -> None:
 
 def validate_collector(cfg: MonitorConfig) -> None:
     """校验 collector 侧参数。"""
-    if cfg.token and cfg.token_file:
-        raise ConfigError("--token and --token-file are mutually exclusive; specify only one")
     if "metric" in cfg.monitor_target:
         missing = [name for name, value in (("--remote-write-url", cfg.remote_write_url),) if not value]
         if missing:
@@ -219,14 +215,14 @@ def validate_collector(cfg: MonitorConfig) -> None:
             endpoint = urlsplit(cfg.remote_write_url)
             valid_endpoint = endpoint.scheme in ("https", "http") and endpoint.hostname and endpoint.username is None
             port = endpoint.port
-            if endpoint.scheme == "http" and (cfg.token or cfg.token_file or cfg.ca_file):
+            if endpoint.scheme == "http" and (cfg.token_file or cfg.ca_file):
                 raise ConfigError("Use HTTPS when providing a token or CA file")
         except ValueError:
             valid_endpoint = False
             port = None
         if not valid_endpoint or port == 0 or any(ch.isspace() for ch in cfg.remote_write_url):
             raise ConfigError("--remote-write-url must be an HTTP or HTTPS URL without embedded credentials")
-        if endpoint.path in ("", "/") and not (cfg.token or cfg.token_file):
+        if endpoint.path in ("", "/") and not cfg.token_file:
             if "?" in cfg.remote_write_url or "#" in cfg.remote_write_url:
                 raise ConfigError("A dedicated center address cannot include a query or fragment")
             cfg.remote_write_url = cfg.remote_write_url.rstrip("/") + "/insert/10/prometheus/api/v1/write"
@@ -249,7 +245,7 @@ def _https_host_port(url: str) -> tuple[str, int]:
 
 def apply_shared_enrollment(cfg: MonitorConfig) -> None:
     """Fill the center settings for an address-only metric startup."""
-    if "metric" not in cfg.monitor_target or cfg.token or cfg.token_file:
+    if "metric" not in cfg.monitor_target or cfg.token_file:
         return
     if not ENROLLMENT_DIR.exists():
         return

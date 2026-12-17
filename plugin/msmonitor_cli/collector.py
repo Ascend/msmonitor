@@ -12,20 +12,18 @@
 
 在 ``$HOME/dynolog[_<uid>].sock`` 上应答训练侧 PTA 监控进程：
 
-* 收到 ``ctxt`` / ``req`` / 状态上报 → 登记客户端（随机 UUID 即身份）并记录消息
-                                里的 pid；``ctxt`` 是训练注册（每训练一次，来自抢到
-                                共享内存的 rank 的监控子进程），``ctxt`` 不回包
+* 收到 ``ctxt`` / ``req``       → 按 UUID 登记客户端。注册不回包，状态上报只刷新已知客户端
 * 收到 ``req``                → 回内存里的 KEY=VALUE 文本，同一客户端只回一次；
                                 尚未下发配置或不在本次下发范围内时回空串
 * 收到 ``ctrl``               → 由 ``msmonitor collect start/stop`` 直连本 socket 下发，
                                 更新内存配置并回 ack
 
-客户端存活以消息里的 pid 为准（``/proc/<pid>`` 是否存在），进程退出后即时出
-快照；pid 无法判定（解析不出 pid、非 Linux）时退回 TTL：超过
-``KNOWN_CLIENT_TTL_S`` 没有消息才视为已退出。
+按 PID 和进程启动时间识别客户端。无法确认进程身份时，按最近消息时间和
+``KNOWN_CLIENT_TTL_S`` 判断是否过期。
 
-配置只存在于本进程内存，与 dynolog daemon 的 ``jobs_`` 语义一致，没有配置文件轮询。
-``collect start`` 只投递给当时已注册的客户端，新一轮训练必须重新下发才会采集。
+配置只存在于本进程内存。训练前或训练过程中均可下发配置，客户端在下一次轮询时获取。
+训练前下发时，首个客户端在发送成功前退出不影响后续客户端。
+本轮仍有活跃客户端时允许迟到的客户端加入。全部退出后，新一轮训练需重新下发。
 
 ``stop`` 只切配置、不杀进程：PTA 只有收到 ``NPU_MONITOR_STOP=true`` 才会停
 MSPTI 采集，所以本进程收到 ``enabled=false`` 后继续常驻应答，保证任意轮询
@@ -75,8 +73,7 @@ MSG_CTXT = "ctxt"
 #   其他 -> NpuStatus{... int32 pid ...}
 _PID_OFFSET_CTXT = 4
 _PID_OFFSET_DEFAULT = 16
-# 单个客户端条目：(最近消息的 monotonic 时间, pid)
-ClientEntry = Tuple[float, Optional[int]]
+_EXITED = -1
 
 
 def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
@@ -88,50 +85,57 @@ def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
     return pid if pid > 0 else None
 
 
-def _pid_alive(pid: Optional[int]) -> Optional[bool]:
-    """pid 是否存活；None 表示无法判定（pid 未知、无 /proc），交给 TTL 兜底。
+def _pid_start_time(pid: Optional[int]) -> Optional[int]:
+    """返回进程启动时刻。已退出返回 _EXITED，无法判定时返回 None。"""
+    if not pid:
+        return None
+    try:
+        # comm 可能包含空格和括号。最后一个 ')' 后从字段 3 开始，starttime 是字段 22。
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return _EXITED if fields[0] == b"Z" else int(fields[19])
+    except FileNotFoundError:
+        return _EXITED if os.path.isdir("/proc") else None
+    except (OSError, IndexError, ValueError):
+        return None
 
-    只区分"进程还在"和"进程没了"：pid 被别的进程复用同样按存活处理。此时旧
-    条目对应的进程已退出、不会再发消息，误判的后果只是给一个不存在的 src 多
-    记一次布防，不影响配置实际下发。
-    """
-    if not pid or pid <= 0:
-        return None
-    if not os.path.isdir("/proc"):
-        return None
-    return os.path.exists("/proc/{}".format(pid))
+
+def _pid_alive(pid: Optional[int], started: Optional[int]) -> bool:
+    current = _pid_start_time(pid)
+    return current != _EXITED and (started is None or current is None or current == started)
 
 
 def _observe_client(state: Dict[str, Optional[object]], src: str, pid: Optional[int]) -> None:
-    """登记/刷新客户端；首个能解析出的 pid 保留下来，后续消息只刷新时间。
-
-    同一 src 只对应一个进程，pid 不会变；先到的消息解析不出 pid 时，等后面
-    能解析出的消息补上。
-    """
-    known = state.get("known")
-    if not isinstance(known, dict):
-        return
-    prev_pid = known[src][1] if src in known else None
-    known[src] = (time.monotonic(), prev_pid or pid)
+    """首次获取 PID 时记录进程启动时间，常规轮询只更新时间戳。"""
+    known = state["known"]
+    _, prev_pid, started = known.get(src, (None, None, None))
+    if pid and not prev_pid:
+        started = _pid_start_time(pid)
+        if started == _EXITED:
+            return
+    if state.get("enabled") and src not in known:
+        # 训练前启动时，首次成功下发前允许替换已退出的客户端。
+        waiting = state["early_start"] and not state["delivered"]
+        armed = state["armed"]
+        if waiting or not armed.isdisjoint(_active_clients(state)):
+            armed.add(src)
+    known[src] = (time.monotonic(), prev_pid or pid, started)
 
 
 def _active_clients(state: Dict[str, Optional[object]]) -> Set[str]:
-    """近期活跃过的训练客户端；顺带摘除已确认退出的条目。
-
-    进程存在与否以 ``/proc/<pid>`` 为准（即时）；pid 未知或无法判定时按 TTL
-    兜底。两者都用 monotonic 时钟，避免 NTP 跳变导致整体误判。
-    """
-    known = state.get("known") or {}
+    """剔除已退出、PID 被复用或超过消息时限的客户端。"""
+    known = state.setdefault("known", {})
     deadline = time.monotonic() - KNOWN_CLIENT_TTL_S
-    active = {src for src, (seen, pid) in known.items() if _pid_alive(pid) is not False and seen >= deadline}
-    state["known"] = {src: entry for src, entry in known.items() if src in active}
+    active = {src for src, (seen, pid, started) in known.items() if seen >= deadline and _pid_alive(pid, started)}
+    for stale in known.keys() - active:
+        del known[stale]
     return active
 
 
 def _ctrl_ack(doc: Dict[str, Optional[object]], state: Dict[str, Optional[object]]) -> str:
-    """ctrl 生效后的 ack 文本；start 附带 armed 数量，供 CLI 暴露空快照。"""
+    """启动应答区分等待注册和已有活跃客户端。"""
     if doc.get("enabled"):
-        return "ok armed={}".format(len(state.get("armed") or ()))
+        count = len(state["armed"])
+        return f"ok armed={count}" if count else "ok waiting"
     return "ok"
 
 
@@ -155,13 +159,8 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
                 "Marker activity is required for step-based Trace and metrics and was enabled automatically."
             )
         state["stop_reply"] = doc.get("stop_reply") or state.get("stop_reply")
-        # 只投递给下发那一刻仍活跃的客户端，新一轮训练需重新 collect start
         state["armed"] = _active_clients(state)
-        if not state["armed"]:
-            logging.warning(
-                "no training process has registered yet; run 'msmonitor collect start' "
-                "again after training processes register"
-            )
+        state["early_start"] = not state["armed"]
     else:
         # stop：沿用 start 时下发的 stop_reply，保证 rank 收到的是完整停止配置；
         # 停止配置对任何客户端都下发，晚到的 rank 也能停。没有 stop_reply 时必须
@@ -180,7 +179,7 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
 def _pending_reply(state: Dict[str, Optional[object]], src: str) -> Tuple[str, Optional[Set[str]]]:
     """该客户端本次轮询的应答；文本为空表示不回，集合为 None 表示不标记去重。
 
-    采集启用时只投递给 ``armed`` 内的客户端，新客户端拿空串直到再次 collect start。
+    采集启用时只投递给本轮训练的客户端。
     """
     if state.get("enabled") and src not in state.get("armed", set()):
         return "", None
@@ -263,16 +262,13 @@ def main() -> int:
                 )
                 continue
 
-            if msg_type == MSG_CTXT:
-                pid = _parse_client_pid(msg_type, payload)
-                logging.info("Training registered (src=%s, pid=%s)", src, pid)
-                _observe_client(state, src, pid)
+            # 只有注册和配置轮询可以加入本轮采集，状态上报只刷新已知客户端。
+            if msg_type not in (MSG_CTXT, MSG_REQ) and src not in state["known"]:
                 continue
-
-            # 只登记训练侧客户端；ctrl 的 src 是 msmonitorctl<pid>，不参与注册快照
-            _observe_client(state, src, _parse_client_pid(msg_type, payload))
-            # Deliver start/stop before a metadata request. 采集启用后只投递给 armed
-            # 内的客户端，stop 配置仍覆盖晚加入者；同一客户端每版配置只回一次
+            pid = _parse_client_pid(msg_type, payload)
+            _observe_client(state, src, pid)
+            if msg_type == MSG_CTXT:
+                logging.info("Training registered (src=%s, pid=%s)", src, pid)
             if msg_type == MSG_REQ:
                 reply, delivered = _pending_reply(state, src)
                 if ipc.serve_reply(src, msg_type, reply) and delivered is not None:
