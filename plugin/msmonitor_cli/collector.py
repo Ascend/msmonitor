@@ -12,19 +12,17 @@
 
 在 ``$HOME/dynolog[_<uid>].sock`` 上应答训练侧 PTA 监控进程：
 
-* 收到 ``ctxt`` / ``req`` / 状态上报 → 登记客户端（随机 UUID 即身份）并记录消息
-                                里的 pid；``ctxt`` 是训练注册（每训练一次，来自抢到
-                                共享内存的 rank 的监控子进程），``ctxt`` 不回包
+* 收到 ``ctxt`` / ``req``       → 按 UUID 登记客户端。注册不回包，状态上报只刷新已知客户端
 * 收到 ``req``                → 回内存里的 KEY=VALUE 文本，同一客户端只回一次；
                                 尚未下发配置或不在本次下发范围内时回空串
 * 收到 ``ctrl``               → 由 ``msmonitor collect start/stop`` 直连本 socket 下发，
                                 更新内存配置并回 ack
 
-客户端存活以消息里的 pid 为准（``/proc/<pid>`` 是否存在），在新客户端加入时
-排除已退出的进程；pid 无法判定（解析不出 pid、非 Linux）时退回 TTL：超过
-``KNOWN_CLIENT_TTL_S`` 没有消息才视为已退出。
+按 PID 和进程启动时间识别客户端。无法确认进程身份时，按最近消息时间和
+``KNOWN_CLIENT_TTL_S`` 判断是否过期。
 
 配置只存在于本进程内存。训练前或训练过程中均可下发配置，客户端在下一次轮询时获取。
+训练前下发时，首个客户端在发送成功前退出不影响后续客户端。
 本轮仍有活跃客户端时允许迟到的客户端加入。全部退出后，新一轮训练需重新下发。
 
 ``stop`` 只切配置、不杀进程：PTA 只有收到 ``NPU_MONITOR_STOP=true`` 才会停
@@ -75,8 +73,7 @@ MSG_CTXT = "ctxt"
 #   其他 -> NpuStatus{... int32 pid ...}
 _PID_OFFSET_CTXT = 4
 _PID_OFFSET_DEFAULT = 16
-# 单个客户端条目：(最近消息的 monotonic 时间, pid)
-ClientEntry = Tuple[float, Optional[int]]
+_EXITED = -1
 
 
 def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
@@ -88,46 +85,51 @@ def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
     return pid if pid > 0 else None
 
 
-def _pid_alive(pid: Optional[int]) -> Optional[bool]:
-    """pid 是否存活；None 表示无法判定（pid 未知、无 /proc），交给 TTL 兜底。
+def _pid_start_time(pid: Optional[int]) -> Optional[int]:
+    """返回进程启动时刻。已退出返回 _EXITED，无法判定时返回 None。"""
+    if not pid:
+        return None
+    try:
+        # comm 可能包含空格和括号。最后一个 ')' 后从字段 3 开始，starttime 是字段 22。
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return _EXITED if fields[0] == b"Z" else int(fields[19])
+    except FileNotFoundError:
+        return _EXITED if os.path.isdir("/proc") else None
+    except (OSError, IndexError, ValueError):
+        return None
 
-    PID 仅用于判断本轮客户端是否仍然活跃，不能区分 PID 复用或并行作业。
-    """
-    if not pid or pid <= 0:
-        return None
-    if not os.path.isdir("/proc"):
-        return None
-    return os.path.exists("/proc/{}".format(pid))
+
+def _pid_alive(pid: Optional[int], started: Optional[int]) -> bool:
+    current = _pid_start_time(pid)
+    return current != _EXITED and (started is None or current is None or current == started)
 
 
 def _observe_client(state: Dict[str, Optional[object]], src: str, pid: Optional[int]) -> None:
-    """登记/刷新客户端；首个能解析出的 pid 保留下来，后续消息只刷新时间。
-
-    同一 src 只对应一个进程，pid 不会变；先到的消息解析不出 pid 时，等后面
-    能解析出的消息补上。
-    """
-    known = state.get("known")
-    if not isinstance(known, dict):
-        return
+    """首次获取 PID 时记录进程启动时间，常规轮询只更新时间戳。"""
+    known = state["known"]
+    _, prev_pid, started = known.get(src, (None, None, None))
+    if pid and not prev_pid:
+        started = _pid_start_time(pid)
+        if started == _EXITED:
+            return
     if state.get("enabled") and src not in known:
-        # 空集合表示等候首个客户端。已加入的客户端全部退出后，保留其身份，
-        # 避免把下一轮训练误认作迟到的客户端。常规轮询不检查其他进程。
+        # 训练前启动时，首次成功下发前允许替换已退出的客户端。
+        waiting = state["early_start"] and not state["delivered"]
         armed = state["armed"]
-        if not armed or not armed.isdisjoint(_active_clients(state)):
+        if waiting or not armed.isdisjoint(_active_clients(state)):
             armed.add(src)
-    prev_pid = known[src][1] if src in known else None
-    known[src] = (time.monotonic(), prev_pid or pid)
+    known[src] = (time.monotonic(), prev_pid or pid, started)
 
 
 def _active_clients(state: Dict[str, Optional[object]]) -> Set[str]:
-    """近期活跃过的训练客户端；顺带摘除已确认退出的条目。
-
-    进程存在与否以 ``/proc/<pid>`` 为准（即时）；pid 未知或无法判定时按 TTL
-    兜底。两者都用 monotonic 时钟，避免 NTP 跳变导致整体误判。
-    """
+    """剔除已退出、PID 被复用或超过消息时限的客户端。"""
     known = state.setdefault("known", {})
     deadline = time.monotonic() - KNOWN_CLIENT_TTL_S
-    active = {src for src, (seen, pid) in known.items() if _pid_alive(pid) is not False and seen >= deadline}
+    active = {
+        src
+        for src, (seen, pid, started) in known.items()
+        if seen >= deadline and _pid_alive(pid, started)
+    }
     for stale in known.keys() - active:
         del known[stale]
     return active
@@ -162,6 +164,7 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
             )
         state["stop_reply"] = doc.get("stop_reply") or state.get("stop_reply")
         state["armed"] = _active_clients(state)
+        state["early_start"] = not state["armed"]
     else:
         # stop：沿用 start 时下发的 stop_reply，保证 rank 收到的是完整停止配置；
         # 停止配置对任何客户端都下发，晚到的 rank 也能停。没有 stop_reply 时必须

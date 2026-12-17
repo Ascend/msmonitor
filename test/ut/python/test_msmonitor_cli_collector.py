@@ -42,8 +42,7 @@ from msmonitor_cli import commands  # noqa: E402
 
 
 def _entry(seen=None, pid=None):
-    """构造 known 里的客户端条目：(最近消息时间, pid)。"""
-    return (time.monotonic() if seen is None else seen, pid)
+    return (time.monotonic() if seen is None else seen, pid, None)
 
 
 class CollectorTest(unittest.TestCase):
@@ -80,7 +79,10 @@ class CollectorTest(unittest.TestCase):
         with self.assertNoLogs(level="WARNING"):
             self.assertTrue(collector.apply_ctrl(state, start))
         self.assertEqual(collector._ctrl_ack(start, state), "ok waiting")
-        collector._observe_client(state, "a", os.getpid())
+        # 首个客户端在配置下发成功前退出，后续客户端仍可开始采集。
+        collector._observe_client(state, "lost", os.getpid())
+        with mock.patch.object(collector, "_pid_alive", return_value=False):
+            collector._observe_client(state, "a", os.getpid())
         self.assertTrue(collector.apply_ctrl(state, {"group_request": True}))
         for src in ("a", "b"):
             collector._observe_client(state, src, os.getpid())
@@ -88,6 +90,17 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(reply, "start")
             delivered.add(src)
             self.assertEqual(collector._pending_reply(state, src)[0], state["group_reply"])
+
+    def test_reused_pid_cannot_keep_previous_run_active(self):
+        state = {"known": {}}
+        collector.apply_ctrl(state, {"enabled": True, "reply": "start"})
+        stat = b"123 (train worker) S " + b"0 " * 18
+        with mock.patch.object(Path, "read_bytes", return_value=stat + b"100") as read_stat:
+            collector._observe_client(state, "old", 123)
+            state["delivered"].add("old")
+            read_stat.return_value = stat + b"200"
+            collector._observe_client(state, "new", 123)
+        self.assertEqual(collector._pending_reply(state, "new"), ("", None))
 
     def test_late_client_can_join_active_run_but_not_inherit_a_finished_run(self):
         state = {"known": {"a": _entry(pid=os.getpid())}}
@@ -152,8 +165,8 @@ class CollectorTest(unittest.TestCase):
 
     def test_ctxt_should_register_client_pid(self):
         state = {"known": {}}
-        collector._observe_client(state, "poller", 4321)
-        self.assertEqual(state["known"]["poller"][1], 4321)
+        collector._observe_client(state, "poller", os.getpid())
+        self.assertEqual(state["known"]["poller"][1], os.getpid())
 
     @unittest.skipUnless(os.path.isdir("/proc"), "requires /proc")
     def test_dead_client_should_leave_snapshot_immediately(self):
@@ -280,8 +293,8 @@ class CollectorTest(unittest.TestCase):
         ctrl = json.dumps({"enabled": True, "reply": "start", "stop_reply": "stop"}).encode()
         req = ("req", struct.pack("<iiqi", 0, 1, 0, os.getpid()), "worker")
         messages = [
+            ("npuMonitorStatus", struct.pack("<iiiii", 0, 0, 0, 0, os.getpid()), "unregistered"),
             ("ctrl", ctrl, "msmonitorctl123"),
-            ("npuMonitorStatus", b"", "unregistered"),
             ("ctxt", struct.pack("<iiq", 0, os.getpid(), 0), "worker"),
             req,
             req,
