@@ -125,11 +125,7 @@ def _active_clients(state: Dict[str, Optional[object]]) -> Set[str]:
     """剔除已退出、PID 被复用或超过消息时限的客户端。"""
     known = state.setdefault("known", {})
     deadline = time.monotonic() - KNOWN_CLIENT_TTL_S
-    active = {
-        src
-        for src, (seen, pid, started) in known.items()
-        if seen >= deadline and _pid_alive(pid, started)
-    }
+    active = {src for src, (seen, pid, started) in known.items() if seen >= deadline and _pid_alive(pid, started)}
     for stale in known.keys() - active:
         del known[stale]
     return active
