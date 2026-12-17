@@ -23,7 +23,7 @@
      - Before starting the training or inference service, run `export MSMONITOR_USE_DAEMON=1`.
 
   3. **Residual shared memory files not cleaned up**
-     - The msMonitor underlying layer relies on the Ascend [PyTorch Dynamic Profiling](https://gitcode.com/Ascend/pytorch/blob/master/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#profiling-and-parsing-performance-data-dynamic-profile) mechanism. In a Python 3.8+ environment, a binary shared memory file named in the format `DynamicProfileNpuShm+timestamp` is generated in the `/dev/shm` directory. It is automatically cleaned up on a normal exit. If the process is forcibly terminated with `pkill -9`, the residual file causes collection exceptions within a short time (<1h). You are advised to check the `/dev/shm` directory before startup and manually delete any historical residual files.
+     - The msMonitor underlying layer relies on the Ascend [PyTorch Dynamic Profiling](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#profile-and-parse-performance-data-dynamic_profile-) mechanism. In a Python 3.8+ environment, a binary shared memory file named in the format `DynamicProfileNpuShm+timestamp` is generated in the `/dev/shm` directory. It is automatically cleaned up on a normal exit. If the process is forcibly terminated with `pkill -9`, the residual file causes collection exceptions within a short time (<1h). You are advised to check the `/dev/shm` directory before startup and manually delete any historical residual files.
 
   4. **No data collected after setting the npu-monitor filter parameter**
      - Check whether `--filter` is correct. You can first remove the `filter` parameter to verify whether full collection works properly.
@@ -53,7 +53,7 @@
 - A: `--duration` is in seconds and supports floating-point precision (for example, `--duration 0.5` means collecting for 500 ms).
   - `--duration 0` (default): Indicates unlimited collection, which must be stopped manually via `--npu-monitor-stop`.
   - `--duration N` (N > 0): Automatically stops and cleans up resources after N seconds of collection.
-  - `--duration` can be used together with `--stop`: set a longer duration at startup, and terminate early via `stop` when an anomaly is detected.
+  - `--duration` can be used together with `--npu-monitor-stop`: set a longer duration at startup, and terminate early via `stop` when an anomaly is detected.
   - `duration` is not coupled with `filter` and can be used in combination, for example, `--duration 60 --filter "Kernel:Attention"`.
 
 - **Q: How do I restart collection after the npu-monitor `--duration` expires?**
@@ -177,7 +177,7 @@ It is recommended to write the cleanup command into the startup script before la
      pip install mindstudio_monitor-{mindstudio_version}-cp{python_version}-cp{python_version}-linux_{arch}.whl
      ```
 
-     > `mindstudio_version` is the MindStudio version number, and `python_version` is the Python version number (e.g., cp310, cp311).
+     > `mindstudio_version` is the MindStudio version number, and `python_version` is the Python version number (e.g., 310, 311).
 
 - **Q: What are the runtime dependencies of the mindstudio_monitor .whl?**
 - A: The runtime dependencies of the `mindstudio_monitor` .whl package are as follows:

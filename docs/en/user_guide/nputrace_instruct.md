@@ -106,4 +106,4 @@ dyno --certs-dir <CERT_DIR> nputrace [options]
 
 ## Output Result File Description
 
-The data format persisted by nputrace and the deliverables include PyTorch and MindSpore framework data. For details, see the [Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/master/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#output-result-files-description) of the Ascend PyTorch tuning tool.
+The data format persisted by nputrace and the deliverables include PyTorch and MindSpore framework data. For details, see the [Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#output-result-files-description) of the Ascend PyTorch tuning tool.
