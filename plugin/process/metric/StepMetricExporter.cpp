@@ -11,8 +11,6 @@
  */
 #include "StepMetricExporter.h"
 
-#include <glog/logging.h>
-
 #include <stdexcept>
 #include <utility>
 
@@ -76,33 +74,18 @@ StepSummary BuildStepSummary(StepMetricData step, const MetricOptions &options)
     summary.complete = step.completion != StepCompletion::Stopped;
     summary.valid = summary.complete;
     summary.ranges = std::move(step.ranges);
-    std::size_t sampleCount = 0;
+    if (!summary.complete)
+    {
+        return summary;
+    }
     for (auto &[key, samples] : step.kernels)
     {
-        if (summary.operators.size() >= options.maxGroups || samples.size() > options.maxSamplesPerGroup ||
-            samples.size() > options.maxSamplesPerStep - sampleCount)
-        {
-            LOG(WARNING) << "Process operator summary exceeds sample budget, rank: " << step.rank
-                         << ", step: " << step.boundary.stepId << ", operator: " << key.name
-                         << ", groups: " << step.kernels.size() << ", group samples: " << samples.size()
-                         << ", preceding samples: " << sampleCount;
-            summary.valid = false;
-            break;
-        }
         summary.operators.emplace(key, SummariseDurations(samples));
         summary.kernels.emplace(key, ClusterDurations(samples));
-        sampleCount += samples.size();
         if (options.includeOperatorSamples)
         {
             summary.operatorSamples.emplace(key, std::move(samples));
         }
-    }
-    // Never publish a truncated distribution as a valid step summary.
-    if (!summary.valid)
-    {
-        summary.operators.clear();
-        summary.kernels.clear();
-        summary.operatorSamples.clear();
     }
     return summary;
 }
@@ -197,10 +180,9 @@ void AddOperators(Json &row, const StepSummary &summary)
 StepMetricExporter::StepMetricExporter(MetricOptions options, StepMetricSink stepSink, StepSummarySink summarySink)
     : options_(std::move(options)), stepSink_(std::move(stepSink)), summarySink_(std::move(summarySink))
 {
-    if (!options_.maxGroups || !options_.maxSamplesPerGroup || !options_.maxSamplesPerStep || !stepSink_ ||
-        !summarySink_)
+    if (!stepSink_ || !summarySink_)
     {
-        throw std::invalid_argument("invalid metric options or sinks");
+        throw std::invalid_argument("missing metric sink");
     }
 }
 

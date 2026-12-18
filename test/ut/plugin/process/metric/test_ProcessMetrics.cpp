@@ -222,33 +222,83 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
     EXPECT_EQ(row.at("ranges").at(0).at("name"), "load");
 }
 
-TEST(ProcessMetrics, InvalidatesIncompleteAndOverBudgetSummaries)
+TEST(ProcessMetrics, ExportsAllKernelAndCommunicationGroupsBeyond256)
+{
+    StepDataOutput step;
+    step.rank = 0;
+    step.boundary = {1, 100, 200};
+    step.completion = StepCompletion::QuietBatch;
+    for (unsigned stream = 0; stream < 256; ++stream)
+    {
+        step.ownedEvents.push_back(std::make_shared<StepEvent>(
+            StepEvent{110, 120, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", stream}}}));
+    }
+    step.ownedEvents.push_back(std::make_shared<StepEvent>(
+        StepEvent{130, 140, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 256}}}));
+    step.events = step.ownedEvents;
+    nlohmann::json row;
+    LocalMetricExporter exporter(
+        "job", 1, [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
+        { row = nlohmann::json::parse(line); });
+    exporter.ExportStep(step);
+    EXPECT_TRUE(row.at("valid").get<bool>());
+    EXPECT_EQ(row.at("kernels").size(), 256U);
+    EXPECT_EQ(row.at("communications").at(0).at("name"), "AllReduce");
+}
+
+TEST(ProcessMetrics, PreservesExactStatisticsForLargeGroupsAndSteps)
+{
+    StepDataOutput step;
+    step.rank = 0;
+    step.boundary = {1, 100, 200};
+    step.completion = StepCompletion::QuietBatch;
+    step.analysis = std::make_shared<StepAnalysis>();
+    // Four groups of 65,537 calls also cross the former per-step limit of 262,144.
+    for (unsigned stream = 0; stream < 4; ++stream)
+    {
+        for (const auto end : {130U, 120U})
+        {
+            const auto event = std::make_shared<StepEvent>(
+                StepEvent{110, end, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", stream}}});
+            step.ownedEvents.insert(step.ownedEvents.end(), end == 120 ? 32769 : 32768, event);
+        }
+    }
+    StepSummary summary;
+    StepMetricExporter exporter(
+        {}, [](const StepMetricData &) {}, [&](StepSummary value) { summary = std::move(value); });
+    exporter.ExportStep(step);
+    ASSERT_TRUE(summary.valid);
+    ASSERT_EQ(summary.operators.size(), 4U);
+    for (const auto &[key, stats] : summary.operators)
+    {
+        EXPECT_EQ(stats.count, 65537U);
+        EXPECT_DOUBLE_EQ(stats.p50, 10e-9);
+        EXPECT_DOUBLE_EQ(stats.p99, 20e-9);
+        const auto &clusters = summary.kernels.at(key);
+        ASSERT_EQ(clusters.size(), 2U);
+        EXPECT_EQ(clusters.front().count, 32769U);
+        EXPECT_EQ(clusters.back().count, 32768U);
+    }
+}
+
+TEST(ProcessMetrics, InvalidatesIncompleteSummaries)
 {
     StepDataOutput step;
     step.rank = 0;
     step.boundary = {1, 100, 200};
     const auto event = std::make_shared<StepEvent>(
         StepEvent{110, 120, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", 0}}});
-    step.events = step.ownedEvents = {event, event};
+    step.events = step.ownedEvents = {event};
 
     StepSummary summary;
-    MetricOptions options;
-    options.maxSamplesPerGroup = 1;
     StepMetricExporter exporter(
-        options, [](const StepMetricData &) {}, [&](StepSummary value) { summary = std::move(value); });
-    step.completion = StepCompletion::QuietBatch;
-    exporter.ExportStep(step);
-    EXPECT_TRUE(summary.complete);
-    EXPECT_FALSE(summary.valid);
-    EXPECT_TRUE(summary.operators.empty());
-    EXPECT_TRUE(summary.kernels.empty());
-
-    step.ownedEvents.pop_back();
+        {}, [](const StepMetricData &) {}, [&](StepSummary value) { summary = std::move(value); });
     step.completion = StepCompletion::Stopped;
     exporter.ExportStep(step);
     EXPECT_FALSE(summary.complete);
     EXPECT_FALSE(summary.valid);
     EXPECT_TRUE(summary.operators.empty());
+    EXPECT_TRUE(summary.kernels.empty());
 }
 }  // namespace
 }  // namespace msmonitor::process

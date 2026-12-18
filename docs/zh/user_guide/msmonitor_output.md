@@ -364,7 +364,7 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 | 字段 | 含义 |
 | --- | --- |
 | `start_ns`、`end_ns`、`duration_seconds` | Step 起止时间戳（纳秒）和耗时（秒）。 |
-| `complete`、`valid` | Step 是否完整、算子统计是否有效。Step 不完整或样本超出统计上限时，`valid` 为 `false`，两个算子数组均为空。 |
+| `complete`、`valid` | Step 是否完整、算子统计是否有效。完整的 Step 统计全部算子分组和样本。Step 不完整时，`valid` 为 `false`，两个算子数组均为空。 |
 | `activity_ratios` | 各设备在本 Step 内的活动时长占比，取值范围为 0～1。 |
 | `ranges` | 自定义打点的来源、名称、调用次数和耗时。 |
 | `kernels` | 计算算子，按设备、流、算子类型（`type`）和名称统计。 |
