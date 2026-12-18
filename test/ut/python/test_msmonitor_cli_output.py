@@ -133,13 +133,26 @@ class StartOutputTest(unittest.TestCase):
                 ensure_processor.assert_not_called()
                 follow_mock.assert_not_called()
 
+    def test_start_displays_actual_job_paths_only_for_enabled_local_targets(self):
+        _, _, result, _, _ = self._start(monitor_target=None)
+        rows = dict(result.call_args.args[0])
+        job = Path(os.path.realpath(tempfile.gettempdir())) / "job-1"
+        self.assertEqual(rows["Metric Dir"], str(job / "metric"))
+        self.assertEqual(rows["Trace Dir"], str(job / "trace"))
+        self.assertNotIn("Center Url", rows)
+        _, _, result, _, _ = self._start(monitor_target="trace")
+        self.assertNotIn("Metric Dir", dict(result.call_args.args[0]))
+
     def test_start_should_only_show_token_file(self):
         for token_file in ("/run/secrets/token", None):
             with self.subTest(token_file=token_file):
-                _, _, print_result, _, _ = self._start(token_file=token_file)
+                _, _, print_result, _, _ = self._start(
+                    monitor_target="metric", remote_write_url="https://c/w", token_file=token_file
+                )
                 rows = dict(print_result.call_args.args[0])
                 self.assertEqual(rows["Token File"], token_file or "-")
                 self.assertNotIn("Token", rows)
+                self.assertNotIn("Metric Dir", rows)
 
     def test_start_should_report_processor_failure_after_the_table_when_processor_exits(self):
         out, err = io.StringIO(), io.StringIO()

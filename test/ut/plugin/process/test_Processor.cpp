@@ -252,6 +252,7 @@ TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
 
 TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
 {
+    options.recursiveInput = false;
     const auto appendStep = [&](int id)
     {
         for (const auto *side : {"Host", "Device"})
@@ -289,12 +290,12 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
         }
     };
 
-    processor.RequestTraceFlush();
+    processor.RequestOutputFlush();
     auto worker = std::async(std::launch::async, [&] { processor.Run(); });
     EXPECT_NO_THROW({
         EXPECT_TRUE(waitForTrace("step_38_39"));
         appendStep(40);
-        processor.RequestTraceFlush();
+        processor.RequestOutputFlush();
         EXPECT_TRUE(waitForTrace("step_40"));
     });
     processor.RequestStop();
@@ -337,6 +338,23 @@ TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
     const KernelKey add{0, 2, "Kernel", "Add", "Kernel"};
     EXPECT_EQ(summary.operators.at(add).count, 1U);
     EXPECT_EQ(summary.kernels.at(add).size(), 1U);
+
+    std::string record;
+    std::int64_t flushedRank = -1;
+    LocalMetricExporter local("job", 10,
+                              [&](std::int64_t rank, std::uint64_t, std::uint64_t, const std::string &batch)
+                              {
+                                  record = batch;
+                                  flushedRank = rank;
+                              });
+    local.ExportStep(*steps.front());
+    EXPECT_TRUE(record.empty());
+    local.Flush(steps.front()->rank);
+    EXPECT_EQ(flushedRank, steps.front()->rank);
+    const auto row = nlohmann::json::parse(record);
+    EXPECT_EQ(row.at("step"), 7U);
+    EXPECT_EQ(row.at("kernels").at(0).at("name"), "Add");
+    EXPECT_EQ(row.at("communications").at(0).at("name"), "AllReduce");
 
     stepAnalyser.Finish(false, emit);
     ASSERT_EQ(steps.size(), 2U);

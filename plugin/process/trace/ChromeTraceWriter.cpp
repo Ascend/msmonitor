@@ -11,7 +11,6 @@
  */
 #include <algorithm>
 #include <array>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <unordered_set>
@@ -41,12 +40,9 @@ enum class TrackGroup
 };
 }  // namespace
 
-void WriteChromeTrace(const std::vector<StepDataPtr> &steps, const std::filesystem::path &file,
+void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &output,
                       const std::map<std::string, std::string> &groupNames)
 {
-    std::ofstream output;
-    output.exceptions(std::ios::failbit | std::ios::badbit);
-    output.open(file, std::ios::binary);
     output << "{\"traceEvents\":[";
     bool first = true;
     const auto emit = [&](const nlohmann::json &event, const nlohmann::json *args = nullptr)
@@ -236,6 +232,5 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, const std::filesyst
         traceMetadata.update(metadata.front());
     }
     output << "],\"displayTimeUnit\":\"ms\",\"metadata\":" << traceMetadata << '}';
-    output.close();
 }
 }  // namespace msmonitor::process

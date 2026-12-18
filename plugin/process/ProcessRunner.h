@@ -14,9 +14,10 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <string>
 
-#include "ProcessConstants.h"
+#include "ProcessTypes.h"
 
 namespace msmonitor::process_runner
 {
@@ -31,8 +32,13 @@ struct RunnerConfig
     std::filesystem::path traceDir;
     std::string jobId;
     // trace 产物切分：每个 trace 文件包含的 step 数、保留的 trace 文件数。
-    int traceStepsPerFile{5};
+    int traceStepsPerFile{10};
     int traceKeepFiles{100};
+    // Reserve this run's output directories. False disables Trace for this worker only.
+    std::function<bool(std::int64_t)> prepareOutput;
+    int metricStepsPerFile{10};
+    process::TraceSink writeTrace;
+    process::MetricSink writeMetric;
     std::string remoteWriteUrl;
     std::string tokenFile;
     std::string token;  // Loaded once from tokenFile for metrics and heartbeats.
@@ -43,12 +49,14 @@ struct RunnerConfig
     std::size_t queueCapacity{process::ProcessConstants::QueueCapacity};
     std::chrono::milliseconds scanInterval{ScanInterval};
     std::chrono::milliseconds jsonlDumpInterval{std::chrono::seconds{30}};
+
+    bool ReportsMetrics() const { return enableMetric && !writeMetric; }
 };
 
 // 非阻塞：起 supervisor 线程后立即返回；重复调用返回 false。
 bool Start(const RunnerConfig &config);
 bool PollGroupRequest();
-void RequestTraceFlush();
+void RequestOutputFlush();
 
 // 置停止位，等待 supervisor 与各 rank 线程退出；可重复调用。
 void Stop();

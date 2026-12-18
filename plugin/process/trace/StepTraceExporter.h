@@ -32,6 +32,7 @@ struct TraceOptions
     TraceFormat format{TraceFormat::ChromeTrace};
     std::size_t keepFiles{0};
     std::size_t stepsPerFile{1};
+    TraceSink writeTrace;
 };
 
 // One instance per rank's trace worker. Files are closed before publication.

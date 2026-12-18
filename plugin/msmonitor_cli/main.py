@@ -92,6 +92,12 @@ def _job_id(value: str) -> str:
     return _bounded_text(value)
 
 
+def _export_dir(value: str) -> str:
+    if not value.strip() or "\n" in value or "\r" in value:
+        raise argparse.ArgumentTypeError("expected a non-empty directory without line breaks")
+    return _bounded_text(value)
+
+
 class _VersionAction(argparse.Action):
     """Print the MindStudio banner and build info, then exit."""
 
@@ -268,6 +274,14 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
     )
     _add_option(
         parser,
+        "--trace-dir",
+        type=_export_dir,
+        metavar="<DIR>",
+        help="trace output directory",
+        default_text="<output-dir>/<job-id>/trace",
+    )
+    _add_option(
+        parser,
         "--trace-steps-per-file",
         type=_int32,
         default=None,
@@ -281,8 +295,32 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         type=_int32,
         default=None,
         metavar="<COUNT>",
-        help="trace files to keep; the data processing component removes the oldest ones",
+        help="trace files to keep per rank; 0 disables automatic removal",
         default_text=str(_DEFAULTS.trace_keep_files),
+    )
+    _add_option(
+        parser,
+        "--metric-dir",
+        type=_export_dir,
+        metavar="<DIR>",
+        help="local JSONL metric output directory, incompatible with --remote-write-url",
+        default_text="<output-dir>/<job-id>/metric",
+    )
+    _add_option(
+        parser,
+        "--metric-step-per-file",
+        type=_int32,
+        metavar="<STEPS>",
+        help="maximum steps per local metric file for each rank",
+        default_text=str(_DEFAULTS.metric_step_per_file),
+    )
+    _add_option(
+        parser,
+        "--compress",
+        choices=("on", "off"),
+        metavar="<on|off>",
+        help="gzip Trace files only",
+        default_text=_DEFAULTS.compress,
     )
     _add_option(
         parser,
@@ -290,7 +328,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         type=_bounded_text,
         metavar="<URL>",
-        help="center address for dedicated or shared enrollment, or full HTTP(S) Remote Write URL",
+        help="send metrics to a dedicated or shared center address or full HTTP(S) Remote Write URL",
     )
     _add_option(
         parser,
@@ -314,8 +352,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         type=_bounded_text,
         default=None,
         metavar="<TARGET>[,<TARGET>...]",
-        help="output targets, comma separated: trace writes files to --output-dir, "
-        "metric reports to the data center; selecting metric requires the center options",
+        help="comma-separated targets (trace, metric). Metrics are local unless --remote-write-url is set",
         default_text=",".join(_DEFAULTS.monitor_target),
     )
 
@@ -353,7 +390,8 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
 
 _OUTPUT_FILES = (
     "<output-dir>/<job-id>/jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl  collected events per rank",
-    "<output-dir>/<job-id>/trace/  per-step traces when enabled",
+    "<output-dir>/<job-id>/trace/  local traces by step range and rank",
+    "<output-dir>/<job-id>/metric/  local JSONL metrics by step range and rank",
 )
 
 
@@ -405,11 +443,15 @@ def build_parser() -> argparse.ArgumentParser:
                 "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace --follow",
             ),
             (
+                "Write trace and metrics locally",
+                "msmonitor start --output-dir /data/msmonitor --job-id job-42",
+            ),
+            (
                 "Start with a Remote Write URL and the shared enrollment directory",
                 "msmonitor start --output-dir /data/msmonitor --job-id job-42 --remote-write-url https://center.example:8443",
             ),
             (
-                "Start and report trace and metrics to the data center",
+                "Write trace locally and report metrics to the data center",
                 "msmonitor start --output-dir /data/msmonitor --job-id job-42 --monitor-target trace,metric "
                 "--remote-write-url https://center/api/write "
                 "--token-file /etc/msmonitor/token --ca-file /etc/msmonitor/ca.pem",

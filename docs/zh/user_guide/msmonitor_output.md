@@ -8,24 +8,25 @@ msMonitor 将各训练进程（Rank）的事件写入本地 JSONL 文件，默�
 
 <p align="center"><em>图 1　训练节点的本地文件与监控中心的指标看板</em>　<a href="../../en/figures/msmonitor_output_flow.png">英文译图</a></p>
 
-- **[逐步指标（Metric）](#3-指标看板metric)**　由远端 VictoriaMetrics 存储。在 Grafana 中对比各 Step 和 Rank 的耗时。
+- **[逐步指标（Metric）](#5-本地指标文件)**　默认保存为本地 JSONL 文件。指定 `--remote-write-url` 后，指标改为上报到 VictoriaMetrics，可在 [Grafana 看板](#3-指标看板metric)中对比各 Step 和 Rank 的耗时。
 
-- **[事件时间线（Trace）](#4-事件时间线trace)**　保存在训练节点。用 MindStudio Insight 打开导出的 Trace 文件，查看单次调用。
+- **[事件时间线（Trace）](#4-事件时间线trace)**　每个全局 Rank 独立保存。按步号范围找到对应文件，解压后用 MindStudio Insight 查看单次调用。
 
 <details>
 <summary>输出路径与启动选项</summary>
 
-JSONL 和 Trace 均保存在训练节点的作业目录 `<output-dir>/<job-id>` 下。
+默认情况下，原始 JSONL、Metric 和 Trace 均保存在作业目录 `<output-dir>/<job-id>` 下。
 
 ```text
 <output-dir>/<job-id>/
 ├── jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl
-└── trace/
+├── metric/step_1_10/rank_<rank>/metric.jsonl
+└── trace/step_1_10/rank_<rank>/trace.json.gz
 ```
 
 执行 `msmonitor start` 时，可通过 `--monitor-target` 选择输出。
 
-- `--monitor-target metric` 仅上报指标，处理进程仍从本地 JSONL 读取事件。
+- `--monitor-target metric` 仅生成指标，处理进程仍从原始 JSONL 读取事件。
 
 - `--monitor-target trace` 仅在训练节点导出时间线，无需部署监控中心。
 
@@ -273,26 +274,29 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 
 ### 4.1 文件组织与查看方式
 
-在目标 Rank 所在的训练节点上，按作业、步号范围和 Rank 查找 Trace 文件。文件名与 JSONL 同源：`msmonitor_trace_<pid>_<timestamp>_<rank>.json`，`pid` 为采集进程进程号，`timestamp` 为导出时刻。
+按作业、步号范围和全局 Rank 查找 Trace。例如，查看作业 `job_1` 中 Rank 0 的 Step 3 时，先找到包含该步的 `step_1_10` 目录，再进入 `rank_0` 目录。
 
-例如，查看作业 `job-1` 中 Rank 0 的 Step 3 时，可打开以下文件。
+| 压缩选项 | 默认路径 | 查看方式 |
+| --- | --- | --- |
+| `--compress on`（默认） | `<output-dir>/job_1/trace/step_1_10/rank_0/trace.json.gz` | 解压后打开 `trace.json`。 |
+| `--compress off` | `<output-dir>/job_1/trace/step_1_10/rank_0/trace.json` | 直接打开 `trace.json`。 |
 
-```text
-<output-dir>/job-1/trace/step_1_5/msmonitor_trace_<pid>_<timestamp>_0.json
-```
+指定 `--trace-dir` 后，上表中的压缩文件写入 `<trace-dir>/job_1/step_1_10/rank_0/trace.json.gz`。可用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 Chrome Trace JSON。可见的事件和泳道取决于[采集配置](msmonitor_instruct.md#下发采集配置)和实际采集到的数据。
 
-用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 Trace 文件。文件采用 Chrome Trace JSON 格式。
+**重复运行**　processor 在 Trace 和本地 Metric 各自的作业目录下通过 `.runs/` 预留 Rank 目录名。如果 `rank_0` 已被使用，后续运行会依次尝试 `rank_0_run_1`、`rank_0_run_2` 等名称，保留历史数据。同一 Rank 的训练进程 PID 变更时也会重新分配目录名。本次运行中，该 Rank 在各个 Step 目录下使用相同的目录名。
 
 <details>
 <summary>Trace 分文件与保留规则</summary>
 
-默认每份 Trace 最多包含 5 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，文件格式不变。
+每个 Rank 独立写出 Trace，无需等待其他 Rank。默认每份最多包含 10 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，如 `step_1/rank_0/trace.json.gz` 或 `step_1/rank_0/trace.json`。
 
-`--trace-keep-files` 默认为 `100`。本次运行中，每个 Rank 的 worker 写出新文件后，若文件数超过上限，就删除最早写出的文件。设为 `0` 时不自动清理。
+processor 先在目标目录中写入临时文件，默认使用 gzip 级别 1 压缩。写完后通过硬链接发布最终文件，避免读到未写完的 Trace。请确保 Trace 所在的文件系统支持硬链接。
+
+`--trace-keep-files` 默认让每个 Rank 保留本次运行最近写入的 100 份 Trace。设为 `0` 时不自动清理。
 
 保留份数相同时，按单步分文件会缩短可回溯的步数范围。本地 Trace 清理后，Grafana 中仍可能查到对应的历史指标。
 
-执行 `msmonitor collect stop` 时，处理进程会收到写出剩余 Step 的请求。
+执行 `msmonitor collect stop` 后，processor 异步确认 Step 结束并写出剩余数据。命令返回时，最后几步可能仍在处理。复制或上传前，请检查对应 Rank 的目标文件。
 
 </details>
 
@@ -336,3 +340,42 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 当前 `msmonitor start` 仅导出 Chrome Trace JSON，暂不支持直接导出 MindStudio DB。
 
 已有 `.db` 文件时，请用 [MindStudio Insight](https://www.hiascend.com/doc_center/source/en/mindstudio/830/GUI_baseddevelopmenttool/MindStudioInsight/Insight_userguide_0032.html) 导入并查看时间线。
+
+## 5. 本地指标文件
+
+默认将指标保存到 `<output-dir>/<job-id>/metric`。指定 `--metric-dir` 后，保存到 `<metric-dir>/<job-id>`。指定 `--remote-write-url` 时只上报指标，不生成本地指标文件。
+
+每个全局 Rank 独立在内存中缓存指标，每个 Step 对应一行 JSONL。达到 `--metric-step-per-file` 指定的步数或停止采集时，一次写出整批记录。文件写完后才可通过最终路径读取。设为 `1` 可在每步结束后读取该步的文件。指标始终不压缩，`--compress` 仅控制 Trace。
+
+目录名取实际首尾步号，只有一步时写作 `step_1`。以作业 `job_1` 的 Rank 0 按默认配置每 10 步一份、采集 23 步后停止为例。
+
+| Step 范围 | 指标文件路径 |
+| --- | --- |
+| 1～10 | `<output-dir>/job_1/metric/step_1_10/rank_0/metric.jsonl` |
+| 11～20 | `<output-dir>/job_1/metric/step_11_20/rank_0/metric.jsonl` |
+| 21～23 | `<output-dir>/job_1/metric/step_21_23/rank_0/metric.jsonl` |
+
+本地指标沿用 Trace 的[Rank 目录命名和重启规则](#41-文件组织与查看方式)，所在的文件系统需支持硬链接。
+
+本轮采集结束后，请确认最后一份指标文件已写出。
+
+| 字段 | 含义 |
+| --- | --- |
+| `start_ns`、`end_ns`、`duration_seconds` | Step 起止时间戳（纳秒）和耗时（秒）。 |
+| `complete`、`valid` | Step 是否完整、算子统计是否有效。Step 不完整或样本超出统计上限时，`valid` 为 `false`，两个算子数组均为空。 |
+| `activity_ratios` | 各设备在本 Step 内的活动时长占比，取值范围为 0～1。 |
+| `ranges` | 自定义打点的来源、名称、调用次数和耗时。 |
+| `kernels` | 计算算子，按设备、流、算子类型（`type`）和名称统计。 |
+| `communications` | 通信算子，按设备、流、通信域（`comm_group`）和名称统计。 |
+| `groups` | 当前 Rank 所属的通信域编号与框架通信域名称的映射。获取后每个 Step 都写入最新已知映射，之前的行不回填。 |
+| `groups_timestamp_ms` | 上述映射最近一次变更时的采集时间（毫秒）。缺少采集时间时用 processor 观察到该映射的时间。尚未获取映射时，两个字段均省略。 |
+
+两类算子均记录调用次数、耗时统计和 KDE 分簇结果（`clusters`）。跨步调用只在开始的 Step 计一次，各步的活动占比只计算与该步重叠的区间。
+
+**活动占比** 按设备分别统计。仅凭该步的数据，无法区分某类事件未启用采集或该步没有此类调用。缺失的占比字段不能按 0 处理。
+
+| 同一设备在本步内观测到的事件 | `activity_ratios` 中的占比字段 |
+| --- | --- |
+| 仅计算或仅通信 | 只写入 `kernel` 或 `communication`。 |
+| 计算和通信 | 写入上述两项，以及重叠（`overlap`）、未掩盖通信（`uncovered_communication`）和空闲（`observed_free`）占比。两类事件未重叠时，`overlap` 为 0。 |
+| 无计算和通信 | 省略该设备。所有设备都未观测到这两类事件时，`activity_ratios` 为空数组，仍保留 Step 和自定义打点。 |

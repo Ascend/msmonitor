@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -35,6 +36,12 @@ struct GroupSnapshot
     std::map<std::string, std::string> names;  // HCCL commName -> framework group name for this rank.
     std::int64_t timestampMs{0};
 };
+
+// Both local exporters call their sink once per complete file.
+using MetricSink = std::function<void(std::int64_t rank, std::uint64_t first, std::uint64_t last,
+                                      const std::string &jsonl)>;
+using RenderTrace = std::function<void(std::ostream &)>;
+using TraceSink = std::function<void(std::int64_t rank, std::uint64_t first, std::uint64_t last, RenderTrace render)>;
 
 struct Options
 {

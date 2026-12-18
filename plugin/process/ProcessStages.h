@@ -36,6 +36,7 @@ class MetricExporter
 {
    public:
     virtual ~MetricExporter() = default;
+    virtual void Flush(std::int64_t) {}
     virtual void ExportGroups(std::int64_t, const GroupSnapshot &) {}
     virtual void ExportStep(const StepDataOutput &step) = 0;
 };

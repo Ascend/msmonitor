@@ -44,9 +44,10 @@ from .config import (
     PROCESSOR_PID_FILE,
     READY_FILE,
     SOCKET_FILE,
-    TRACE_FLUSH_FILE,
+    OUTPUT_FLUSH_FILE,
     ConfigError,
     MonitorConfig,
+    _host_name,
     remove_state_files,
     resolve,
     state_file,
@@ -73,21 +74,30 @@ CTRL_TIMEOUT_S = 5.0
 # --follow 模式下读日志与探活之间的轮询间隔
 FOLLOW_POLL_INTERVAL_S = 0.2
 
+# 同一份启动参数用于状态文件和子进程命令行。
+PROCESSOR_FIELDS = {
+    "output_dir": {"required": True, "help": "root directory for job outputs"},
+    "job_id": {"required": True},
+    "trace_dir": {},
+    "trace_steps_per_file": {"type": int, "help": "steps contained in each trace file"},
+    "trace_keep_files": {"type": int, "help": "trace files to keep; older files are removed"},
+    "metric_dir": {},
+    "metric_step_per_file": {"type": int},
+    "compress": {"choices": ("on", "off")},
+    "remote_write_url": {},
+    "token_file": {},
+    "ca_file": {},
+    "monitor_target": {"help": "comma-separated output targets: trace, metric"},
+}
+
 
 def _cli_values(args) -> Dict[str, Any]:
     # stop 不带任何参数，其余参数用默认值兜底
     return {
-        "job_id": getattr(args, "job_id", None),
-        "output_dir": getattr(args, "output_dir", None),
+        **{key: getattr(args, key, None) for key in PROCESSOR_FIELDS},
         "activity_kind": getattr(args, "mspti_activity_kind", None),
         "json_rotate_log_lines": getattr(args, "json_rotate_log_lines", None),
         "json_rotate_log_files": getattr(args, "json_rotate_log_files", None),
-        "trace_steps_per_file": getattr(args, "trace_steps_per_file", None),
-        "trace_keep_files": getattr(args, "trace_keep_files", None),
-        "remote_write_url": getattr(args, "remote_write_url", None),
-        "token_file": getattr(args, "token_file", None),
-        "ca_file": getattr(args, "ca_file", None),
-        "monitor_target": getattr(args, "monitor_target", None),
     }
 
 
@@ -180,21 +190,17 @@ def _running_pid(cfg: MonitorConfig) -> Optional[int]:
     return None
 
 
-def _write_started_config(cfg: MonitorConfig) -> None:
-    """把 ``start`` 时的进程级参数落盘，供 ``collect start`` 复用。
+def _processor_options(cfg: MonitorConfig) -> dict[str, Any]:
+    options = {key: getattr(cfg, key) for key in PROCESSOR_FIELDS}
+    if "metric" not in cfg.local_targets:
+        options.pop("metric_step_per_file")
+    options["monitor_target"] = ",".join(cfg.monitor_target)
+    return options
 
-    保存 output_dir / job_id、trace 切分参数、产物去向与数据中心参数；采集参数每次由 collect 自己给。
-    """
-    doc = {
-        "output_dir": cfg.output_dir,
-        "job_id": cfg.job_id,
-        "monitor_target": ",".join(cfg.monitor_target),
-        "trace_steps_per_file": cfg.trace_steps_per_file,
-        "trace_keep_files": cfg.trace_keep_files,
-        "remote_write_url": cfg.remote_write_url,
-        "token_file": cfg.token_file,
-        "ca_file": cfg.ca_file,
-    }
+
+def _write_started_config(cfg: MonitorConfig) -> None:
+    """把 ``start`` 时的进程级参数落盘，供 ``collect start`` 复用。"""
+    doc = _processor_options(cfg)
     state_file(cfg.state_dir, CONFIG_FILE).write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -298,13 +304,6 @@ def _validate(cfg: MonitorConfig) -> None:
     validate(cfg)
 
 
-def _host_name() -> str:
-    try:
-        return socket.gethostname() or "localhost"
-    except OSError:
-        return "localhost"
-
-
 def _user_name() -> str:
     getuid = getattr(os, "getuid", None)
     if getuid is None:
@@ -368,7 +367,7 @@ def _spawn_detached(argv: List[str], log_path: Path) -> subprocess.Popen:
         )
 
 
-def _ensure_dir(path: str) -> None:
+def _ensure_dir(path: str, *, writable: bool = False) -> None:
     """建目录并复用仓内安全校验（拒绝软链目录）。"""
     # 延迟导入：IPCMonitor 包访问对外 API 时才加载扩展 .so，避免纯参数解析场景强依赖
     from IPCMonitor.file_manager import FileManager
@@ -377,6 +376,8 @@ def _ensure_dir(path: str) -> None:
         FileManager.make_dir_safety(path)
     except RuntimeError as exc:
         raise ConfigError(str(exc))
+    if writable and (not os.path.isdir(path) or not os.access(path, os.W_OK | os.X_OK)):
+        raise ConfigError(f"export directory is not writable: {path}")
 
 
 def _ensure_input_dir(cfg: MonitorConfig) -> None:
@@ -429,28 +430,10 @@ def _running_processor_pid(cfg: MonitorConfig) -> Optional[int]:
 
 
 def _processor_argv(cfg: MonitorConfig) -> List[str]:
-    """将输出根目录和原始作业名传给处理进程。"""
-    argv = [
-        sys.executable,
-        "-m",
-        PROCESSOR_MODULE,
-        "--output-dir",
-        cfg.output_dir,
-        "--job-id",
-        cfg.job_id,
-        "--monitor-target",
-        ",".join(cfg.monitor_target),
-        "--trace-steps-per-file",
-        str(cfg.trace_steps_per_file),
-        "--trace-keep-files",
-        str(cfg.trace_keep_files),
-    ]
-    if cfg.remote_write_url:
-        argv += ["--remote-write-url", cfg.remote_write_url]
-    if cfg.token_file:
-        argv += ["--token-file", cfg.token_file]
-    if cfg.ca_file:
-        argv += ["--ca-file", cfg.ca_file]
+    argv = [sys.executable, "-m", PROCESSOR_MODULE]
+    for key, value in _processor_options(cfg).items():
+        if value != "":
+            argv += ["--" + key.replace("_", "-"), str(value)]
     return argv
 
 
@@ -468,7 +451,7 @@ def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) 
     log_path = _processor_log_path(cfg)
     _prune_logs(log_path.parent, "processor")
     # Discard requests left by a previous processor before publishing the new PID.
-    state_file(cfg.state_dir, TRACE_FLUSH_FILE).unlink(missing_ok=True)
+    state_file(cfg.state_dir, OUTPUT_FLUSH_FILE).unlink(missing_ok=True)
     # Keep bearer credentials out of argv and state files.
     proc = _spawn_detached(_processor_argv(cfg), log_path)
     _processor_pid_path(cfg).write_text(str(proc.pid), encoding="utf-8")
@@ -520,8 +503,8 @@ def _terminate(pid: int) -> None:
             warned = True
 
 
-def _stop_processor(cfg: MonitorConfig) -> Optional[int]:
-    """等待数据处理子进程处理完并退出，返回被回收的 pid。"""
+def _stop_processor(cfg: MonitorConfig, timeout_s: float = 30.0) -> Optional[int]:
+    """为各 Rank 的尾批压缩和写入预留时间，再回收数据处理子进程。"""
     pid = _running_processor_pid(cfg)
     if pid:
         _terminate(pid)
@@ -723,16 +706,31 @@ def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> L
 
     日志只给目录，不给具体文件：文件名带主机名、用户名和时间戳，太长会折行，也不便复制。
     """
-    return [
+    rows = [
         ("Job Id", cfg.job_id or "-"),
         ("Output Dir", cfg.output_dir),
         ("Log", str(_log_dir(cfg))),
         ("Monitor Target", ", ".join(cfg.monitor_target)),
-        ("Trace Steps/File", str(cfg.trace_steps_per_file)),
-        ("Trace Keep Files", str(cfg.trace_keep_files)),
-        ("Center Url", cfg.remote_write_url or "-"),
-        ("Token File", cfg.token_file or "-"),
-        ("Ca File", cfg.ca_file or "-"),
+    ]
+    if "trace" in cfg.monitor_target:
+        rows += [
+            ("Trace Dir", str(cfg.export_dir("trace"))),
+            ("Trace Compress", cfg.compress),
+            ("Trace Steps/File", str(cfg.trace_steps_per_file)),
+            ("Trace Keep Files", str(cfg.trace_keep_files)),
+        ]
+    if "metric" in cfg.local_targets:
+        rows += [
+            ("Metric Dir", str(cfg.export_dir("metric"))),
+            ("Metric Steps/File", str(cfg.metric_step_per_file)),
+        ]
+    elif "metric" in cfg.monitor_target:
+        rows += [
+            ("Center Url", cfg.remote_write_url or "-"),
+            ("Token File", cfg.token_file or "-"),
+            ("Ca File", cfg.ca_file or "-"),
+        ]
+    return rows + [
         ("Collector Pid", str(pid)),
         ("Processor Pid", str(processor_pid) if processor_pid else "not running"),
     ]
@@ -760,9 +758,11 @@ def cmd_start(args) -> int:
     validate_collector(cfg)
     _ensure_dir(cfg.state_dir)
     _ensure_input_dir(cfg)
-    if "trace" in cfg.monitor_target:
-        _ensure_dir(str(cfg.trace_dir))
     _ensure_dir(str(_log_dir(cfg)))
+    directories = [cfg.trace_dir, cfg.metric_dir, *(str(cfg.export_dir(target)) for target in cfg.local_targets)]
+    for directory in dict.fromkeys(directories):
+        if directory:
+            _ensure_dir(directory, writable=True)
 
     warnings: List[str] = []
     pid, collector_log = _ensure_collector(cfg)
@@ -854,9 +854,9 @@ def cmd_collect_stop(args) -> int:
 
     if _running_processor_pid(cfg):
         try:
-            state_file(cfg.state_dir, TRACE_FLUSH_FILE).touch(mode=0o600)
+            state_file(cfg.state_dir, OUTPUT_FLUSH_FILE).touch(mode=0o600)
         except OSError as exc:
-            raise ConfigError(f"stop config sent, but could not request trace flush: {exc}") from exc
+            raise ConfigError(f"stop config sent, but could not request export flush: {exc}") from exc
 
     render.print_result(
         [

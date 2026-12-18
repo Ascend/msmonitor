@@ -22,6 +22,7 @@ import math
 import os
 import re
 import signal
+import socket
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,7 +39,7 @@ JSONL_EXPORTABLE_KINDS = (
     "NodeAPI",
     "RuntimeAPI",
 )
-# 产物去向：trace 落盘到 output_dir，metric 上报数据中心
+# Trace 本地导出，Metric 可选远程上报或本地导出。
 MONITOR_TARGETS = ("trace", "metric")
 ROTATE_LINES_MIN = 100
 ROTATE_LINES_MAX = 500000
@@ -54,13 +55,20 @@ READY_FILE = ".ready"
 SOCKET_FILE = ".socket"
 CONFIG_FILE = ".config.json"
 PROCESSOR_PID_FILE = ".processor.pid"
-TRACE_FLUSH_FILE = ".trace-flush"
+OUTPUT_FLUSH_FILE = ".output-flush"
 ENROLLMENT_DIR = Path("/etc/msmonitor/enrollment")
 
 
 def state_file(state_dir: str, name: str) -> Path:
     """Return ``<state_dir>/<name>`` with ``~`` expanded."""
     return Path(os.path.expanduser(state_dir)) / name
+
+
+def _host_name(fallback: str = "localhost") -> str:
+    try:
+        return socket.gethostname() or fallback
+    except OSError:
+        return fallback
 
 
 def remove_state_files(state_dir: str, names: Sequence[str]) -> None:
@@ -126,9 +134,12 @@ class MonitorConfig:
     duration_s: float = 0.0
     json_rotate_log_lines: int = JSONL_ROTATE_LOG_LINES_DEFAULT
     json_rotate_log_files: int = JSONL_ROTATE_LOG_FILES_DEFAULT
-    # 数据处理阶段的 trace 产物切分：每个 trace 文件包含的 step 数、保留的 trace 文件数。
-    trace_steps_per_file: int = 5
+    trace_dir: str = ""
+    trace_steps_per_file: int = 10
     trace_keep_files: int = 100
+    metric_dir: str = ""
+    metric_step_per_file: int = 10
+    compress: str = "on"
 
     # 默认同时输出 trace 与 metric；只写其中一个表示只输出该项。
     monitor_target: List[str] = field(default_factory=lambda: ["trace", "metric"])
@@ -153,8 +164,13 @@ class MonitorConfig:
         return self.job_dir / "jsonl"
 
     @property
-    def trace_dir(self) -> Path:
-        return self.job_dir / "trace"
+    def local_targets(self) -> list[str]:
+        return [target for target in self.monitor_target if target != "metric" or not self.remote_write_url]
+
+    def export_dir(self, target: str) -> Path:
+        """Custom roots group files by job. Default roots group each job's outputs by target."""
+        root = getattr(self, f"{target}_dir")
+        return Path(root) / self.job_dir.name if root else self.job_dir / target
 
 
 def _apply_values(cfg: MonitorConfig, values: Dict[str, Any]) -> None:
@@ -173,6 +189,7 @@ def _apply_values(cfg: MonitorConfig, values: Dict[str, Any]) -> None:
                 "json_rotate_log_files",
                 "trace_steps_per_file",
                 "trace_keep_files",
+                "metric_step_per_file",
             ):
                 setattr(cfg, key, int(value))
             else:
@@ -185,11 +202,16 @@ def resolve(cli_values: Dict[str, Any]) -> MonitorConfig:
     """Merge built-in defaults and command line values."""
     cfg = MonitorConfig()
     _apply_values(cfg, cli_values)
+    for target in MONITOR_TARGETS:
+        if getattr(cfg, f"{target}_dir") and target not in cfg.monitor_target:
+            raise ConfigError(f"--{target}-dir requires --monitor-target to include {target}")
+    if cli_values.get("metric_step_per_file") is not None and "metric" not in cfg.local_targets:
+        raise ConfigError("--metric-step-per-file requires local metric output")
     return cfg
 
 
 def validate_output(cfg: MonitorConfig) -> None:
-    """校验并规范化进程级参数（output_dir / state_dir）。"""
+    """校验采集和导出目录，确保子进程使用绝对路径。"""
     if not cfg.output_dir:
         raise ConfigError("missing required argument: --output-dir")
 
@@ -203,6 +225,14 @@ def validate_output(cfg: MonitorConfig) -> None:
         raise ConfigError("--output-dir must not contain '=' or line breaks")
     cfg.output_dir = str(output_path)
     cfg.state_dir = str(state_path)
+    for target in cfg.local_targets:
+        key = f"{target}_dir"
+        directory = getattr(cfg, key)
+        root = Path(directory).expanduser().absolute() if directory else cfg.job_dir
+        if directory:
+            setattr(cfg, key, str(root))
+        if state_path in (root.resolve(), cfg.export_dir(target).resolve()):
+            raise ConfigError(f"--{target}-dir must not be the msmonitor state directory")
 
 
 def _require_readable_file(option: str, value: str) -> None:
@@ -221,10 +251,11 @@ def _require_readable_file(option: str, value: str) -> None:
 
 def validate_collector(cfg: MonitorConfig) -> None:
     """校验 collector 侧参数。"""
-    if "metric" in cfg.monitor_target:
-        missing = [name for name, value in (("--remote-write-url", cfg.remote_write_url),) if not value]
-        if missing:
-            raise ConfigError("--monitor-target metric requires: {}".format(", ".join(missing)))
+    if cfg.metric_dir and cfg.remote_write_url:
+        raise ConfigError("--metric-dir cannot be used with --remote-write-url")
+    if not cfg.remote_write_url and (cfg.token_file or cfg.ca_file):
+        raise ConfigError("--token-file and --ca-file require --remote-write-url")
+    if "metric" in cfg.monitor_target and cfg.remote_write_url:
         try:
             endpoint = urlsplit(cfg.remote_write_url)
             valid_endpoint = endpoint.scheme in ("https", "http") and endpoint.hostname and endpoint.username is None
@@ -248,6 +279,8 @@ def validate_collector(cfg: MonitorConfig) -> None:
         raise ConfigError("--trace-steps-per-file must not be negative")
     if cfg.trace_keep_files < 0:
         raise ConfigError("--trace-keep-files must not be negative")
+    if cfg.metric_step_per_file <= 0:
+        raise ConfigError("--metric-step-per-file must be positive")
 
 
 def _https_host_port(url: str) -> tuple[str, int]:
@@ -263,7 +296,7 @@ def _https_host_port(url: str) -> tuple[str, int]:
 
 def apply_shared_enrollment(cfg: MonitorConfig) -> None:
     """Fill the center settings for an address-only metric startup."""
-    if "metric" not in cfg.monitor_target or cfg.token_file:
+    if "metric" not in cfg.monitor_target or not cfg.remote_write_url or cfg.metric_dir or cfg.token_file:
         return
     if not ENROLLMENT_DIR.exists():
         return

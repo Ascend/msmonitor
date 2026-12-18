@@ -14,6 +14,7 @@
 #include <glog/logging.h>
 
 #include <chrono>
+#include <fstream>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -66,6 +67,14 @@ void StepTraceExporter::Flush()
     const auto firstStep = first.boundary.stepId;
     const auto lastStep = steps_.back()->boundary.stepId;
     const auto stepCount = steps_.size();
+    if (options_.writeTrace && options_.format == TraceFormat::ChromeTrace)
+    {
+        options_.writeTrace(rank, firstStep, lastStep,
+                            [steps = std::move(steps_), names = groupNames_](std::ostream &output)
+                            { WriteChromeTrace(steps, output, names); });
+        steps_.clear();
+        return;
+    }
     const auto eventCount =
         std::accumulate(steps_.begin(), steps_.end(), std::size_t{0},
                         [](std::size_t count, const StepDataPtr &step) { return count + step->events.size(); });
@@ -105,7 +114,11 @@ void StepTraceExporter::Flush()
     const auto stagedFile = staging / fileName;
     if (chrome)
     {
-        WriteChromeTrace(steps_, stagedFile, groupNames_);
+        std::ofstream stream;
+        stream.exceptions(std::ios::failbit | std::ios::badbit);
+        stream.open(stagedFile, std::ios::binary);
+        WriteChromeTrace(steps_, stream, groupNames_);
+        stream.close();
     }
     else
     {

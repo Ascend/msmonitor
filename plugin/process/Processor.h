@@ -47,7 +47,7 @@ class Processor
     void Run();
     void PublishGroups(GroupSnapshot groups);
     // Flush through the next input snapshot once its observed steps are published.
-    void RequestTraceFlush();
+    void RequestOutputFlush();
 
     // Thread-safe stop request. Normal shutdown drains published steps; stage calls must return in finite time.
     void RequestStop();

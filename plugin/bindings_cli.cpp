@@ -17,11 +17,12 @@
  */
 #include <glog/logging.h>
 #include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
 
+#include <exception>
 #include <memory>
-#include <stdexcept>
+#include <string>
 
+#include "bindings_output.h"
 #include "ipc_monitor/NpuIpcServer.h"
 #include "process/ProcessRunner.h"
 
@@ -105,8 +106,10 @@ PYBIND11_MODULE(msmonitor_cli_C, m)
             cfg.inputDir = DictString(config, "input_dir");
             cfg.traceDir = DictString(config, "trace_dir");
             cfg.jobId = DictString(config, "job_id");
+            msmonitor::bindings::ConfigureOutput(config, cfg);
             cfg.traceStepsPerFile = DictInt(config, "trace_steps_per_file", cfg.traceStepsPerFile);
-            cfg.traceKeepFiles = DictInt(config, "trace_keep_files", 100);
+            cfg.traceKeepFiles = DictInt(config, "trace_keep_files", cfg.traceKeepFiles);
+            cfg.metricStepsPerFile = DictInt(config, "metric_step_per_file", cfg.metricStepsPerFile);
             cfg.remoteWriteUrl = DictString(config, "remote_write_url");
             cfg.tokenFile = DictString(config, "token_file");
             cfg.caFile = DictString(config, "ca_file");
@@ -115,7 +118,8 @@ PYBIND11_MODULE(msmonitor_cli_C, m)
             return msmonitor::process_runner::Start(cfg);
         },
         py::arg("config"));
-    m.def("process_request_trace_flush", &msmonitor::process_runner::RequestTraceFlush);
+    m.def("process_request_output_flush", &msmonitor::process_runner::RequestOutputFlush);
     m.def("process_poll_group_request", &msmonitor::process_runner::PollGroupRequest);
-    m.def("process_stop", []() -> void { msmonitor::process_runner::Stop(); });
+    // Joining workers while holding the GIL would deadlock their last output callbacks.
+    m.def("process_stop", &msmonitor::process_runner::Stop, py::call_guard<py::gil_scoped_release>());
 }
