@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import signal
 import socket
 import struct
 import subprocess  # nosec B404
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple
@@ -71,6 +73,8 @@ METADATA_FMT = "=Q32s"
 METADATA_SIZE = struct.calcsize(METADATA_FMT)
 MAX_IPC_MESSAGE_SIZE = 4096
 CTRL_TIMEOUT_S = 5.0
+COLLECT_STOP_TIMEOUT_S = 300
+STOP_POLL_INTERVAL_S = 0.2
 # --follow 模式下读日志与探活之间的轮询间隔
 FOLLOW_POLL_INTERVAL_S = 0.2
 
@@ -226,12 +230,12 @@ def _purge_runtime_files(cfg: MonitorConfig) -> None:
     remove_state_files(cfg.state_dir, (READY_FILE, SOCKET_FILE))
 
 
-def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
+def _send_ctrl(path: Path, doc: Dict[str, Any], timeout: float = CTRL_TIMEOUT_S) -> Tuple[bool, str]:
     """直连 collector 的 UNIX socket 下发控制消息，等待 ack。
 
     帧格式与 PTA 侧一致：40 字节 Metadata + payload，type 固定为 ``ctrl``。
     返回 ``(是否成功, ack 文本)``：成功时 ack 是 collector 应答原文
-    （``"ok"``、``"ok waiting"`` 或 ``"ok armed=N"``）；失败时是失败原因，
+    （``"ok"``、``"ok waiting"``、``"ok armed=N"`` 或 ``"ok pending=N"``）；失败时是失败原因，
     用于区分 socket 不存在、连接被拒、超时等不同修复方向。
     """
     payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
@@ -246,7 +250,7 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
         # 3 + strlen(name) 注册名字，长度差 1 会导致内核按名字精确匹配失败，
         # ack 永远到不了。这里显式补一个 '\0' 对齐 C++ 的 addrlen。
         client.bind(b"\0msmonitorctl" + str(os.getpid()).encode() + b"\0")
-        client.settimeout(CTRL_TIMEOUT_S)
+        client.settimeout(timeout)
         client.sendto(frame, str(path))
         data = client.recv(METADATA_SIZE + MAX_IPC_MESSAGE_SIZE)
     except OSError as e:
@@ -258,7 +262,7 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
         return False, "ack shorter than {} bytes".format(METADATA_SIZE)
     size, _ = struct.unpack(METADATA_FMT, data[:METADATA_SIZE])
     text = data[METADATA_SIZE : METADATA_SIZE + size].decode("utf-8", "replace")
-    if text not in ("ok", "ok waiting") and not text.startswith("ok armed="):
+    if text not in ("ok", "ok waiting") and not text.startswith(("ok armed=", "ok pending=")):
         return False, "collector replied without ok"
     return True, text
 
@@ -450,8 +454,6 @@ def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) 
 
     log_path = _processor_log_path(cfg)
     _prune_logs(log_path.parent, "processor")
-    # Discard requests left by a previous processor before publishing the new PID.
-    state_file(cfg.state_dir, OUTPUT_FLUSH_FILE).unlink(missing_ok=True)
     # Keep bearer credentials out of argv and state files.
     proc = _spawn_detached(_processor_argv(cfg), log_path)
     _processor_pid_path(cfg).write_text(str(proc.pid), encoding="utf-8")
@@ -503,8 +505,8 @@ def _terminate(pid: int) -> None:
             warned = True
 
 
-def _stop_processor(cfg: MonitorConfig, timeout_s: float = 30.0) -> Optional[int]:
-    """为各 Rank 的尾批压缩和写入预留时间，再回收数据处理子进程。"""
+def _stop_processor(cfg: MonitorConfig) -> Optional[int]:
+    """等待数据处理子进程处理完并退出，返回被回收的 pid。"""
     pid = _running_processor_pid(cfg)
     if pid:
         _terminate(pid)
@@ -837,31 +839,77 @@ def cmd_collect_start(args) -> int:
     return EXIT_OK
 
 
+def _wait_for_stop(cfg, sock_path, timeout):
+    deadline = time.monotonic() + timeout
+    stop_id = secrets.token_hex(16)
+    processor_pid = _running_processor_pid(cfg)
+
+    def remaining(stage):
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ConfigError(f"collect stop timed out waiting for {stage}. Check collector and processor logs")
+        return seconds
+
+    def poll(doc):
+        ok, reply = _send_ctrl(sock_path, doc, min(CTRL_TIMEOUT_S, remaining("the collector")))
+        if not ok:
+            raise ConfigError(f"could not confirm collection stop: {reply}")
+        prefix, separator, count = reply.partition("=")
+        if prefix != "ok pending" or not separator or not count.isdecimal():
+            raise ConfigError("collector cannot confirm stop. Restart msmonitor after upgrading")
+        return int(count)
+
+    def wait(stage):
+        time.sleep(min(STOP_POLL_INTERVAL_S, remaining(stage)))
+
+    pending = poll({"enabled": False, "stop_id": stop_id})
+    while pending:
+        wait(f"{pending} training clients to stop")
+        pending = poll({"stop_status": stop_id})
+
+    if not processor_pid:
+        raise ConfigError("cannot confirm output because the processor is not running")
+    # Only request the final scan after the producers have stopped. A private directory
+    # keeps an earlier or timed-out command's acknowledgement from satisfying this one.
+    try:
+        state_dir = os.path.expanduser(cfg.state_dir)
+        with tempfile.TemporaryDirectory(prefix=f"{OUTPUT_FLUSH_FILE}.{processor_pid}.", dir=state_dir) as folder:
+            done = Path(folder) / "done"
+            while not done.exists():
+                if _running_processor_pid(cfg) != processor_pid:
+                    raise ConfigError("processor exited or restarted before output was confirmed")
+                wait("the processor to finish parsing and writing output")
+            result = done.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"could not confirm output: {exc}") from exc
+    if result != "ok":
+        raise ConfigError(f"output was not completed: {result}")
+    if poll({"stop_status": stop_id}):
+        raise ConfigError("training clients changed during export. Retry collect stop")
+
+
 def cmd_collect_stop(args) -> int:
-    """下发停止配置，collector 保持运行。"""
+    """等待本节点训练进程停止采集，processor 处理并写完尾批。"""
+    timeout = getattr(args, "timeout", COLLECT_STOP_TIMEOUT_S)
+    if timeout <= 0:
+        raise ConfigError("--timeout must be positive")
     cfg = load_config(args)
     pid = _running_pid(cfg)
     if not pid:
+        if _running_processor_pid(cfg):
+            raise ConfigError("cannot confirm output because the collector is not running")
         print("msmonitor is not running")
         return EXIT_OK
 
     sock_path = _socket_path(cfg)
     if sock_path is None:
         raise ConfigError("collector socket file not found (pid={})".format(pid))
-    ok, ack = _send_ctrl(sock_path, {"enabled": False})
-    if not ok:
-        raise ConfigError("failed to send stop config to collector (pid={}, socket={}): {}".format(pid, sock_path, ack))
-
-    if _running_processor_pid(cfg):
-        try:
-            state_file(cfg.state_dir, OUTPUT_FLUSH_FILE).touch(mode=0o600)
-        except OSError as exc:
-            raise ConfigError(f"stop config sent, but could not request export flush: {exc}") from exc
+    _wait_for_stop(cfg, sock_path, timeout)
 
     render.print_result(
         [
             ("Output Dir", _started_output_dir(cfg)),
-            ("Note", "each rank stops collecting after its next poll"),
+            ("Note", "Local processing and file exports finished"),
         ]
     )
     return EXIT_OK

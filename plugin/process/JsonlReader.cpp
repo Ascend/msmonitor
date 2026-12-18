@@ -111,10 +111,24 @@ std::optional<FileIdentity> ParseFileIdentity(const std::filesystem::path &path)
 
 ReadBatch JsonlReader::Poll(const LineConsumer &consume)
 {
-    const auto files = SnapshotFiles();
+    auto files = SnapshotFiles();
     ReadBatch batch;
-    for (const auto &snapshot : files)
+    // List all rotations before measuring any of them. Otherwise a new file can contain
+    // the collection footer while the preceding file's size still excludes its tail.
+    for (auto &snapshot : files)
     {
+        std::error_code ec;
+        snapshot.size = std::filesystem::file_size(snapshot.file, ec);
+        if (ec == std::errc::no_such_file_or_directory)
+        {
+            batch.hasPartialLine = true;
+            cursors_.erase(snapshot.file);
+            continue;
+        }
+        if (ec)
+        {
+            throw std::filesystem::filesystem_error("cannot size JSONL", snapshot.file, ec);
+        }
         auto [position, inserted] = cursors_.try_emplace(snapshot.file);
         if (inserted)
         {
@@ -171,14 +185,12 @@ std::vector<JsonlReader::FileSnapshot> JsonlReader::SnapshotFiles()
         {
             return;
         }
-        std::uintmax_t size;
         try
         {
             if (!std::filesystem::is_regular_file(entry.symlink_status()))
             {
                 return;
             }
-            size = entry.file_size();
         }
         catch (const std::filesystem::filesystem_error &error)
         {
@@ -195,7 +207,7 @@ std::vector<JsonlReader::FileSnapshot> JsonlReader::SnapshotFiles()
                                      "; set Options.processId or isolate the input directory");
         }
         processId_ = identity->processId;
-        files.push_back({entry.path(), size});
+        files.push_back({entry.path(), 0});
     };
     if (options_.recursiveInput)
     {

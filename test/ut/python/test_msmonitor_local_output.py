@@ -12,6 +12,7 @@
 
 import gzip
 import json
+import shutil
 import sys
 import tempfile
 import threading
@@ -27,9 +28,8 @@ from msmonitor_cli.output import RankOutputs  # noqa: E402
 
 class LocalOutputTest(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
 
     def outputs(self, metrics=None, traces=None, keep=2, compress=True):
         return RankOutputs(metrics, traces, keep, compress)
@@ -311,9 +311,9 @@ class LocalOutputTest(unittest.TestCase):
             directory = root / "step_1_10/rank_0"
             path = directory / ("trace.json.gz" if compress else "trace.json")
 
-            def fail(write):
+            def fail(write, target=path):
                 write(b"partial")
-                self.assertFalse(path.exists())
+                self.assertFalse(target.exists())
                 raise OSError("render failed")
 
             with self.assertRaisesRegex(OSError, "render failed"):

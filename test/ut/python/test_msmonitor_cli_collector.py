@@ -32,6 +32,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 _PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "plugin"))
@@ -301,6 +302,137 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(collector.main(), 0)
         replies = [call.args[2] for call in ipc.serve_reply.call_args_list]
         self.assertEqual(replies, ["ok waiting", "start", "start", "", "ok", "stop"])
+
+
+class CollectorStopTest(unittest.TestCase):
+    start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
+    stop = {"enabled": False, "stop_id": "a" * 32}
+    query = {"stop_status": "a" * 32}
+
+    def test_early_stop_and_new_start_reject_stale_queries(self):
+        state = {}
+        collector.apply_ctrl(state, self.start)
+        self.assertFalse(collector.apply_ctrl(state, {"stop_status": None}))
+        self.assertFalse(collector.apply_ctrl(state, {"enabled": False, "stop_id": "bad"}))
+        self.assertTrue(state["enabled"])
+        self.assertTrue(collector.apply_ctrl(state, self.stop))
+        self.assertEqual(collector._ctrl_ack(self.stop, state), "ok pending=0")
+        self.assertTrue(collector.apply_ctrl(state, self.query))
+        collector.apply_ctrl(state, self.start)
+        self.assertFalse(collector.apply_ctrl(state, self.query))
+        self.assertTrue(state["enabled"])
+        self.assertEqual(state["reply"], "start")
+
+    def test_exit_or_pid_reuse_is_detected_without_a_ttl(self):
+        collection = collector._Collection()
+        collection.pollers["worker"] = (123, 10)
+        with mock.patch.object(collector, "_pid_start_time", return_value=10) as start:
+            collection.monitor_status("worker", 123, struct.pack("<i", 1), set())
+            self.assertEqual(collection.pending(set()), 1)
+            start.return_value = None
+            self.assertEqual(collection.pending({"worker"}), 1)
+            for value in (collector._EXITED, 11):
+                start.return_value = value
+                self.assertEqual(collection.pending(set()), 0)
+
+    def test_stop_after_reconfiguration_still_waits_for_previous_start(self):
+        state = {}
+        collector.apply_ctrl(state, self.start)
+        state["collection"].started("worker", (os.getpid(), None), b"")
+        collector.apply_ctrl(state, {**self.start, "reply": "updated"})
+        collector.apply_ctrl(state, self.stop)
+        self.assertEqual(collector._ctrl_ack(self.stop, state), "ok pending=1")
+        state["delivered"].add("worker")
+        state["collection"].monitor_status("worker", os.getpid(), struct.pack("<i", 0), state["delivered"])
+        self.assertEqual(collector._ctrl_ack(self.query, state), "ok pending=0")
+
+    def test_shared_writer_does_not_acknowledge_a_direct_poller(self):
+        collection = collector._Collection()
+        running, idle = struct.pack("<i", 1), struct.pack("<i", 0)
+        stopped = {"poller", "direct"}
+        with mock.patch.object(collector, "_pid_start_time", return_value=10):
+            collection.started("poller", (101, 10), struct.pack("<iiqii", 0, 2, 0, 101, 102))
+            collection.started("direct", (103, 10), b"")
+            collection.monitor_status("parent", 102, running, set())
+            collection.monitor_status("parent", 102, idle, {"direct"})
+            self.assertEqual(collection.pending(stopped), 2)
+            collection.monitor_status("parent", 102, idle, stopped)
+            self.assertEqual(collection.pending(stopped), 1)
+            collection.monitor_status("direct", 103, idle, stopped)
+            self.assertEqual(collection.pending(stopped), 0)
+
+    def test_shared_poller_waits_for_each_training_process(self):
+        collection = collector._Collection()
+        collection.pollers["poller"] = (101, 10)
+        running, idle = struct.pack("<i", 1), struct.pack("<i", 0)
+        with mock.patch.object(collector, "_pid_start_time", return_value=10):
+            collection.monitor_status("a", 102, running, set())
+            collection.monitor_status("b", 103, running, set())
+            collection.monitor_status("a", 102, idle, set())
+            collection.monitor_status("a", 103, idle, {"poller"})
+            self.assertEqual(collection.pending({"poller"}), 2)
+            collection.monitor_status("a", 102, idle, {"poller"})
+            self.assertEqual(collection.pending({"poller"}), 1)
+            collection.monitor_status("b", 103, idle, {"poller"})
+            self.assertEqual(collection.pending({"poller"}), 0)
+
+    def test_early_stop_can_confirm_idle_from_pollers_parent_without_running(self):
+        collection = collector._Collection()
+        with mock.patch.object(collector, "_pid_start_time", return_value=10):
+            collection.started("poller", (101, 10), struct.pack("<iiqii", 0, 2, 0, 101, 102))
+            idle = struct.pack("<i", 0)
+            collection.monitor_status("parent", 102, idle, set())
+            collection.monitor_status("other", 103, idle, {"poller"})
+            self.assertEqual(collection.pending({"poller"}), 1)
+            collection.monitor_status("parent", 102, idle, {"poller"})
+            self.assertEqual(collection.pending({"poller"}), 0)
+
+    def test_only_successful_delivery_and_matched_idle_complete_stop(self):
+        def ctrl(doc):
+            return ("ctrl", json.dumps(doc).encode(), "cli")
+
+        pid = os.getpid()
+        req = ("req", struct.pack("<iiqi", 0, 1, 0, pid), "worker")
+        idle = ("npuMonitorStatus", struct.pack("<iiiii", 0, 0, 0, 0, pid), "worker")
+        another = "b" * 32
+        messages = [
+            ctrl(self.start),
+            (*req[:2], "failed"),
+            req,
+            idle,  # Registration can report IDLE before stop.
+            ctrl(self.stop),
+            req,  # First stop delivery fails.
+            idle,
+            ctrl(self.query),
+            req,
+            ("npuMonitorStatus", b"short", "worker"),
+            ("npuMonitorStatus", struct.pack("<iiiii", 0, 0, 0, 0, pid + 1), "worker"),
+            ("npuTraceStatus", *idle[1:]),
+            ctrl({**self.stop, "stop_id": another}),
+            ctrl(self.query),
+            idle,
+            ctrl({"stop_status": another}),
+        ]
+        stop = mock.Mock()
+        stop.is_set.side_effect = [False] * len(messages) + [True]
+        ipc = mock.Mock()
+        ipc.serve_name.return_value = "dynolog"
+        ipc.serve_poll.side_effect = messages
+        ipc.serve_reply.side_effect = [True, False, True, True, False, True, True, True, True, True]
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd = SimpleNamespace(getpwuid=lambda _: SimpleNamespace(pw_dir=tmp))
+            with (
+                mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc, "pwd": pwd}),
+                mock.patch.object(os, "getuid", create=True, return_value=0),
+                mock.patch.object(collector, "STATE_DIR", Path(tmp)),
+                mock.patch.object(collector, "install_stop_signals", return_value=stop),
+                mock.patch("sys.stdout", new=io.StringIO()),
+            ):
+                self.assertEqual(collector.main(), 0)
+        replies = [call.args[2] for call in ipc.serve_reply.call_args_list if call.args[1] == "ctrl"]
+        self.assertEqual(
+            replies, ["ok waiting", "ok pending=1", "ok pending=1", "ok pending=1", "err:incomplete", "ok pending=0"]
+        )
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires abstract UNIX socket")

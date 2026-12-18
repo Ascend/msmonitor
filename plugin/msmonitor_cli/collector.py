@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import struct
 import sys
 import time
@@ -65,6 +66,7 @@ KNOWN_CLIENT_TTL_S = 300
 MSG_CTRL = "ctrl"
 MSG_REQ = "req"
 MSG_CTXT = "ctxt"
+MSG_MONITOR_STATUS = "npuMonitorStatus"
 
 # payload 是 C++ 结构体原样透传，各消息里发送者 pid 的固定偏移：
 #   ctxt -> NpuContext{int32 npu, pid_t pid, int64 jobId}
@@ -131,8 +133,77 @@ def _active_clients(state: Dict[str, Optional[object]]) -> Set[str]:
     return active
 
 
+class _Collection:
+    """Track successful start deliveries and actual writers separately for PTA shared-memory polling."""
+
+    def __init__(self):
+        self.pollers = {}
+        self.parents = {}
+        self.writers = {}
+        self.idle = set()
+
+    def started(self, src, identity, request):
+        self.pollers[src] = identity
+        # NpuRequest.pids[1] is the training parent of PTA's forked poller.
+        if len(request) >= 24 and struct.unpack_from("<i", request, 4)[0] >= 2:
+            parent = struct.unpack_from("<i", request, 20)[0]
+            if parent > 1:
+                self.parents[src] = (parent, _pid_start_time(parent))
+
+    def _poller(self, src, pid):
+        if src in self.pollers:
+            return src
+        return next((name for name, (parent, _) in self.parents.items() if parent == pid), None)
+
+    def monitor_status(self, src, pid, payload, stopped):
+        if not self.pollers or not pid:
+            return
+        status = struct.unpack_from("<i", payload)[0]
+        key = (src, pid)
+        if status == 1:
+            self.writers.setdefault(key, _pid_start_time(pid))
+            self.idle.discard(key)
+        elif status == 0:
+            # Registration also sends IDLE. Only accept it after stop delivery.
+            poller = self._poller(src, pid)
+            if poller is None:
+                if key not in self.writers or stopped.isdisjoint(self.pollers):
+                    return
+            elif poller not in stopped:
+                return
+            elif key not in self.writers and poller in self.parents:
+                # Stop can replace start in shared memory before training observes it.
+                parent, started = self.parents[poller]
+                if parent == pid and _pid_alive(parent, started):
+                    key = (poller, self.pollers[poller][0])
+            self.idle.add(key)
+
+    def pending(self, stopped):
+        shared = {
+            self._poller(src, pid)
+            for src, pid in self.writers
+            if src not in self.pollers or self.pollers[src][0] != pid
+        }
+        # A shared poller can also serve unrelated writers with no identifiable parent.
+        if None in shared:
+            shared = self.pollers
+        waiting = {
+            (src, pid)
+            for src, (pid, started) in self.pollers.items()
+            if (src not in stopped or (src not in shared and (src, pid) not in self.idle)) and _pid_alive(pid, started)
+        }
+        waiting.update(
+            key for key, started in self.writers.items() if key not in self.idle and _pid_alive(key[1], started)
+        )
+        return len(waiting)
+
+
 def _ctrl_ack(doc: Dict[str, Optional[object]], state: Dict[str, Optional[object]]) -> str:
     """启动应答区分等待注册和已有活跃客户端。"""
+    if "stop_status" in doc or "stop_id" in doc:
+        collection = state.get("collection")
+        count = collection.pending(state["delivered"]) if collection else 0
+        return f"ok pending={count}"
     if doc.get("enabled"):
         count = len(state["armed"])
         return f"ok armed={count}" if count else "ok waiting"
@@ -143,6 +214,21 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
     """把 CLI 下发的控制消息应用到内存状态；返回是否已生效。"""
     if not isinstance(doc, dict):
         return False
+    if "stop_status" in doc:
+        return len(doc) == 1 and "stop_id" in state and doc["stop_status"] == state["stop_id"]
+    if "stop_id" in doc:
+        stop_id = doc["stop_id"]
+        if (
+            doc.get("enabled") is not False
+            or "group_request" in doc
+            or not isinstance(stop_id, str)
+            or not re.fullmatch("[0-9a-fA-F]{32}", stop_id)
+        ):
+            return False
+        state["stop_id"] = stop_id
+        if not state.get("enabled"):
+            # A repeated stop must not clear the set of already notified clients.
+            return True
     if "group_request" in doc:
         if not state.get("enabled") or doc["group_request"] is not True:
             return False
@@ -153,6 +239,10 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
         reply = doc.get("reply")
         if not reply:
             return False
+        state.pop("stop_id", None)
+        # Reconfiguring a running collection must retain clients that received the previous start.
+        if not state.get("enabled"):
+            state["collection"] = _Collection()
         state["reply"] = reply
         if doc.get("marker_added") is True:
             logging.warning(
@@ -250,6 +340,8 @@ def main() -> int:
                 ok = apply_ctrl(state, doc)
                 ack = _ctrl_ack(doc, state) if ok else "err:incomplete"
                 ipc.serve_reply(src, MSG_CTRL, ack)
+                if not isinstance(doc, dict) or "stop_status" in doc:
+                    continue
                 # 把收到的命令压成一行写入日志，排查"命令有没有到、内容是什么"只看这里；
                 # enabled 转成可读命令名，reply 原样保留并套双引号，便于和前后字段区分
                 command = (
@@ -266,10 +358,13 @@ def main() -> int:
                 )
                 continue
 
+            pid = _parse_client_pid(msg_type, payload)
+            if msg_type == MSG_MONITOR_STATUS and "collection" in state:
+                stopped = set() if state.get("enabled") else state["delivered"]
+                state["collection"].monitor_status(src, pid, payload, stopped)
             # 只有注册和配置轮询可以加入本轮采集，状态上报只刷新已知客户端。
             if msg_type not in (MSG_CTXT, MSG_REQ) and src not in state["known"]:
                 continue
-            pid = _parse_client_pid(msg_type, payload)
             _observe_client(state, src, pid)
             if msg_type == MSG_CTXT:
                 logging.info("Training registered (src=%s, pid=%s)", src, pid)
@@ -277,6 +372,8 @@ def main() -> int:
                 reply, delivered = _pending_reply(state, src)
                 if ipc.serve_reply(src, msg_type, reply) and delivered is not None:
                     delivered.add(src)
+                    if state.get("enabled") and delivered is state["delivered"]:
+                        state["collection"].started(src, state["known"][src][1:], payload)
     finally:
         ipc.serve_stop()
         remove_state_files(str(state_dir), (READY_FILE, SOCKET_FILE))

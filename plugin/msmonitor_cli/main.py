@@ -24,6 +24,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from . import render
 from .commands import (
+    COLLECT_STOP_TIMEOUT_S,
     EXIT_CONFIG,
     EXIT_ERROR,
     cmd_collect_start,
@@ -416,7 +417,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "msmonitor collect start",
             ),
             (
-                "Stop collection only; the collector keeps running",
+                "Stop collection and wait for local output",
                 "msmonitor collect stop",
             ),
             ("Stop the collector and the data processing process", "msmonitor stop"),
@@ -492,7 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "Configure collection before or during training",
                 "msmonitor collect start",
             ),
-            ("Stop collection; the collector keeps running", "msmonitor collect stop"),
+            ("Stop collection and wait for local output", "msmonitor collect stop"),
         ),
         hint="use 'msmonitor collect start --help' for details",
         help="collection configuration",
@@ -524,9 +525,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     collect_stop = collect_sub.add_parser(
         "stop",
-        description="Cancel pending collection or stop active collection. The collector keeps running.",
-        examples=(("Stop collection; the collector keeps running", "msmonitor collect stop"),),
-        help="send stop configuration (collector keeps running)",
+        description="Stop collection and wait for local processing and file exports. The collector keeps running.",
+        examples=(("Stop collection and wait for output", "msmonitor collect stop"),),
+        help="stop collection and wait for local output",
+    )
+    _add_option(
+        collect_stop,
+        "--timeout",
+        type=_int32,
+        default=COLLECT_STOP_TIMEOUT_S,
+        metavar="<SECONDS>",
+        help="maximum seconds to wait for training clients and local output",
+        default_text=str(COLLECT_STOP_TIMEOUT_S),
     )
     collect_stop.set_defaults(handler=cmd_collect_stop)
 

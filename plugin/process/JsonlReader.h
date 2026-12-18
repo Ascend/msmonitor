@@ -27,7 +27,7 @@ class JsonlReader
 
     explicit JsonlReader(const Options &options) : options_(options), processId_(options.processId) {}
 
-    // Snapshot file sizes first, then drain that bounded snapshot using small chunks.
+    // Snapshot the names first, then read each file up to its observed size in small chunks.
     ReadBatch Poll(const LineConsumer &consume);
     void Finish(bool inputComplete, const LineConsumer &consume);
 

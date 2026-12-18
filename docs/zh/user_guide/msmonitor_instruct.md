@@ -174,7 +174,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | --- | --- | --- |
 | `start` | 可选 | 拉起 collector 与 processor，不下发采集配置，详细介绍请参见[启动服务](#启动服务)。 |
 | `collect start` | 可选 | 向训练进程下发采集配置，详细介绍请参见[下发采集配置](#下发采集配置)。 |
-| `collect stop` | 可选 | 下发停止配置，collector 保持运行，详细介绍请参见[停止采集](#停止采集)。 |
+| `collect stop` | 可选 | 停止采集，等待本节点完成解析和文件写入，详细介绍请参见[停止采集](#停止采集)。 |
 | `stop` | 可选 | 停止 processor 与 collector，详细介绍请参见[停止服务](#停止服务)。 |
 | `-h, --help` | 可选 | 获取 `msmonitor` 命令的使用帮助。 |
 | `-V, --version` | 可选 | 显示 MindStudio 横幅、msmonitor 版本、构建时间与源码仓库信息。 |
@@ -217,7 +217,7 @@ msmonitor start --output-dir /path/to/output --job-id job-1 \
 ### 下发采集配置
 
 ```bash
-# 默认采集 Marker、Communication 和 Kernel，每份 JSONL 最多 100,000 行，保留 10 份
+# 默认采集 Marker、Communication 和 Kernel，每份原始 JSONL 最多 100,000 行，每个训练进程保留 10 份
 msmonitor collect start
 
 # 自定义采集示例：每份 JSONL 最多 5,000 行，保留 5 份
@@ -245,9 +245,11 @@ msmonitor collect start --mspti-activity-kind Kernel \
 msmonitor collect stop
 ```
 
-`collect stop` 下发停止配置，collector 继续常驻，保证任意轮询间隔的 rank 都能拿到停止配置。各 rank 在自己的下一个轮询周期停止采集。
+`collect stop` 默认等待本节点参与本轮采集的训练进程停止采集。processor 随后重新扫描原始文件，读完尾批，等待各 Rank 完成解析和导出。命令成功返回后，可以复制或上传已启用的本地 Metric 和 Trace 文件。collector 和 processor 保持运行，可继续执行 `msmonitor collect start`。
 
-命令返回仅表示已下发停止请求。processor 确认 Step 结束后才会异步写出剩余的 Trace 和本地指标。复制或上传结果前，请检查目标 Rank 的文件是否已包含所需 Step。
+默认最多等待 300 秒。训练端轮询间隔较长或导出量较大时，可用 `msmonitor collect stop --timeout 600` 将等待时间设为 600 秒。参数取正整数，单位为秒。等待超时、processor 异常退出或本地导出失败时，命令返回非零退出码。超时不会终止后台处理，可查看 collector 和 processor 日志后重试。
+
+多机作业需要在各节点执行此命令。启用 Remote Write 时，命令等待本节点的上报任务处理完毕，远端是否接收成功请检查 processor 日志。
 
 ### 停止服务
 
@@ -255,7 +257,7 @@ msmonitor collect stop
 msmonitor stop
 ```
 
-`stop` 先向 collector 下发停止配置并回收 collector，再停止 processor 并等待其处理完自行退出（不会超时强行终止），最后清理 `~/.msmonitor` 下的运行时状态文件。若要确保所有训练进程都收到停止配置，先执行 `msmonitor collect stop`，再执行 `msmonitor stop`。
+`stop` 先向 collector 下发停止配置并回收 collector，再等待 processor 处理完自行退出，最后清理 `~/.msmonitor` 下的运行时状态文件。processor 退出时只能补读已落盘的数据。建议先执行 `msmonitor collect stop`，成功返回后再执行 `msmonitor stop`。要分析某个完整 Step，请等该步执行结束后再停止采集。
 
 ### 输出结果文件说明
 

@@ -125,8 +125,8 @@ std::vector<KernelCluster> ClusterDurations(const std::vector<double> &durations
 {
     // SummariseDurations already sorted the metric samples. Copy only if filtering or sorting is necessary.
     const auto valid = [](double value) { return value > 0 && std::isfinite(value); };
-    const bool reuse = std::all_of(durations.begin(), durations.end(), valid) &&
-                       std::is_sorted(durations.begin(), durations.end());
+    const bool reuse =
+        std::all_of(durations.begin(), durations.end(), valid) && std::is_sorted(durations.begin(), durations.end());
     std::vector<double> filtered;
     if (!reuse)
     {

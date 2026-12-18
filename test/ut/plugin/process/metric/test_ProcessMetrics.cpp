@@ -97,7 +97,8 @@ TEST(ProcessMetrics, WritesOneJsonLineWithExactBoundsCoverageRangesAndClusters)
 
     std::string line;
     LocalMetricExporter exporter(
-        "job", 1, [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &record)
+        "job", 1,
+        [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &record)
         {
             EXPECT_EQ(rank, step.rank);
             EXPECT_EQ(first, step.boundary.stepId);
@@ -141,7 +142,8 @@ TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
     step.completion = StepCompletion::QuietBatch;
     std::vector<std::vector<std::uint64_t>> files;
     LocalMetricExporter exporter(
-        "job", 3, [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &jsonl)
+        "job", 3,
+        [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &jsonl)
         {
             EXPECT_EQ(rank, step.rank);
             ASSERT_FALSE(jsonl.empty());
@@ -182,9 +184,8 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
     step.boundary = {1, 100, 200};
     step.completion = StepCompletion::QuietBatch;
     nlohmann::json row;
-    LocalMetricExporter exporter(
-        "job", 1, [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
-        { row = nlohmann::json::parse(line); });
+    LocalMetricExporter exporter("job", 1, [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
+                                 { row = nlohmann::json::parse(line); });
     const auto kernel =
         std::make_shared<StepEvent>(StepEvent{110, 130, {{"kind", "Kernel"}, {"deviceId", 0}, {"streamId", 0}}});
     const auto comm =
@@ -237,9 +238,8 @@ TEST(ProcessMetrics, ExportsAllKernelAndCommunicationGroupsBeyond256)
         StepEvent{130, 140, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 256}}}));
     step.events = step.ownedEvents;
     nlohmann::json row;
-    LocalMetricExporter exporter(
-        "job", 1, [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
-        { row = nlohmann::json::parse(line); });
+    LocalMetricExporter exporter("job", 1, [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
+                                 { row = nlohmann::json::parse(line); });
     exporter.ExportStep(step);
     EXPECT_TRUE(row.at("valid").get<bool>());
     EXPECT_EQ(row.at("kernels").size(), 256U);

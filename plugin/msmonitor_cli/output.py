@@ -18,7 +18,6 @@ import sys
 import tempfile
 from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
-from itertools import count
 from pathlib import Path
 
 
@@ -40,7 +39,8 @@ def _run_roots(*directories: Path | None) -> tuple[Path, ...]:
 
 def _reserve_rank(roots: tuple[Path, ...], rank: int) -> str:
     """Exclusively claim the same run name under all enabled output roots."""
-    for run in count():
+    run = 0
+    while True:
         name = f"rank_{rank}" if not run else f"rank_{rank}_run_{run}"
         created = []
         try:
@@ -58,6 +58,7 @@ def _reserve_rank(roots: tuple[Path, ...], rank: int) -> str:
             # device IDs. If rollback removed the apparent conflict, stop probing names.
             if created and not os.path.lexists(path):
                 raise OSError("output roots alias one another or changed during reservation") from error
+            run += 1
 
 
 class RankOutputs:
@@ -141,7 +142,8 @@ def _stage(path: Path):
     # Trace retention can prune either empty directory until the staging file exists.
     directory = path.parent
     step = directory.parent
-    for attempt in range(3):
+    retries = 2
+    while True:
         try:
             step.mkdir(mode=0o750, exist_ok=True)
             if step.is_symlink():
@@ -151,8 +153,9 @@ def _stage(path: Path):
                 raise OSError(f"unexpected symbolic link: {directory}")
             return tempfile.NamedTemporaryFile(dir=directory, prefix=f".{path.name}-", delete=False)
         except FileNotFoundError:
-            if attempt == 2:
+            if not retries:
                 raise
+            retries -= 1
 
 
 @contextmanager

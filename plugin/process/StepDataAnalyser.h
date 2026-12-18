@@ -34,12 +34,12 @@ class StepDataAnalyser final : public StepAnalyser
     StepDataAnalyser &operator=(const StepDataAnalyser &) = delete;
 
     // Buffer timed records without publishing from inside a read batch.
-    void ProcessLine(const JsonlLine &line) override;
+    bool ProcessLine(const JsonlLine &line) override;
     // A step needs a later, nonempty, partial-free batch with no intersecting event.
     // Records arriving after publication are logged and skipped if they cannot enter a pending step.
     void EndBatch(const ReadBatch &batch, const EmitStepData &emit) override;
-    std::optional<std::uint64_t> LastPendingStepId() const override;
-    // Only a stable, fully read offline input may use inputComplete=true.
+    bool HasPendingSteps() const override;
+    // Only a completed collection or a fully read offline input may use inputComplete=true.
     void Finish(bool inputComplete, const EmitStepData &emit) override;
     std::int64_t Rank() const override;
 

@@ -298,7 +298,7 @@ processor 先在目标目录中写入临时文件，默认使用 gzip 级别 1 �
 
 保留份数相同时，按单步分文件会缩短可回溯的步数范围。本地 Trace 清理后，Grafana 中仍可能查到对应的历史指标。
 
-执行 `msmonitor collect stop` 后，processor 异步确认 Step 结束并写出剩余数据。命令返回时，最后几步可能仍在处理。复制或上传前，请检查对应 Rank 的目标文件。
+执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可复制或上传本地交付件。超时或导出失败时请检查 processor 日志。
 
 </details>
 
@@ -359,7 +359,7 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 本地指标沿用 Trace 的[Rank 目录命名和重启规则](#41-文件组织与查看方式)，所在的文件系统需支持硬链接。
 
-本轮采集结束后，请确认最后一份指标文件已写出。
+`msmonitor collect stop` 成功返回后即可读取各 Rank 的最后一批指标。各 Rank 实际采集的首末步不同，目录范围也会不同。直接关闭服务时，未确认完成的 Step 标记为 `complete=false`。若 processor 异常退出，内存中尚未写出的指标可能丢失。
 
 | 字段 | 含义 |
 | --- | --- |

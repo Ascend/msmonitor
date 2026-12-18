@@ -270,8 +270,7 @@ class StopOutputTest(unittest.TestCase):
             mock.patch.object(commands, "_running_pid", return_value=running),
             mock.patch.object(commands, "_read_started_config", return_value={"output_dir": "/data/out"}),
             mock.patch.object(commands, "_socket_path", return_value=Path("/collector.sock")),
-            mock.patch.object(commands, "_send_ctrl", return_value=(True, "")),
-            mock.patch.object(commands, "_running_processor_pid", return_value=None),
+            mock.patch.object(commands, "_wait_for_stop"),
             mock.patch.object(commands.render, "print_result") as print_result,
             mock.patch("sys.stdout", new=out),
         ):

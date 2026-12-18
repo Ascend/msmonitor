@@ -57,6 +57,7 @@ struct RunnerConfig
 bool Start(const RunnerConfig &config);
 bool PollGroupRequest();
 void RequestOutputFlush();
+std::string PollOutputFlush();
 
 // 置停止位，等待 supervisor 与各 rank 线程退出；可重复调用。
 void Stop();

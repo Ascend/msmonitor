@@ -119,6 +119,7 @@ PYBIND11_MODULE(msmonitor_cli_C, m)
         },
         py::arg("config"));
     m.def("process_request_output_flush", &msmonitor::process_runner::RequestOutputFlush);
+    m.def("process_poll_output_flush", &msmonitor::process_runner::PollOutputFlush);
     m.def("process_poll_group_request", &msmonitor::process_runner::PollGroupRequest);
     // Joining workers while holding the GIL would deadlock their last output callbacks.
     m.def("process_stop", &msmonitor::process_runner::Stop, py::call_guard<py::gil_scoped_release>());

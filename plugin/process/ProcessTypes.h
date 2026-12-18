@@ -38,8 +38,8 @@ struct GroupSnapshot
 };
 
 // Both local exporters call their sink once per complete file.
-using MetricSink = std::function<void(std::int64_t rank, std::uint64_t first, std::uint64_t last,
-                                      const std::string &jsonl)>;
+using MetricSink =
+    std::function<void(std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &jsonl)>;
 using RenderTrace = std::function<void(std::ostream &)>;
 using TraceSink = std::function<void(std::int64_t rank, std::uint64_t first, std::uint64_t last, RenderTrace render)>;
 

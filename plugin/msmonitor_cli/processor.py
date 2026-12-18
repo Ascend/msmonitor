@@ -38,7 +38,6 @@ from .config import (
     MonitorConfig,
     install_stop_signals,
     resolve,
-    state_file,
     validate_collector,
 )
 from .output import RankOutputs
@@ -136,6 +135,15 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _publish_flush_result(folders, result):
+    for folder in folders:
+        if not folder.exists():
+            continue
+        staging = folder / "result"
+        staging.write_text(result, encoding="utf-8")
+        staging.replace(folder / "done")
+
+
 def _serve(ipc, config, stop_signal):
     # 把 start 传入的进程级参数一次性打进日志：排查"当时用的是哪套配置"只看这一行；
     # remote_write_url 可能带查询串，只记录是否配置。
@@ -151,16 +159,28 @@ def _serve(ipc, config, stop_signal):
         "on" if config["remote_write_url"] else "off",
     )
     control = MonitorConfig(state_dir=os.path.expanduser(DEFAULT_STATE_DIR))
-    flush_request = state_file(control.state_dir, OUTPUT_FLUSH_FILE)
+    active = []
+    state_dir = Path(control.state_dir)
+    pattern = f"{OUTPUT_FLUSH_FILE}.{os.getpid()}.*"
     while not stop_signal.is_set():
         try:
-            flush_request.unlink()
-        except FileNotFoundError:
-            pass
+            if not active:
+                active = [
+                    p
+                    for p in state_dir.glob(pattern)
+                    if p.is_dir() and not p.is_symlink() and not (p / "done").exists()
+                ]
+                if active:
+                    ipc.process_request_output_flush()
+            if active:
+                result = ipc.process_poll_output_flush()
+                if result:
+                    _publish_flush_result(active, result)
+                    active = []
+                else:
+                    active = [p for p in active if p.exists()]
         except OSError as exc:
-            logging.warning("could not consume export flush request: %s", exc)
-        else:
-            ipc.process_request_output_flush()
+            logging.warning("could not acknowledge output flush: %s", exc)
         if ipc.process_poll_group_request():
             path = _socket_path(control)
             ok, reason = _send_ctrl(path, {"group_request": True}) if path else (False, "collector unavailable")
