@@ -73,6 +73,7 @@ struct ReadBatch
 {
     bool hasData{false};
     bool hasPartialLine{false};
+    bool incompleteTail{false};  // A stopped producer left a malformed final record.
 };
 
 struct StepBoundary

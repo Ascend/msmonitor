@@ -318,22 +318,65 @@ class CollectorStopTest(unittest.TestCase):
         self.assertTrue(collector.apply_ctrl(state, self.stop))
         self.assertEqual(collector._ctrl_ack(self.stop, state), "ok pending=0")
         self.assertTrue(collector.apply_ctrl(state, self.query))
-        collector.apply_ctrl(state, self.start)
+        self.assertFalse(collector.apply_ctrl(state, self.start))
+        done = {**self.query, "complete": True}
+        self.assertTrue(collector.apply_ctrl(state, done))
+        self.assertEqual(collector._ctrl_ack(done, state), "ok pending=0")
+        self.assertTrue(collector.apply_ctrl(state, self.start))
         self.assertFalse(collector.apply_ctrl(state, self.query))
         self.assertTrue(state["enabled"])
         self.assertEqual(state["reply"], "start")
+
+    def test_stop_retry_keeps_pending_rank_until_export_completes(self):
+        state = {}
+        collector.apply_ctrl(state, self.start)
+        pid = os.getpid()
+        clients = state["collection"]
+        clients.started("worker", (pid, None), b"")
+        clients.monitor_status("worker", pid, struct.pack("<i76xii", 1, 2, 7), set())
+        collector.apply_ctrl(state, self.stop)
+        self.assertFalse(collector.apply_ctrl(state, self.start))
+        retry = {"enabled": False, "stop_id": "b" * 32}
+        self.assertTrue(collector.apply_ctrl(state, retry))
+        self.assertIs(state["collection"], clients)
+        self.assertFalse(collector.apply_ctrl(state, {**self.query, "complete": True}))
+        done = {"stop_status": retry["stop_id"], "complete": True}
+        self.assertEqual(collector._ctrl_ack(done, state), f"ok pending=1 rank=7 pid={pid}")
+        self.assertFalse(collector.apply_ctrl(state, self.start))
+        state["delivered"].add("worker")
+        clients.monitor_status("worker", pid, struct.pack("<i", 0), state["delivered"])
+        self.assertFalse(collector.apply_ctrl(state, self.start))
+        self.assertEqual(collector._ctrl_ack(done, state), "ok pending=0")
+        self.assertTrue(collector.apply_ctrl(state, self.start))
+
+    def test_flush_failure_completes_stop_but_survives_retry(self):
+        state = {}
+        collector.apply_ctrl(state, self.start)
+        clients = state["collection"]
+        pid = os.getpid()
+        clients.started("worker", (pid, None), b"")
+        clients.monitor_status("worker", pid, struct.pack("<i76xii", 1, 0, 3), set())
+        collector.apply_ctrl(state, self.stop)
+        self.assertEqual(collector._ctrl_ack(self.stop, state), f"ok pending=1 rank=? pid={pid}")
+        state["delivered"].add("worker")
+        clients.monitor_status("worker", pid, struct.pack("<i76xii", -2, 2, 3), state["delivered"])
+        collector.apply_ctrl(state, self.stop)
+        done = {**self.query, "complete": True}
+        self.assertEqual(collector._ctrl_ack(done, state), f"ok pending=0 MSPTI flush failed for rank=3 pid={pid}")
+        self.assertTrue(collector.apply_ctrl(state, self.start))
+        self.assertFalse(state["collection"].flush_failed)
 
     def test_exit_or_pid_reuse_is_detected_without_a_ttl(self):
         collection = collector._Collection()
         collection.pollers["worker"] = (123, 10)
         with mock.patch.object(collector, "_pid_start_time", return_value=10) as start:
             collection.monitor_status("worker", 123, struct.pack("<i", 1), set())
-            self.assertEqual(collection.pending(set()), 1)
+            self.assertEqual(len(collection.pending(set())), 1)
             start.return_value = None
-            self.assertEqual(collection.pending({"worker"}), 1)
+            self.assertEqual(len(collection.pending({"worker"})), 1)
             for value in (collector._EXITED, 11):
                 start.return_value = value
-                self.assertEqual(collection.pending(set()), 0)
+                self.assertEqual(len(collection.pending(set())), 0)
 
     def test_stop_after_reconfiguration_still_waits_for_previous_start(self):
         state = {}
@@ -341,7 +384,7 @@ class CollectorStopTest(unittest.TestCase):
         state["collection"].started("worker", (os.getpid(), None), b"")
         collector.apply_ctrl(state, {**self.start, "reply": "updated"})
         collector.apply_ctrl(state, self.stop)
-        self.assertEqual(collector._ctrl_ack(self.stop, state), "ok pending=1")
+        self.assertEqual(collector._ctrl_ack(self.stop, state), f"ok pending=1 rank=? pid={os.getpid()}")
         state["delivered"].add("worker")
         state["collection"].monitor_status("worker", os.getpid(), struct.pack("<i", 0), state["delivered"])
         self.assertEqual(collector._ctrl_ack(self.query, state), "ok pending=0")
@@ -355,11 +398,11 @@ class CollectorStopTest(unittest.TestCase):
             collection.started("direct", (103, 10), b"")
             collection.monitor_status("parent", 102, running, set())
             collection.monitor_status("parent", 102, idle, {"direct"})
-            self.assertEqual(collection.pending(stopped), 2)
+            self.assertEqual(len(collection.pending(stopped)), 2)
             collection.monitor_status("parent", 102, idle, stopped)
-            self.assertEqual(collection.pending(stopped), 1)
+            self.assertEqual(len(collection.pending(stopped)), 1)
             collection.monitor_status("direct", 103, idle, stopped)
-            self.assertEqual(collection.pending(stopped), 0)
+            self.assertEqual(len(collection.pending(stopped)), 0)
 
     def test_shared_poller_waits_for_each_training_process(self):
         collection = collector._Collection()
@@ -370,11 +413,11 @@ class CollectorStopTest(unittest.TestCase):
             collection.monitor_status("b", 103, running, set())
             collection.monitor_status("a", 102, idle, set())
             collection.monitor_status("a", 103, idle, {"poller"})
-            self.assertEqual(collection.pending({"poller"}), 2)
+            self.assertEqual(len(collection.pending({"poller"})), 2)
             collection.monitor_status("a", 102, idle, {"poller"})
-            self.assertEqual(collection.pending({"poller"}), 1)
+            self.assertEqual(len(collection.pending({"poller"})), 1)
             collection.monitor_status("b", 103, idle, {"poller"})
-            self.assertEqual(collection.pending({"poller"}), 0)
+            self.assertEqual(len(collection.pending({"poller"})), 0)
 
     def test_early_stop_can_confirm_idle_from_pollers_parent_without_running(self):
         collection = collector._Collection()
@@ -383,9 +426,9 @@ class CollectorStopTest(unittest.TestCase):
             idle = struct.pack("<i", 0)
             collection.monitor_status("parent", 102, idle, set())
             collection.monitor_status("other", 103, idle, {"poller"})
-            self.assertEqual(collection.pending({"poller"}), 1)
+            self.assertEqual(len(collection.pending({"poller"})), 1)
             collection.monitor_status("parent", 102, idle, {"poller"})
-            self.assertEqual(collection.pending({"poller"}), 0)
+            self.assertEqual(len(collection.pending({"poller"})), 0)
 
     def test_only_successful_delivery_and_matched_idle_complete_stop(self):
         def ctrl(doc):
@@ -430,9 +473,8 @@ class CollectorStopTest(unittest.TestCase):
             ):
                 self.assertEqual(collector.main(), 0)
         replies = [call.args[2] for call in ipc.serve_reply.call_args_list if call.args[1] == "ctrl"]
-        self.assertEqual(
-            replies, ["ok waiting", "ok pending=1", "ok pending=1", "ok pending=1", "err:incomplete", "ok pending=0"]
-        )
+        waiting = f"ok pending=1 rank=? pid={pid}"
+        self.assertEqual(replies, ["ok waiting", waiting, waiting, waiting, "err:incomplete", "ok pending=0"])
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires abstract UNIX socket")

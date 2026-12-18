@@ -144,6 +144,7 @@ class RankWorker
         return processor_->FlushComplete(generation);
     }
 
+    bool IncompleteTail() const { return processor_->IncompleteTail(); }
     bool TraceFailed() const { return traceUnavailable_ || processor_->TraceFailed(); }
 
     bool IsRunning() const { return running_.load(); }
@@ -525,6 +526,10 @@ class RankSupervisor
             else if (!it->second->RequestAndCheckFlush(generation))
             {
                 pending = true;
+            }
+            else if (it->second->IncompleteTail())
+            {
+                result = "incomplete JSONL tail for rank " + std::to_string(rank);
             }
             else if (it->second->TraceFailed())
             {

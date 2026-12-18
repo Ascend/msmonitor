@@ -76,6 +76,9 @@ MSG_MONITOR_STATUS = "npuMonitorStatus"
 _PID_OFFSET_CTXT = 4
 _PID_OFFSET_DEFAULT = 16
 _EXITED = -1
+_MSPTI_FLUSH_FAILED = -2
+# NpuStatus.extended and rankId. Older packets do not carry a global rank.
+_MONITOR_EXT_OFFSET = 80
 
 
 def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
@@ -141,6 +144,8 @@ class _Collection:
         self.parents = {}
         self.writers = {}
         self.idle = set()
+        self.ranks = {}
+        self.flush_failed = set()
 
     def started(self, src, identity, request):
         self.pollers[src] = identity
@@ -160,10 +165,14 @@ class _Collection:
             return
         status = struct.unpack_from("<i", payload)[0]
         key = (src, pid)
+        if len(payload) >= _MONITOR_EXT_OFFSET + 8:
+            extended, rank = struct.unpack_from("<ii", payload, _MONITOR_EXT_OFFSET)
+            if extended == 2 and rank >= 0:
+                self.ranks[key] = rank
         if status == 1:
             self.writers.setdefault(key, _pid_start_time(pid))
             self.idle.discard(key)
-        elif status == 0:
+        elif status in (0, _MSPTI_FLUSH_FAILED):
             # Registration also sends IDLE. Only accept it after stop delivery.
             poller = self._poller(src, pid)
             if poller is None:
@@ -177,6 +186,8 @@ class _Collection:
                 if parent == pid and _pid_alive(parent, started):
                     key = (poller, self.pollers[poller][0])
             self.idle.add(key)
+            if status == _MSPTI_FLUSH_FAILED:
+                self.flush_failed.add((src, pid))
 
     def pending(self, stopped):
         shared = {
@@ -195,15 +206,29 @@ class _Collection:
         waiting.update(
             key for key, started in self.writers.items() if key not in self.idle and _pid_alive(key[1], started)
         )
-        return len(waiting)
+        return waiting
+
+    def describe(self, clients):
+        # Bound control replies even for a large local worker pool.
+        labels = [f"rank={self.ranks.get(key, '?')} pid={key[1]}" for key in sorted(clients)[:32]]
+        if len(clients) > len(labels):
+            labels.append(f"and {len(clients) - len(labels)} more")
+        return ", ".join(labels)
 
 
 def _ctrl_ack(doc: Dict[str, Optional[object]], state: Dict[str, Optional[object]]) -> str:
     """启动应答区分等待注册和已有活跃客户端。"""
     if "stop_status" in doc or "stop_id" in doc:
         collection = state.get("collection")
-        count = collection.pending(state["delivered"]) if collection else 0
-        return f"ok pending={count}"
+        pending = collection.pending(state["delivered"]) if collection else set()
+        if pending:
+            return f"ok pending={len(pending)} {collection.describe(pending)}"
+        # Do not release the current collection until the CLI has a terminal processor result.
+        if "stop_status" in doc and doc.get("complete"):
+            state.pop("stop_id")
+        if collection and collection.flush_failed:
+            return f"ok pending=0 MSPTI flush failed for {collection.describe(collection.flush_failed)}"
+        return "ok pending=0"
     if doc.get("enabled"):
         count = len(state["armed"])
         return f"ok armed={count}" if count else "ok waiting"
@@ -215,7 +240,12 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
     if not isinstance(doc, dict):
         return False
     if "stop_status" in doc:
-        return len(doc) == 1 and "stop_id" in state and doc["stop_status"] == state["stop_id"]
+        return (
+            "stop_id" in state
+            and doc["stop_status"] == state["stop_id"]
+            and doc.keys() <= {"stop_status", "complete"}
+            and isinstance(doc.get("complete", False), bool)
+        )
     if "stop_id" in doc:
         stop_id = doc["stop_id"]
         if (
@@ -237,9 +267,8 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
         return True
     if doc.get("enabled"):
         reply = doc.get("reply")
-        if not reply:
+        if not reply or "stop_id" in state:
             return False
-        state.pop("stop_id", None)
         # Reconfiguring a running collection must retain clients that received the previous start.
         if not state.get("enabled"):
             state["collection"] = _Collection()
@@ -338,7 +367,12 @@ def main() -> int:
                     logging.info("ctrl from %s: bad payload", src)
                     continue
                 ok = apply_ctrl(state, doc)
-                ack = _ctrl_ack(doc, state) if ok else "err:incomplete"
+                if ok:
+                    ack = _ctrl_ack(doc, state)
+                elif isinstance(doc, dict) and doc.get("enabled") and "stop_id" in state:
+                    ack = "err:previous collection is stopping. Retry msmonitor collect stop before starting again"
+                else:
+                    ack = "err:incomplete"
                 ipc.serve_reply(src, MSG_CTRL, ack)
                 if not isinstance(doc, dict) or "stop_status" in doc:
                     continue

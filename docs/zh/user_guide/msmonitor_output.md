@@ -298,7 +298,9 @@ processor 先在目标目录中写入临时文件，默认使用 gzip 级别 1 �
 
 保留份数相同时，按单步分文件会缩短可回溯的步数范围。本地 Trace 清理后，Grafana 中仍可能查到对应的历史指标。
 
-执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可复制或上传本地交付件。超时或导出失败时请检查 processor 日志。
+执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可复制或上传本地交付件。若命令超时，请按[停止采集](msmonitor_instruct.md#停止采集)中的说明重试。
+
+确认训练端停写后，processor 会解析末尾缺少换行符的完整 JSON。若尾行残缺，processor 会记录文件名和行号，导出已经读到的有效数据，并将尚未确认完成的 Step 标记为 `complete=false`。命令会报告出错的 Rank。
 
 </details>
 

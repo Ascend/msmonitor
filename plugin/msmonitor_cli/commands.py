@@ -262,6 +262,8 @@ def _send_ctrl(path: Path, doc: Dict[str, Any], timeout: float = CTRL_TIMEOUT_S)
         return False, "ack shorter than {} bytes".format(METADATA_SIZE)
     size, _ = struct.unpack(METADATA_FMT, data[:METADATA_SIZE])
     text = data[METADATA_SIZE : METADATA_SIZE + size].decode("utf-8", "replace")
+    if text.startswith("err:"):
+        return False, text[4:]
     if text not in ("ok", "ok waiting") and not text.startswith(("ok armed=", "ok pending=")):
         return False, "collector replied without ok"
     return True, text
@@ -850,22 +852,24 @@ def _wait_for_stop(cfg, sock_path, timeout):
             raise ConfigError(f"collect stop timed out waiting for {stage}. Check collector and processor logs")
         return seconds
 
-    def poll(doc):
-        ok, reply = _send_ctrl(sock_path, doc, min(CTRL_TIMEOUT_S, remaining("the collector")))
+    def poll(doc, stage="the collector"):
+        ok, reply = _send_ctrl(sock_path, doc, min(CTRL_TIMEOUT_S, remaining(stage)))
         if not ok:
-            raise ConfigError(f"could not confirm collection stop: {reply}")
-        prefix, separator, count = reply.partition("=")
+            raise ConfigError(f"could not confirm collection stop while waiting for {stage}: {reply}")
+        prefix, separator, status = reply.partition("=")
+        count, _, detail = status.partition(" ")
         if prefix != "ok pending" or not separator or not count.isdecimal():
             raise ConfigError("collector cannot confirm stop. Restart msmonitor after upgrading")
-        return int(count)
+        return int(count), detail
 
     def wait(stage):
         time.sleep(min(STOP_POLL_INTERVAL_S, remaining(stage)))
 
-    pending = poll({"enabled": False, "stop_id": stop_id})
+    pending, detail = poll({"enabled": False, "stop_id": stop_id})
     while pending:
-        wait(f"{pending} training clients to stop")
-        pending = poll({"stop_status": stop_id})
+        stage = f"training clients to stop (pending={pending}, {detail})"
+        wait(stage)
+        pending, detail = poll({"stop_status": stop_id}, stage)
 
     if not processor_pid:
         raise ConfigError("cannot confirm output because the processor is not running")
@@ -882,10 +886,12 @@ def _wait_for_stop(cfg, sock_path, timeout):
             result = done.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError(f"could not confirm output: {exc}") from exc
-    if result != "ok":
-        raise ConfigError(f"output was not completed: {result}")
-    if poll({"stop_status": stop_id}):
-        raise ConfigError("training clients changed during export. Retry collect stop")
+    pending, detail = poll({"stop_status": stop_id, "complete": True}, "final stop confirmation")
+    if pending:
+        raise ConfigError(f"training clients changed during export ({detail}). Retry collect stop")
+    if result != "ok" or detail:
+        errors = [detail, result if result != "ok" else ""]
+        raise ConfigError("collection ended with errors: " + ". ".join(filter(None, errors)))
 
 
 def cmd_collect_stop(args) -> int:

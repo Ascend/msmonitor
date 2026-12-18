@@ -56,6 +56,7 @@ void MsptiMonitor::Start(const MsptiMonitorCfg &cmd)
     {
         return;
     }
+    finalFlushFailed_.store(false);
     if (!GetDataProcessor())
     {
         if (savePath_.empty())
@@ -115,16 +116,11 @@ void MsptiMonitor::Start(const MsptiMonitorCfg &cmd)
     LOG(INFO) << "MsptiMonitor start successfully";
 }
 
-void MsptiMonitor::Stop()
+bool MsptiMonitor::Stop()
 {
-    if (!start_.load())
-    {
-        LOG(WARNING) << "MsptiMonitor is not running";
-        return;
-    }
-
     Uninit();
-    LOG(INFO) << "MsptiMonitor stop successfully";
+    // A duration-limited collection may have finished before the stop request.
+    return !finalFlushFailed_.exchange(false);
 }
 
 void MsptiMonitor::Uninit()
@@ -367,13 +363,14 @@ void MsptiMonitor::Run()
     }
     flushInterval_.store(0);
     // Kernel records can only be flushed after unsubscribe; keep both exit paths identical.
-    if (msptiActivityFlushAll(1) != MSPTI_SUCCESS)
+    const auto result = msptiActivityFlushAll(1);
+    if (result != MSPTI_SUCCESS)
     {
-        LOG(WARNING) << "MsptiMonitor stop msptiActivityFlushAll failed";
+        finalFlushFailed_.store(true);
+        LOG(ERROR) << "MsptiMonitor stop msptiActivityFlushAll failed, status: " << static_cast<int32_t>(result);
     }
     if (isDurationExpired)
     {
-        start_.store(false);
         if (const auto processor = GetDataProcessor())
         {
             processor->Stop();
@@ -386,7 +383,8 @@ void MsptiMonitor::Run()
             std::lock_guard<std::mutex> lock(filterMtx_);
             filterItems_.clear();
         }
-        LOG(INFO) << "MsptiMonitor stop successfully";
+        // Do not acknowledge a concurrent stop before the writer has closed.
+        start_.store(false);
     }
 }
 

@@ -28,8 +28,9 @@ class JsonlReader
     explicit JsonlReader(const Options &options) : options_(options), processId_(options.processId) {}
 
     // Snapshot the names first, then read each file up to its observed size in small chunks.
-    ReadBatch Poll(const LineConsumer &consume);
-    void Finish(bool inputComplete, const LineConsumer &consume);
+    // Only a confirmed producer stop seals unterminated records. Keep offsets across collections.
+    ReadBatch Poll(const LineConsumer &consume, bool producerStopped = false);
+    void WarnPartialLines() const;
 
    private:
     struct Cursor
@@ -37,7 +38,6 @@ class JsonlReader
         std::uintmax_t offset{0};
         std::uintmax_t line{0};
         std::string pending;
-        bool consumed{true};  // All bytes through offset have been delivered as complete lines.
     };
 
     struct FileSnapshot
@@ -49,6 +49,7 @@ class JsonlReader
     std::vector<FileSnapshot> SnapshotFiles();
     bool ReadAppendedBytes(const FileSnapshot &snapshot, Cursor &cursor, const LineConsumer &consume);
     void EmitCompleteLines(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume);
+    bool EmitTail(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume);
 
     Options options_;
     std::optional<std::uint64_t> processId_;

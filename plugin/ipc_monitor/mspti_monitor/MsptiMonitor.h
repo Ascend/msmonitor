@@ -36,7 +36,7 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
     virtual ~MsptiMonitor();
     void Start();
     void Start(const MsptiMonitorCfg& cmd);
-    void Stop();
+    bool Stop();
     void EnableActivity(msptiActivityKind kind);
     void DisableActivity(msptiActivityKind kind);
     void SetFlushInterval(uint32_t interval);
@@ -72,6 +72,7 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
 
    private:
     std::atomic<bool> start_{false};
+    std::atomic<bool> finalFlushFailed_{false};
     msptiSubscriberHandle subscriber_{nullptr};
     std::mutex activityMtx_;
     std::set<msptiActivityKind> enabledActivities_;
