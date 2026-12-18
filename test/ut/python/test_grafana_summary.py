@@ -11,11 +11,12 @@
 import json
 import sys
 import unittest
-from concurrent.futures import Executor, Future
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from functools import partial
 from itertools import count
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center/grafana/backend"), *sys.path]):
@@ -388,6 +389,130 @@ class L2SelectionTest(unittest.TestCase):
         self.assertTrue(all(call.args[-1] - call.args[-2] <= 2400 for call in self.prom.matrix.call_args_list))
 
 
+class OverviewTest(unittest.TestCase):
+    @staticmethod
+    def prom(samples):
+        prom = Mock()
+        prom.labels.return_value = ["0", "1"]
+        prom.windows.return_value = []
+
+        def matrix(metrics, labels, start, end):
+            columns = {}
+            for rank, stamp, step, duration, valid in samples:
+                if start <= stamp <= end:
+                    for name, value in ((STEP, step), (DURATION, duration), (VALID, valid)):
+                        if value is not None:
+                            columns.setdefault((str(rank), name), []).append((stamp / 1000, str(value)))
+            return [
+                {"metric": {"rank": rank, "__name__": name}, "values": values}
+                for (rank, name), values in columns.items()
+            ]
+
+        prom.matrix.side_effect = matrix
+        return prom
+
+    def test_retry_invalidates_old_value_and_missing_flag_is_allowed(self):
+        prom = self.prom(
+            [
+                (0, 100, 1, 3, 1),
+                (0, 200, 1, 4, 0),
+                (1, 100, 1, 2, None),
+                (1, 200, 2, None, 1),
+                (0, 300, 3, 2, 1),
+                (1, 300, 3, 2, 1),
+            ]
+        )
+        rows = Summary(prom).overview_result({}, 0, 400)["rows"]
+        self.assertEqual([r["count"] for r in rows], [1, 0, 2])
+        self.assertEqual(rows[0]["mean"], 2000)
+        self.assertEqual((rows[2]["fast"]["rank"], rows[2]["slow"]["rank"]), (0, 0))
+
+    def test_retry_across_hours_and_unaligned_duration(self):
+        prom = self.prom(
+            [
+                (0, 100, 1, 3, 1),
+                (0, 3_600_100, 1, 4, 0),
+                (1, 101, 1, None, 1),
+                (1, 102, None, 5, None),
+            ]
+        )
+        row = Summary(prom).overview_result({}, 0, 3_601_000)["rows"][0]
+        self.assertEqual(row["count"], 0)
+        self.assertIsNone(row["mean"])
+
+    def test_custom_receipt_and_expected_counts(self):
+        prom = self.prom([])
+        prom.matrix.side_effect = None
+        prom.matrix.return_value = [
+            {"metric": {"rank": "0", "__name__": name}, "values": [(0.1, str(value))]}
+            for name, value in ((STEP, 1), (DURATION, 2), ("receipt", 1))
+        ]
+        prom.windows.return_value = [[("expected", {"step": "1"}, 100, 2.0)]]
+        summary = Summary(prom, expected_metric="expected", received_metric="receipt", wait_seconds=10)
+        row = summary.overview_result({}, 0, 300_000)["rows"][0]
+        self.assertEqual((row["mean"], row["missing"], row["status"]), (2000, 1, "缺报"))
+
+    def test_concurrent_panels_share_one_scan_across_clock_boundary(self):
+        summary = Summary(self.prom([(0, 100, 1, 2, 1)]))
+        started, waiting, release = Event(), Event(), Event()
+        load = summary._rank_buckets
+
+        class SharedFuture(Future):
+            def result(self, timeout=None):
+                waiting.set()
+                return super().result(timeout)
+
+        def paused(*args):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return load(*args)
+
+        with (
+            patch.object(summary, "_rank_buckets", side_effect=paused) as scan,
+            patch("summary.time", return_value=101) as clock,
+            patch("l2.Future", SharedFuture),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            overview = pool.submit(summary.overview_result, {}, 0, 200)
+            self.assertTrue(started.wait(5))
+            clock.return_value = 115
+            trend = pool.submit(summary.rank_trend, {}, 0, 200, 0)
+            self.assertTrue(waiting.wait(5))
+            release.set()
+            self.assertEqual(overview.result()["rows"][0]["mean"], trend.result()[0]["mean"])
+            scan.assert_called_once()
+
+    @patch("summary.time", return_value=330)
+    def test_rolling_replays_late_ranks_and_expires_old_prefix(self, _):
+        samples = [(0, 10_000, 1, 1, 1), (0, 50_000, 2, 2, 1), (0, 290_000, 3, 2, 1)]
+        prom = self.prom(samples)
+        summary = Summary(prom)
+        with patch("summary.monotonic", return_value=1) as now:
+            first = summary.overview_result({}, 0, 300_000)
+            samples.extend([(1, 290_000, 3, 4, 1), (1, 310_000, 4, 3, 1)])
+            result = summary.overview_result({}, 30_000, 330_000)
+            self.assertEqual(prom.matrix.call_args.args[2:], (240_000, 330_000))
+            self.assertEqual(result, Summary(self.prom(samples)).overview_result({}, 30_000, 330_000))
+            self.assertEqual(first["rows"][-1]["count"], 1)
+            samples.append((1, 50_000, 2, 4, 1))
+            now.return_value = 122
+            corrected = summary.overview_result({}, 40_000, 340_000)
+            self.assertEqual(prom.matrix.call_args.args[2:], (40_000, 340_000))
+            self.assertEqual(corrected["rows"][0]["count"], 2)
+
+    @patch("summary.time", return_value=330)
+    def test_partial_left_edge_and_retried_prefix_recompute(self, _):
+        for stamp in (25_000, 50_000):
+            samples = [(0, stamp, 1, 1, 1), (1, 55_000, 1, 2, 1), (0, 200_000, 2, 2, 1)]
+            summary = Summary(self.prom(samples))
+            summary.overview_result({}, 0, 300_000)
+            samples.append((0, 320_000, 1, 5, 1))
+            self.assertEqual(
+                summary.overview_result({}, 30_000, 330_000),
+                Summary(self.prom(samples)).overview_result({}, 30_000, 330_000),
+            )
+
+
 class JobStatusTest(unittest.TestCase):
     def test_overview_merges_nodes_and_uses_latest_rank_snapshot(self):
         prom = Mock()
@@ -396,13 +521,18 @@ class JobStatusTest(unittest.TestCase):
         for rank, stamp, duration in (("0", 100, 2), ("1", 110, 6), ("0", 120, 4)):
             labels = {"job_name": "train", "rank": rank}
             samples.extend([(STEP, labels, stamp, 4.0), (DURATION, labels, stamp, duration)])
-        prom.windows.side_effect = lambda _, labels, *args, **kwargs: [samples] if "rank!=" in labels else []
+        prom.windows.return_value = []
         samples.append((STEP, {"job_name": "train", "rank": "1"}, 93, 120.0))
+        prom.matrix.return_value = [
+            {"metric": {"__name__": metric, **labels}, "values": [(stamp / 1000, str(value))]}
+            for metric, labels, stamp, value in samples
+        ]
         summary = Summary(prom)
         result = dispatch(summary, "overview", {"job": ["train"], "from": ["90"], "to": ["130"]})
         row = result["rows"][0]
         self.assertEqual(result["latest_step"], 4)
         self.assertEqual((row["count"], row["mean"], row["spread"]), (2, 5000, 2000))
+        self.assertEqual(prom.matrix.call_args.args[1]["job_name"], "train")
         self.assertTrue(all(call.args[1].get("job_name") == "train" for call in prom.windows.call_args_list))
 
     @patch("summary.time", return_value=1500)

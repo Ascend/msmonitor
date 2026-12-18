@@ -10,23 +10,25 @@
 
 """Step-based aggregations shared by the three dashboards."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from functools import lru_cache
-from math import floor
+from math import floor, isfinite
 from re import escape
 from threading import Lock
-from time import time
+from time import monotonic, time
 
-from l2 import DURATION, STEP, L2Queries, ResultCache, numeric_ranks, rank_match
+from l2 import DURATION, STEP, L2Queries, ResultCache, numeric_ranks, rank_match, worker_count
 from l2_ranks import CoverageRanks
 from operator_ranks import OperatorRanks
 from operator_trends import OP_STEP, DomainOperatorTrends, newer, rank_id, step_id
-from prometheus import DAY, HOUR, PREFIX, selector
+from prometheus import DAY, HOUR, PREFIX, Prometheus, selector
 
 STEP_END = PREFIX + "step_end_timestamp_seconds"
 NODE_HEARTBEAT = PREFIX + "process_heartbeat"
 RANK_HEARTBEAT = PREFIX + "rank_heartbeat"
 HEARTBEAT_TIMEOUT_SECONDS = 60
+REPLAY_MS = 60_000
+FULL_SCAN_INTERVAL_SECONDS = 120
 VALID = PREFIX + "step_summary_valid"
 GROUP = PREFIX + "comm_group_member"
 OP_CALLS = PREFIX + "operator_calls"
@@ -98,6 +100,133 @@ def summarize_reporting(bucket, expected, received, wait_seconds, now):
     }
 
 
+def add_sample(bucket, rank, stamp, duration):
+    if "_last_sample" not in bucket:
+        bucket["_first_sample"] = bucket["_last_sample"] = stamp
+    else:
+        if stamp < bucket["_first_sample"]:
+            bucket["_first_sample"] = stamp
+        if stamp > bucket["_last_sample"]:
+            bucket["_last_sample"] = stamp
+    if duration is not None:
+        add_rank(bucket, rank, duration)
+
+
+def aligned_samples(series):
+    """Return unique step snapshots only if the raw streams agree exactly."""
+    columns = {labels["__name__"]: values for labels, values in series}
+    if len(columns) != len(series) or STEP not in columns or DURATION not in columns:
+        return None
+    steps, lengths, flags = columns[STEP], columns[DURATION], columns.get(VALID)
+    if len(steps) != len(lengths) or (flags is not None and len(flags) != len(steps)):
+        return None
+    result = {}
+    previous = -1
+    for i, (timestamp, raw_step) in enumerate(steps):
+        stamp = round(timestamp * 1000)
+        if stamp <= previous or lengths[i][0] != timestamp or (flags is not None and flags[i][0] != timestamp):
+            return None
+        previous = stamp
+        step = step_id(float(raw_step))
+        if step is None or step in result:
+            return None
+        value = float(lengths[i][1])
+        valid = float(flags[i][1]) if flags is not None else 1
+        invalid = isfinite(valid) and valid <= 0
+        duration = value * 1000 if isfinite(value) and value >= 0 and not invalid else None
+        result[step] = (stamp, duration)
+    return result
+
+
+def collect_retries(series, rank, pending, received_metric, received):
+    # Preserve timestamp joins, retries and invalidations across hour boundaries.
+    rows = [
+        (metric["__name__"], metric, round(ts * 1000), number)
+        for metric, values in series
+        for ts, raw in values
+        if isfinite(number := float(raw))
+    ]
+    keys = step_keys(rows)
+    for (_, stamp), step in keys.items():
+        newer(pending[step], rank, stamp, None)
+    for step, _, stamp, duration in durations(rows, keys):
+        newer(pending[step], rank, stamp, duration)
+    if received_metric:
+        for metric, tags, stamp, value in rows:
+            key = tags["rank"], stamp
+            if metric == received_metric and key in keys and value > 0:
+                step = keys[key]
+                received[step] = min(value, received.get(step, value))
+
+
+def rank_partition(prom, labels, start, end, received_metric):
+    """Reduce one disjoint rank batch. Never send raw matrices between processes."""
+    metrics = [STEP, DURATION, VALID]
+    if received_metric:
+        metrics.append(received_metric)
+    buckets, received = defaultdict(fresh_bucket), {}
+    pending = defaultdict(dict)
+    for since in range(start, end + 1, HOUR):
+        by_rank = defaultdict(list)
+        for row in prom.matrix(metrics, labels, since, min(since + HOUR - 1, end)):
+            rank = rank_id(row["metric"])
+            if rank is not None:
+                by_rank[rank].append((row["metric"], row["values"]))
+        for rank, series in by_rank.items():
+            if not received_metric and end - start < HOUR:
+                snapshots = aligned_samples(series)
+                if snapshots is not None:
+                    for step, (stamp, duration) in snapshots.items():
+                        add_sample(buckets[step], rank, stamp, duration)
+                    continue
+            collect_retries(series, rank, pending, received_metric, received)
+    for step, ranks in pending.items():
+        for rank, (stamp, duration) in ranks.items():
+            add_sample(buckets[step], rank, stamp, duration)
+    return dict(buckets), received
+
+
+def remote_rank_partition(url, args):
+    prom = Prometheus()
+    prom.url = url
+    return rank_partition(prom, *args)
+
+
+def merge_ranks(buckets, part):
+    for step, source in part.items():
+        if step not in buckets:
+            buckets[step] = source
+            continue
+        target = buckets[step]
+        target["count"] += source["count"]
+        target["_sum"] += source["_sum"]
+        target["_first_sample"] = min(target["_first_sample"], source["_first_sample"])
+        target["_last_sample"] = max(target["_last_sample"], source["_last_sample"])
+        for key, sign in (("fast", 1), ("slow", -1)):
+            candidate, current = source[key], target[key]
+            if candidate and (
+                not current or (sign * candidate["ms"], candidate["rank"]) < (sign * current["ms"], current["rank"])
+            ):
+                target[key] = candidate
+
+
+def reusable_prefix(old, start, since):
+    """Retain only complete steps. Move the replay boundary back across overlapping steps."""
+    prefix = {}
+    for step, bucket in sorted(old.items(), key=lambda item: item[1]["_last_sample"], reverse=True):
+        first, last = bucket["_first_sample"], bucket["_last_sample"]
+        if last < start:
+            break
+        if last >= since:
+            since = min(since, first)
+        elif first < start:
+            # The left edge splits a step. Rebuild rather than count expired ranks.
+            return {}, start
+        else:
+            prefix[step] = bucket
+    return prefix, since
+
+
 class Summary:
     def __init__(self, prom, expected_metric="", received_metric="", state_metric="", wait_seconds=None):
         self.prom = prom
@@ -110,7 +239,9 @@ class Summary:
         self.received_metric = received_metric
         self.state_metric = state_metric
         self.wait_seconds = wait_seconds
-        self.overview_locks = [Lock() for _ in range(16)]
+        self.overviews = ResultCache(24)
+        self.rolling = OrderedDict()
+        self.rolling_lock = Lock()
 
     def partitions(self, scope, start, end):
         ranks = self.prom.labels(STEP, "rank", scope, start, end)
@@ -122,36 +253,62 @@ class Summary:
             batch = concrete[index : index + 2048]
             yield {**scope, **rank_match(batch)}
 
-    @lru_cache(maxsize=24)
-    def _overview(self, scope_key, start, end, version):
-        scope = dict(scope_key)
-        buckets = defaultdict(fresh_bucket)
-        expected = {}
-        received = {}
-        rank_metrics = [STEP, DURATION, VALID]
-        if self.received_metric:
-            rank_metrics.append(self.received_metric)
-        for partition in self.partitions(scope, start, end):
-            by_step = defaultdict(dict)
-            for rows in self.prom.windows(rank_metrics, partition, start, end):
-                keys = step_keys(rows)
-                for (rank, stamp), step in keys.items():
-                    if rank is not None and rank.isascii() and rank.isdecimal():
-                        newer(by_step[step], int(rank), stamp, None)
-                for step, rank, stamp, duration in durations(rows, keys):
-                    newer(by_step[step], rank, stamp, duration)
-                for metric, labels, stamp, value in rows:
-                    key = (labels.get("rank"), stamp)
-                    if self.received_metric and metric == self.received_metric and key in keys and value > 0:
-                        step = keys[key]
-                        received[step] = min(value, received.get(step, value))
-            for step, ranks in by_step.items():
-                bucket = buckets[step]
-                for rank, (stamp, duration) in ranks.items():
-                    bucket["_last_sample"] = max(stamp, bucket.get("_last_sample", stamp))
-                    if duration is not None:
-                        add_rank(bucket, rank, duration)
+    def _rank_buckets(self, scope, start, end):
+        batches = [(labels, start, end, self.received_metric) for labels in self.partitions(scope, start, end)]
+        # Long ranges retain retry state across windows. Do not multiply that memory by the worker count.
+        if end - start < HOUR and isinstance(self.prom, Prometheus) and len(batches) > 1 and worker_count() > 1:
+            parts = self.l2_queries.parallel_partitions(iter(batches), remote_rank_partition)
+        else:
+            parts = (rank_partition(self.prom, *args) for args in batches)
+        buckets, received = {}, {}
+        for part, stamps in parts:
+            merge_ranks(buckets, part)
+            for step, stamp in stamps.items():
+                received[step] = min(stamp, received.get(step, stamp))
+        return buckets, received
 
+    def _rolling_ranks(self, scope_key, start, end):
+        scope = dict(scope_key)
+        # Only reuse recent, moving queries. Custom receipt times and arbitrary
+        # historical windows always use the complete time range.
+        if self.received_metric or not REPLAY_MS < end - start < HOUR or abs(time() * 1000 - end) > 60_000:
+            return self._rank_buckets(scope, start, end)
+        key = scope_key, end - start
+        with self.rolling_lock:
+            previous = self.rolling.get(key)
+        now = monotonic()
+        buckets = None
+        if previous:
+            old_end, expires, old = previous
+            if now < expires and old_end < end and start < old_end - REPLAY_MS:
+                # Replay from the previous window's tail to pick up late samples.
+                # reusable_prefix may move the boundary earlier to avoid splitting a Step.
+                prefix, since = reusable_prefix(old, start, old_end - REPLAY_MS)
+                if prefix and since > start:
+                    tail, _ = self._rank_buckets(scope, since, end)
+                    if not any(step in prefix for step in tail):
+                        buckets = {**prefix, **tail}
+        if buckets is None:
+            buckets, _ = self._rank_buckets(scope, start, end)
+            # Corrections before the replay boundary may be missed until the next full scan.
+            # Keep this deadline across incremental queries so frequent refreshes cannot
+            # postpone that scan indefinitely. Expiry triggers a rescan on the next query.
+            expires = now + FULL_SCAN_INTERVAL_SECONDS
+        with self.rolling_lock:
+            current = self.rolling.get(key)
+            if current is None or current[0] <= end or current[1] <= now:
+                self.rolling[key] = end, expires, buckets
+                self.rolling.move_to_end(key)
+                if len(self.rolling) > 24:
+                    self.rolling.popitem(last=False)
+        return buckets, {}
+
+    def _overview(self, scope_key, start, end):
+        scope = dict(scope_key)
+        ranks, received = self._rolling_ranks(scope_key, start, end)
+        # Add job-level metadata to a private copy, never to cached rank aggregates.
+        buckets = {step: dict(bucket) for step, bucket in ranks.items()}
+        expected = {}
         extras = [metric for metric in (self.expected_metric, self.received_metric) if metric]
         matchers = {**scope, "rank=~": "all|"}
         for rows in self.prom.windows([STEP, *extras], matchers, start, end, width=12 * HOUR):
@@ -178,8 +335,7 @@ class Summary:
 
     def overview(self, scope, start, end):
         key = tuple(sorted(scope.items())), start, end
-        with self.overview_locks[hash(key) % len(self.overview_locks)]:
-            return self._overview(*key, floor(time() / 10))
+        return self.overviews.get(key, 10, lambda: self._overview(*key))
 
     def overview_result(self, scope, start, end):
         buckets = self.overview(scope, start, end)
