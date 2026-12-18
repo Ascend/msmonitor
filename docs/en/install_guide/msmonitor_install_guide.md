@@ -10,11 +10,11 @@ The msMonitor tool is supported only on Linux systems, compatible with both aarc
 
 ### 2.1 Online Installation
 
-If your device has internet access, you can automatically download and install the tool with a single command. Visit the Ascend Community MindStudio [download](https://www.hiascend.com/en/developer/software/mindstudio/download) page, select the corresponding CANN version, and choose **Online** installation method. The system will guide you through the subsequent steps.
+If your device has internet access, you can automatically download and install the tool with a single command. Visit the Ascend Community MindStudio [download](https://www.hiascend.com/en-sg/developer/software/mindstudio/download) page, select the corresponding CANN version, and choose **Online** installation method. The system will guide you through the subsequent steps.
 
 ### 2.2 Offline Installation
 
-For devices in environments without external network access, such as enterprise intranets, first download the complete offline installation package on a machine with internet access, then transfer it to the target device for installation. Visit the Ascend Community MindStudio [download](https://www.hiascend.com/en/developer/software/mindstudio/download) page, select the corresponding CANN version, and choose **Offline** installation method to obtain the corresponding installation package and operation guide.
+For devices in environments without external network access, such as enterprise intranets, first download the complete offline installation package on a machine with internet access, then transfer it to the target device for installation. Visit the Ascend Community MindStudio [download](https://www.hiascend.com/en-sg/developer/software/mindstudio/download) page, select the corresponding CANN version, and choose **Offline** installation method to obtain the corresponding installation package and operation guide.
 
 ### 2.3 Source Installation
 
@@ -24,8 +24,8 @@ If you need the features of the latest code, or want to modify the source code t
 
 Source code compilation uniformly uses the MindStudio standard build environment.
 
-- For daily development or when using a released image, see *[MindStudio Tool Development Environment Installation Guide](https://gitcode.com/Ascend/msot/blob/master/docs/en/common/dev_env_setup.md)*.
-- When you need to reproduce the environment from the base OS, perform source code build verification, or perform unit test verification, you must refer to the *[MindStudio Unified Build Image Creation Guide](https://gitcode.com/Ascend/msot/blob/master/docs/en/common/docker_image_build_guide.md)* and build the environment image on site from the openEuler base image.
+- For daily development or when using a released image, see [MindStudio Tool Development Environment Installation Guide](https://gitcode.com/Ascend/msot/blob/26.3.0/docs/en/common/dev_env_setup.md).
+- When you need to reproduce the environment from the base OS, perform source code build verification, or perform unit test verification, you must refer to the [MindStudio Unified Build Image Creation Guide](https://gitcode.com/Ascend/msot/blob/26.3.0/docs/en/common/docker_image_build_guide.md) and build the environment image on site from the openEuler base image.
 
 The source code compilation and unit test commands in the rest of this document are all executed in the container of the specified image above or the environment image built on site. The CANN software package version, GCC version, and Python version are subject to the unified image creation guide and are not maintained repeatedly in this repository.
 
@@ -35,7 +35,7 @@ After entering the interactive container shell opened by `ctr_in.py`, run the fo
 
 ```bash
 cd ~
-git clone https://gitcode.com/Ascend/msmonitor.git -b master
+git clone https://gitcode.com/Ascend/msmonitor.git -b 26.3.0
 ```
 
 > Optional: If you need to install openssl (RPC TLS authentication) and generate a certificate key, see [Section 5](#5-installing-openssl-rpc-tls-authentication-and-generating-certificate-keys).
@@ -56,7 +56,7 @@ To install dynolog, select the corresponding method based on the system:
 ```bash
 cd ~/msmonitor/artifacts
 # Systems such as Debian/Ubuntu
-dpkg -i --force-overwrite dynolog*.deb --ignore-depends
+dpkg -i --force-overwrite --force-depends dynolog*.deb
 # Systems such as RedHat/Fedora/openSUSE
 rpm -ivh dynolog*.rpm --nodeps
 ```
@@ -116,7 +116,7 @@ You can perform uninstallation by following these steps:
 2. Perform the uninstallation.
 
    ```bash
-   python ms_install.py uninstall {tools_name}
+   python3 ms_install.py uninstall {tools_name}
    ```
 
    Where `{tools_name}` is configured as the name of the tool to be uninstalled. You can query it by running the `python ms_install.py help` command. The tool name is displayed under the `Available Tools` field in the printed information.
@@ -131,7 +131,7 @@ If the uninstallation is successful, the following information is printed:
 
 Upgrading means "uninstalling first and then installing". Run the install command directly. The tool will automatically remove any older version and guide you through a clean reinstallation.
 
-You can use the `dyno --version` command to view the version information of the current environment and then select the version to upgrade to. When upgrading the version, pay attention to the version compatibility relationship. See *[Release Notes](https://gitcode.com/Ascend/release-management/blob/master/MindStudio/master/release_notes_en.md)*.
+You can use the `dyno --version` command to view the version information of the current environment and then select the version to upgrade to. When upgrading the version, pay attention to the version compatibility relationship. See [Release Notes](https://gitcode.com/Ascend/release-management/blob/master/MindStudio/26.3.0/release_notes_en.md).
 
 ## 5. Installing openssl (RPC TLS Authentication) and Generating Certificate Keys
 

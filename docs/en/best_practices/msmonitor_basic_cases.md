@@ -64,11 +64,11 @@ The training process receives the collection configuration and enables profile d
 
 ![nputrace](../figures/nputrace_collect.png)
 
-For the collected results and the introduction to the data format and deliverables written to disk, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/master/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#output-result-files-description).
+For the collected results and the introduction to the data format and deliverables written to disk, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E).
 
 ![nputrace_result](../figures/nputrace_result.png)
 
-Use the [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/master/docs/en/user_guide/overview.md) tool to view and analyze the profile data.
+Use the [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/26.3.0/docs/en/user_guide/overview.md) tool to view and analyze the profile data.
 
 ![mindstudio insight](../figures/nputrace_insight.png)
 
@@ -124,7 +124,7 @@ Communication data includes information such as the execution duration of commun
 
 In inference scenarios, only the forward execution of the model is typically involved, without optimizer calls. Therefore, users need to manually invoke the `torch_npu.profiler.dynamic_profile.step` method during inference iterations, usually on each model forward call, to define the interval boundaries of inference iterations. In vLLM 0.11.0 and later versions, msMonitor supports automatically invoking the `torch_npu.profiler.dynamic_profile.step` method within the model's forward method, eliminating the need for manual invocation. Previous versions require manual execution by the user.
 
-Refer to the vllm-ascend modification PR: https://github.com/vllm-project/vllm-ascend/pull/3123
+Refer to the vllm-ascend modification PR: [vllm-ascend PR #3123](https://github.com/vllm-project/vllm-ascend/pull/3123)
 
 ```python
 # Load the dynamic_profile module
@@ -229,16 +229,16 @@ Parse the profile data offline.
 python -c "import torch_npu; torch_npu.profiler.profiler.analyse('/tmp/profile_data_vllm/81ca290a1462_2429_20260529070008441_ascend_pt')"
 ```
 
-After parsing is complete, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/master/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#output-result-files-description) for an introduction to the generated data format and deliverables.
+After parsing is complete, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E) for an introduction to the generated data format and deliverables.
 
-Use the [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/master/docs/en/user_guide/overview.md) tool to view and analyze the profile data.
+Use the [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/26.3.0/docs/en/user_guide/overview.md) tool to view and analyze the profile data.
 
 ![nputrace_vllm_insight](../figures/nputrace_vllm_insight.png)
 
 ### npu-monitor Subcommand
 
 > [!NOTE] Note
-> The npu-monitor subcommand depends on the [msPTI](https://gitcode.com/Ascend/mspti) interface at the lower layer to implement lightweight data collection. Due to changes in the msPTI implementation mechanism, for versions earlier than CANN 9.0.0, the `LD_PRELOAD` environment variable must be set before starting training to point to the path of the msPTI library, as shown in the following example. Versions CANN 9.0.0 and later do not need this setting.
+> The npu-monitor subcommand depends on the [msPTI](https://gitcode.com/Ascend/mspti) interface at the lower layer to implement lightweight data collection. Due to changes in the msPTI implementation mechanism, for versions earlier than CANN 9.0.0, the `LD_PRELOAD` environment variable must be set before starting inference to point to the path of the msPTI library, as shown in the following example. Versions CANN 9.0.0 and later do not need this setting.
 
 ```bash
 # export LD_PRELOAD=<CANN Toolkit installation path>/cann/lib64/libmspti.so
@@ -310,7 +310,7 @@ torch_npu.npu.mstx.range_end(id)
 
 After completing custom markers in the model script, you can collect marker information using the nputrace and npu-monitor subcommands of msMonitor.
 
-The nputrace subcommand requires setting the `msprof-tx` parameter, along with the `mstx_domain_include` or `mstx_domain_exclude` parameter to filter the domain of the marker data. Example:
+The nputrace subcommand requires setting `--msprof-tx`, along with `--mstx-domain-include` or `--mstx-domain-exclude` to filter the domain of the marker data. Example:
 
 ```bash
 dyno --certs-dir NO_CERTS nputrace --msprof-tx ...
@@ -326,7 +326,7 @@ dyno --certs-dir NO_CERTS npu-monitor --npu-monitor-start --mspti-activity-kind 
 
 In multi-device model scenarios, parallel strategy communication group information is typically required to correctly analyze communication performance issues.
 
-When torch calls the `new_group` interface to create a communication group, user-defined information such as `group_name` and `hccl_buffer_size` can be passed through the `pg_options` parameter. In TorchNPU, the object corresponding to the `pg_options` parameter is `torch_npu._C_.distributed_c10d.ProcessGroupHccl.Options`. By setting `group_name` in this object, the communication group information can be viewed in msMonitor.
+When torch calls the `new_group` interface to create a communication group, user-defined information such as `group_name` and `hccl_buffer_size` can be passed through the `pg_options` parameter. In TorchNPU, the object corresponding to the `pg_options` parameter is ` `torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options`. By setting`group_name` in this object, the communication group information can be viewed in msMonitor.
 
 For a detailed introduction to the `new_group` interface, see "[Groups](https://docs.pytorch.org/docs/2.9/distributed.html#torch.distributed.new_group)".
 

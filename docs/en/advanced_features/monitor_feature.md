@@ -6,13 +6,13 @@ Monitor is a set of APIs integrated in MindStudio Monitor. You can call these AP
 
 ## Preparations
 
-Install msMonitor. For details, see [msMonitor Installation Guide](../install_guide/msmonitor_install_guide.md). You are advised to download the software package for installation.
+Install msMonitor. For details, see [msMonitor Installation Guide](../install_guide/msmonitor_install_guide.md).
 
 ## Monitor Functions
 
 **Function**
 
-Provides simple and easy-to-use interfaces for collecting performance data such as compute operators, communication operators, APIs, Runtime APIs, and Mstx. You can select the metrics to collect as needed. In addition, it supports collecting device-level metrics (Power, Temp) of the NPU card and metrics of each hardware layer (AICore frequency/utilization, AICPU maximum/current frequency and utilization, HBM on-chip memory frequency/capacity/usage/bandwidth/temperature, etc.) through the DCMI interface, and supports exporting the results in Chrome Trace JSON format for visualization and analysis by hardware layer in the form of timeline bar charts (operator duration) plus curves (device metric change trends) in `chrome://tracing` or Perfetto.
+Provides simple and easy-to-use interfaces for collecting performance data such as compute operators, communication operators, APIs, Runtime APIs, and Mstx. You can select the metrics to collect as needed. In addition, it supports collecting device-level metrics (Power, Temp) of the NPU card and metrics of each hardware layer (AI Core frequency/utilization, AI CPU maximum/current frequency and utilization, HBM on-chip memory frequency/capacity/usage/bandwidth/temperature, etc.) through the DCMI interface, and supports exporting the results in Chrome Trace JSON format for visualization and analysis by hardware layer in the form of timeline bar charts (operator duration) plus curves (device metric change trends) in `chrome://tracing` or Perfetto.
 
 **API Description**
 
