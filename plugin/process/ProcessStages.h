@@ -51,5 +51,6 @@ class TraceExporter
     virtual void UpdateGroups(const GroupSnapshot &) {}
     virtual void WriteStep(StepDataPtr step) = 0;
     virtual void Flush() {}
+    virtual void Discard() noexcept {}
 };
 }  // namespace msmonitor::process

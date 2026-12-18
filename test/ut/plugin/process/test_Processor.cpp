@@ -114,13 +114,16 @@ class RecordingTrace final : public TraceExporter
     void WriteStep(StepDataPtr step) override
     {
         steps.push_back(step->boundary.stepId);
-        if (onWrite)
-        {
-            onWrite();
-        }
+        onWrite();
     }
+    void Flush() override { onFlush(); }
+    void UpdateGroups(const GroupSnapshot &) override { onGroups(); }
+    void Discard() noexcept override { discarded = true; }
 
-    std::function<void()> onWrite;
+    std::function<void()> onWrite = [] {};
+    std::function<void()> onFlush = [] {};
+    std::function<void()> onGroups = [] {};
+    bool discarded{false};
     std::vector<std::uint64_t> steps;
 };
 
@@ -553,6 +556,74 @@ TEST_F(ProcessorTest, FollowsAppendsAndRotatedFilesUntilStopped)
     EXPECT_EQ(analyser.lines, (std::vector<std::string>{"{\"id\":1}", "{\"id\":2}"}));
     EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
     EXPECT_EQ(trace.steps, metrics.steps);
+}
+
+TEST_F(ProcessorTest, TraceFailureUnblocksFullQueueAndKeepsMetricsAcrossPolls)
+{
+    const std::string active = "msmonitor_10_100_2.jsonl";
+    Append(active, "{}\n{}\n{}\n{}\n");
+    trace.onWrite = [] { throw std::runtime_error("trace sink failed"); };
+    Processor processor(options, analyser, metrics, trace);
+    unsigned polls = 0;
+    analyser.onBatch = [&](const ReadBatch &)
+    {
+        if (++polls == 1)
+        {
+            Append(active, "{}\n");
+        }
+        else
+        {
+            processor.RequestStop();
+        }
+    };
+
+    EXPECT_NO_THROW(processor.Run());
+    EXPECT_TRUE(trace.discarded);
+    EXPECT_EQ(trace.steps, std::vector<std::uint64_t>{1});
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2, 3, 4, 5}));
+}
+
+TEST_F(ProcessorTest, TraceGroupFailureKeepsMetrics)
+{
+    Append("msmonitor_10_100_2.jsonl", "{}\n{}\n");
+    trace.onGroups = [] { throw std::runtime_error("trace groups failed"); };
+    Processor processor(options, analyser, metrics, trace);
+    processor.PublishGroups({});
+    analyser.onBatch = [&](const ReadBatch &) { processor.RequestStop(); };
+
+    EXPECT_NO_THROW(processor.Run());
+    EXPECT_TRUE(trace.discarded);
+    EXPECT_TRUE(trace.steps.empty());
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
+}
+
+TEST_F(ProcessorTest, TraceFlushFailureIsNotRetriedAtShutdown)
+{
+    Append("msmonitor_10_100_2.jsonl", "{}\n");
+    unsigned flushes = 0;
+    trace.onFlush = [&]
+    {
+        ++flushes;
+        throw std::runtime_error("trace flush failed");
+    };
+    Processor processor(options, analyser, metrics, trace);
+    processor.RequestOutputFlush();
+    analyser.onBatch = [&](const ReadBatch &) { processor.RequestStop(); };
+
+    EXPECT_NO_THROW(processor.Run());
+    EXPECT_TRUE(trace.discarded);
+    EXPECT_EQ(flushes, 1U);
+    EXPECT_EQ(metrics.steps, std::vector<std::uint64_t>{1});
+}
+
+TEST_F(ProcessorTest, PropagatesTraceFailureWhenMetricsDisabled)
+{
+    options.enableMetric = false;
+    Append("msmonitor_10_100_2.jsonl", "{}\n");
+    trace.onWrite = [] { throw std::runtime_error("trace sink failed"); };
+    Processor processor(options, analyser, metrics, trace);
+    analyser.onBatch = [&](const ReadBatch &) { processor.RequestStop(); };
+    EXPECT_THROW(processor.Run(), std::runtime_error);
 }
 
 TEST_F(ProcessorTest, PropagatesExporterFailureWithBoundedQueues)

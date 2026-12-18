@@ -82,6 +82,7 @@ class RankWorker
         options.pollInterval = config.pollInterval;
         options.emptyPollGrace = config.jsonlDumpInterval + config.pollInterval;
         options.queueCapacity = config.queueCapacity;
+        options.enableMetric = config.enableMetric;
         options.recursiveInput = false;
         options.onLiveStep = [&firstStepComplete](const process::StepDataOutput &) { firstStepComplete.store(true); };
         analyser_ = std::make_unique<process::StepDataAnalyser>(

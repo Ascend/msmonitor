@@ -87,7 +87,7 @@ struct Processor::Impl
     }
 
    private:
-    // Each consumer drains its own queue and reports failures with the current step.
+    // Each consumer owns its queue and exporter.
     template <typename FinishExport>
     std::thread StartExportWorker(const char *stage, StepQueue &queue, FinishExport finish)
     {
@@ -104,6 +104,13 @@ struct Processor::Impl
                 }
                 catch (...)
                 {
+                    if (&queue == &traceQueue_ && options_.enableMetric)
+                    {
+                        queue.Cancel();
+                        traceExporter_.Discard();
+                        LogFailure("Trace disabled, metrics continue", stage, std::current_exception());
+                        return;
+                    }
                     Fail(stage, std::current_exception());
                 }
             });
@@ -173,11 +180,12 @@ struct Processor::Impl
         {
             options_.onLiveStep(*step);
         }
-        if (!metricQueue_.Push([this, step] { metricExporter_.ExportStep(*step); }) ||
-            !traceQueue_.Push([this, step] { traceExporter_.WriteStep(step); }))
+        if (!metricQueue_.Push([this, step] { metricExporter_.ExportStep(*step); }))
         {
             throw std::runtime_error("consumer queue closed");
         }
+        // A failed trace worker closes only its own queue when metrics are enabled.
+        traceQueue_.Push([this, step] { traceExporter_.WriteStep(step); });
         if (flushAfterStep_ && step->boundary.stepId == *flushAfterStep_)
         {
             EnqueueOutputFlush();
@@ -212,7 +220,7 @@ struct Processor::Impl
     }
 
     // Keep the first error, unblock producers, then rethrow after joining. Branches have no atomic rollback.
-    void Fail(const char *stage, std::exception_ptr error, const StepDataOutput *step = nullptr)
+    void Fail(const char *stage, std::exception_ptr error)
     {
         {
             std::lock_guard<std::mutex> lock(errorMutex_);
@@ -224,20 +232,22 @@ struct Processor::Impl
         }
         CloseQueues();
         RequestStop();
-        const auto stepContext = step ? ", step: " + std::to_string(step->boundary.stepId) : std::string{};
+        LogFailure("Process failed", stage, error);
+    }
+
+    void LogFailure(const char *message, const char *stage, const std::exception_ptr &error) const
+    {
         try
         {
             std::rethrow_exception(error);
         }
         catch (const std::exception &e)
         {
-            LOG(ERROR) << "Process failed, rank: " << options_.rank << ", stage: " << stage << stepContext << ": "
-                       << e.what();
+            LOG(ERROR) << message << ", rank: " << options_.rank << ", stage: " << stage << ": " << e.what();
         }
         catch (...)
         {
-            LOG(ERROR) << "Process failed, rank: " << options_.rank << ", stage: " << stage << stepContext
-                       << ": unknown exception";
+            LOG(ERROR) << message << ", rank: " << options_.rank << ", stage: " << stage << ": unknown exception";
         }
     }
 

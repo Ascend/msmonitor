@@ -59,6 +59,7 @@ struct Options
     std::chrono::milliseconds emptyPollGrace{std::chrono::seconds{30}};
     bool recursiveInput{true};
     std::function<void(const StepDataOutput &)> onLiveStep{};
+    bool enableMetric{true};
 };
 
 struct JsonlLine

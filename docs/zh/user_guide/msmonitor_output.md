@@ -292,6 +292,8 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 
 processor 先在目标目录中写入临时文件，默认使用 gzip 级别 1 压缩。写完后通过硬链接发布最终文件，避免读到未写完的 Trace。请确保 Trace 所在的文件系统支持硬链接。
 
+同时导出 Trace 和 Metric 时，如果 processor 无法为某个 Rank 预留 Trace 目录，或 Trace 导出线程遇到异常，processor 会记录错误并停用该 Rank 的 Trace，尚未写出的 Trace 会被丢弃。只要 Metric 输出正常，该 Rank 仍会继续写入或上报指标。重建该 Rank 的处理线程时会重新尝试导出 Trace。
+
 `--trace-keep-files` 默认让每个 Rank 保留本次运行最近写入的 100 份 Trace。设为 `0` 时不自动清理。
 
 保留份数相同时，按单步分文件会缩短可回溯的步数范围。本地 Trace 清理后，Grafana 中仍可能查到对应的历史指标。
