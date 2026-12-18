@@ -359,7 +359,7 @@ class L2Queries:
         self.pool = None
         self.pool_lock = Lock()
 
-    def parallel_partitions(self, batches):
+    def parallel_partitions(self, batches, worker=remote_partition):
         workers = worker_count()
         with self.pool_lock:
             if self.pool is None:
@@ -368,7 +368,7 @@ class L2Queries:
         try:
             # Executor.map on Python 3.12 submits its whole input eagerly.
             while window := tuple(islice(batches, 2 * workers)):
-                yield from pool.map(remote_partition, repeat(self.prom.url), window)
+                yield from pool.map(worker, repeat(self.prom.url), window)
         except BrokenProcessPool:
             with self.pool_lock:
                 if self.pool is pool:
