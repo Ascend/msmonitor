@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "ProcessTimeUtil.h"
 #include "TraceWriters.h"
 
 namespace msmonitor::process
@@ -75,9 +76,21 @@ void StepTraceExporter::Flush()
         directoryName += "_" + std::to_string(lastStep);
     }
     const bool chrome = options_.format == TraceFormat::ChromeTrace;
-    const auto rankName = "rank_" + std::to_string(rank);
-    const auto directory = options_.outputDir / directoryName / rankName;
-    const auto fileName = chrome ? "trace.json" : rankName + "_trace.db";
+    const auto directory = options_.outputDir / directoryName;
+    // All ranks share the per-step directory: the rank is already the last segment of the filename, so a separate
+    // rank_<id> directory would only add one level of nesting without disambiguating anything.
+    // The filename shares its source with the JSONL stream: collector pid + export moment. The pid identifies the
+    // collector process (stable for the worker lifetime) and the moment keeps every export unique across training
+    // runs; chrome trace and db outputs differ only in the extension.
+    // Monotonic guard: two exports within the same millisecond or a regressed clock (0) bump the stamp by 1ms.
+    auto stamp = NowStampMilliseconds();
+    if (stamp <= lastStamp_)
+    {
+        stamp = lastStamp_ + 1;
+    }
+    lastStamp_ = stamp;
+    const auto fileName = "msmonitor_trace_" + std::to_string(first.processId) + "_" + std::to_string(stamp) + "_" +
+                          std::to_string(rank) + (chrome ? ".json" : ".db");
     const auto output = directory / fileName;
     const auto staging = directory / ("." + fileName + ".tmp");
     {
@@ -121,12 +134,6 @@ void StepTraceExporter::Flush()
                 if (std::filesystem::is_empty(parent))
                 {
                     std::filesystem::remove(parent);
-                    const auto stepDirectory = parent.parent_path();
-                    if (std::filesystem::is_directory(std::filesystem::symlink_status(stepDirectory)) &&
-                        std::filesystem::is_empty(stepDirectory))
-                    {
-                        std::filesystem::remove(stepDirectory);
-                    }
                 }
             }
             traceFiles_.pop_front();

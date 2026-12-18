@@ -205,6 +205,20 @@ def validate_output(cfg: MonitorConfig) -> None:
     cfg.state_dir = str(state_path)
 
 
+def _require_readable_file(option: str, value: str) -> None:
+    """校验凭证/证书参数指向可读且非空的文件，避免拉起进程后才在原生侧失败。"""
+    path = Path(value).expanduser()
+    try:
+        if not path.is_file():
+            raise ConfigError("{} must point to a readable file: {}".format(option, value))
+        if path.stat().st_size == 0:
+            raise ConfigError("{} must not point to an empty file: {}".format(option, value))
+        with path.open("rb"):
+            pass
+    except OSError as error:
+        raise ConfigError("{} must point to a readable file: {}".format(option, value)) from error
+
+
 def validate_collector(cfg: MonitorConfig) -> None:
     """校验 collector 侧参数。"""
     if "metric" in cfg.monitor_target:
@@ -226,6 +240,10 @@ def validate_collector(cfg: MonitorConfig) -> None:
             if "?" in cfg.remote_write_url or "#" in cfg.remote_write_url:
                 raise ConfigError("A dedicated center address cannot include a query or fragment")
             cfg.remote_write_url = cfg.remote_write_url.rstrip("/") + "/insert/10/prometheus/api/v1/write"
+        if cfg.token_file:
+            _require_readable_file("--token-file", cfg.token_file)
+        if cfg.ca_file:
+            _require_readable_file("--ca-file", cfg.ca_file)
     if cfg.trace_steps_per_file < 0:
         raise ConfigError("--trace-steps-per-file must not be negative")
     if cfg.trace_keep_files < 0:

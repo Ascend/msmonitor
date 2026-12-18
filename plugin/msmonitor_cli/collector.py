@@ -199,29 +199,29 @@ def main() -> int:
     import pwd
 
     # 日志文件编码装不下中文时用转义代替抛异常，避免日志行里的路径让子进程直接退出
+    # 两入口的日志初始化样板有意保持一致，屏蔽 duplicate-code
+    # pylint: disable=duplicate-code
     harden_output(sys.stdout, sys.stderr)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    # pylint: enable=duplicate-code
     state_dir = STATE_DIR
     state_dir.mkdir(parents=True, exist_ok=True)
 
     from msmonitor_cli import msmonitor_cli_C as ipc  # pylint: disable=no-name-in-module
 
     if not ipc.serve_start("dynolog"):
-        print(
-            "failed to start msmonitor collector",
-            file=sys.stderr,
-        )
+        logging.error("failed to start msmonitor collector")
         return 1
 
     # The native IPC endpoint uses the account home even when HOME is overridden.
     sock_path = Path(pwd.getpwuid(os.getuid()).pw_dir) / "{}.sock".format(ipc.serve_name())
     (state_dir / SOCKET_FILE).write_text(str(sock_path), encoding="utf-8")
     (state_dir / READY_FILE).write_text(str(os.getpid()), encoding="utf-8")
-    print(
-        "=== msmonitor collector start {} pid={} socket={} ===".format(
-            time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), sock_path
-        ),
-        flush=True,
-    )
+    logging.info("=== msmonitor collector start pid=%s socket=%s ===", os.getpid(), sock_path)
 
     stop = install_stop_signals()
 
@@ -245,20 +245,24 @@ def main() -> int:
                     doc = json.loads(payload)
                 except (TypeError, ValueError):
                     ipc.serve_reply(src, MSG_CTRL, "err:bad payload")
-                    print("ctrl from {}: bad payload".format(src), flush=True)
+                    logging.info("ctrl from %s: bad payload", src)
                     continue
                 ok = apply_ctrl(state, doc)
                 ack = _ctrl_ack(doc, state) if ok else "err:incomplete"
                 ipc.serve_reply(src, MSG_CTRL, ack)
-                # 把收到的配置压成一行写入日志，排查"配置有没有到、内容是什么"只看这里
-                print(
-                    "ctrl from {}: enabled={} result={} reply={}".format(
-                        src,
-                        doc.get("enabled"),
-                        ack,
-                        " ".join(str(doc.get("reply") or "").split()),
-                    ),
-                    flush=True,
+                # 把收到的命令压成一行写入日志，排查"命令有没有到、内容是什么"只看这里；
+                # enabled 转成可读命令名，reply 原样保留并套双引号，便于和前后字段区分
+                command = (
+                    "group_request"
+                    if "group_request" in doc
+                    else ("collect_start" if doc.get("enabled") else "collect_stop")
+                )
+                logging.info(
+                    "ctrl from %s: cmd=%s result=%s reply=\"%s\"",
+                    src,
+                    command,
+                    ack,
+                    " ".join(str(doc.get("reply") or "").split()),
                 )
                 continue
 

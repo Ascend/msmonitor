@@ -76,15 +76,15 @@ KDE 在单个 Rank 的单个 Step 内分组计算。每组有效样本少于 12 
 
 ### 2.2 事件时间线（Trace）
 
-找到可疑的 Rank 和 Step 后，打开训练节点导出的 `trace.json`，查看该 Rank 上的 Host、Device 打点以及计算、通信事件的先后和重叠关系。可使用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document)，或在 [Perfetto UI](https://ui.perfetto.dev/) 中选择 **Open trace file** 导入文件。
+找到可疑的 Rank 和 Step 后，打开训练节点导出的 Trace 文件（文件名与 JSONL 同源：`msmonitor_trace_<pid>_<timestamp>_<rank>.json`），查看该 Rank 上的 Host、Device 打点以及计算、通信事件的先后和重叠关系。可使用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document)，或在 [Perfetto UI](https://ui.perfetto.dev/) 中选择 **Open trace file** 导入文件。
 
 在采集节点的 `--output-dir` 下按作业查找 Trace。以下示例为作业 `job-1` 的 rank 0、step 1–5。
 
 ```text
-<output-dir>/job-1/trace/step_1_5/rank_0/trace.json
+<output-dir>/job-1/trace/step_1_5/msmonitor_trace_<pid>_<timestamp>_0.json
 ```
 
-设置 `--trace-steps-per-file 1` 后，每步单独保存为 `trace.json`，格式仍为 Chrome Trace JSON。已有 [MindStudio DB](msmonitor_output.md#43-mindstudio-db) 文件时，请用 **MindStudio Insight** 打开。
+设置 `--trace-steps-per-file 1` 后，每步单独保存，格式仍为 Chrome Trace JSON。已有 [MindStudio DB](msmonitor_output.md#43-mindstudio-db) 文件时，请用 **MindStudio Insight** 打开。
 
 各泳道的含义见[时间线泳道说明](msmonitor_output.md#42-时间线泳道说明)。
 
@@ -240,7 +240,7 @@ msmonitor collect stop
 msmonitor stop
 ```
 
-`stop` 先回收 processor，再向 collector 下发停止配置后回收 collector，并清理 `~/.msmonitor` 下的运行时状态文件。若要确保所有训练进程都收到停止配置，先执行 `msmonitor collect stop`，再执行 `msmonitor stop`。
+`stop` 先向 collector 下发停止配置并回收 collector，再停止 processor 并等待其处理完自行退出（不会超时强行终止），最后清理 `~/.msmonitor` 下的运行时状态文件。若要确保所有训练进程都收到停止配置，先执行 `msmonitor collect stop`，再执行 `msmonitor stop`。
 
 ### 输出结果文件说明
 
@@ -253,7 +253,7 @@ msmonitor stop
 ```text
 <output-dir>/<job-id>/
 ├── jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl
-├── trace/step_1_5/rank_<rank>/trace.json
+├── trace/step_1_5/msmonitor_trace_<pid>_<timestamp>_<rank>.json
 └── log/
 ```
 

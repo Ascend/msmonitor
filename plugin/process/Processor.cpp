@@ -111,8 +111,16 @@ struct Processor::Impl
     void ReadJsonlAndPublishSteps()
     {
         const EmitStepData publish = [this](StepDataPtr step) { EnqueueStepForExport(std::move(step)); };
-        const auto analyseLine = [this](const JsonlLine &line)
+        bool firstRecordLogged = false;
+        const auto analyseLine = [this, &firstRecordLogged](const JsonlLine &line)
         {
+            if (!firstRecordLogged)
+            {
+                firstRecordLogged = true;
+                LOG(INFO) << "Process first JSONL record, rank: " << options_.rank
+                          << ", pid: " << (options_.processId ? std::to_string(*options_.processId) : "-")
+                          << ", file: " << line.file.string() << ", line: " << line.lineNumber;
+            }
             try
             {
                 analyser_.ProcessLine(line);

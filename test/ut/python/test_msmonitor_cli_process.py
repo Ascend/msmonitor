@@ -19,7 +19,6 @@
 运行：python -m unittest discover -s test/ut/python -p "test_msmonitor_cli_process.py"
 """
 
-import io
 import os
 import shutil
 import subprocess
@@ -40,16 +39,28 @@ from msmonitor_cli.config import MonitorConfig  # noqa: E402
 class StopAllTest(unittest.TestCase):
     """_stop_all 是 ``msmonitor stop`` 与 ``--follow`` Ctrl+C 的公共路径。"""
 
+    def setUp(self):
+        super().setUp()
+        self._stop_calls = []
+
     def _stop_all(self, running, socket_path=Path("/collector.sock"), send=(True, "")):
         state_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, state_dir, ignore_errors=True)
         cfg = MonitorConfig(state_dir=state_dir, output_dir=tempfile.gettempdir())
         with (
-            mock.patch.object(commands, "_stop_processor", return_value=11),
+            mock.patch.object(
+                commands,
+                "_stop_processor",
+                side_effect=lambda _cfg: self._stop_calls.append("processor") or 11,
+            ),
             mock.patch.object(commands, "_running_pid", return_value=running),
             mock.patch.object(commands, "_socket_path", return_value=socket_path),
-            mock.patch.object(commands, "_send_ctrl", return_value=send) as send_ctrl,
-            mock.patch.object(commands, "_terminate") as terminate,
+            mock.patch.object(
+                commands, "_send_ctrl", side_effect=lambda *_: self._stop_calls.append("send_ctrl") or send
+            ) as send_ctrl,
+            mock.patch.object(
+                commands, "_terminate", side_effect=lambda _pid: self._stop_calls.append("terminate")
+            ) as terminate,
             mock.patch.object(commands, "_purge_runtime_files") as purge,
             mock.patch.object(commands, "_remove_started_config") as remove_config,
         ):
@@ -59,6 +70,8 @@ class StopAllTest(unittest.TestCase):
     def test_stop_all_should_only_clean_state_when_collector_is_not_running(self):
         result, send_ctrl, terminate, purge, remove_config = self._stop_all(running=None)
         self.assertEqual(result, (11, None, True))
+        # collector 已不在时也要等 processor 收尾，不能跳过直接清状态
+        self.assertEqual(self._stop_calls, ["processor"])
         send_ctrl.assert_not_called()
         terminate.assert_not_called()
         purge.assert_called_once()
@@ -67,6 +80,8 @@ class StopAllTest(unittest.TestCase):
     def test_stop_all_should_send_stop_config_then_reap_collector_when_running(self):
         result, send_ctrl, terminate, purge, remove_config = self._stop_all(running=22)
         self.assertEqual(result, (11, 22, True))
+        # 停止顺序是业务约定：先发停止配置让训练进程收到，再回收 collector，最后等 processor 收尾
+        self.assertEqual(self._stop_calls, ["send_ctrl", "terminate", "processor"])
         send_ctrl.assert_called_once_with(Path("/collector.sock"), {"enabled": False})
         terminate.assert_called_once_with(22)
         purge.assert_called_once()
@@ -93,7 +108,7 @@ class TerminateTest(unittest.TestCase):
             [sys.executable, "-c", "import time; time.sleep(30)"]
         )
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        commands._terminate(proc.pid, timeout_s=5.0)
+        commands._terminate(proc.pid)
         proc.wait(timeout=5)
         self.assertIsNotNone(proc.returncode)
 
@@ -127,10 +142,8 @@ class TerminateTest(unittest.TestCase):
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         self._wait_zombie(proc.pid)
         started = time.time()
-        with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
-            commands._terminate(proc.pid, timeout_s=5.0)
+        commands._terminate(proc.pid)
         self.assertLess(time.time() - started, 1.0)
-        self.assertNotIn("SIGKILL", stderr.getvalue())
         proc.wait()
 
     @unittest.skipUnless(hasattr(os, "waitid"), "requires waitid")

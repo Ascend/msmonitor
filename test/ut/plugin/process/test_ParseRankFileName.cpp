@@ -58,6 +58,22 @@ TEST(ParseRankFileName, DegradesWhenTimestampInvalid)
     EXPECT_EQ(parsed.rank, 7);
     EXPECT_EQ(parsed.processId, 12345U);
     EXPECT_EQ(parsed.timestamp, 0U);
+    EXPECT_FALSE(parsed.timestampValid);
+}
+
+TEST(ShouldReplayFile, SkipsOnlyValidTimestampsAtOrBeforeStartup)
+{
+    RankFile historical;
+    ASSERT_TRUE(ParseRankFileName(std::filesystem::path("msmonitor_12345_20260101010101012_7.jsonl"), historical));
+    ASSERT_TRUE(historical.timestampValid);
+    EXPECT_FALSE(ShouldReplayFile(historical, 20260101010101012U));
+    EXPECT_TRUE(ShouldReplayFile(historical, 20260101010101011U));
+
+    RankFile degraded;
+    ASSERT_TRUE(ParseRankFileName(std::filesystem::path("msmonitor_12345_abc_7.jsonl"), degraded));
+    EXPECT_FALSE(degraded.timestampValid);
+    // Files with an unparsable timestamp skip startup filtering so that no file is dropped
+    EXPECT_TRUE(ShouldReplayFile(degraded, 20260101010101012U));
 }
 
 TEST(ParseRankFileName, RejectsInvalidRank)

@@ -25,6 +25,7 @@ input_dir 和 trace_dir 分别指向当前作业的 JSONL 输入目录和 Trace 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import time
@@ -96,7 +97,15 @@ def _config(args) -> dict:
 
 def main(argv: Optional[List[str]] = None) -> int:
     # 日志文件编码装不下中文时用转义代替抛异常，避免启动信息里的作业名让子进程直接退出
+    # 两入口的日志初始化样板有意保持一致，屏蔽 duplicate-code
+    # pylint: disable=duplicate-code
     harden_output(sys.stdout, sys.stderr)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    # pylint: enable=duplicate-code
     args = _build_parser().parse_args(argv)
 
     from msmonitor_cli import msmonitor_cli_C as ipc  # pylint: disable=no-name-in-module
@@ -104,9 +113,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     start = getattr(ipc, "process_start", None)
     stop = getattr(ipc, "process_stop", None)
     if start is None or stop is None:
-        print(
-            "msmonitor_cli_C extension does not provide process_start/process_stop, data processing not started",
-            file=sys.stderr,
+        logging.error(
+            "msmonitor_cli_C extension does not provide process_start/process_stop, data processing not started"
         )
         return 1
 
@@ -115,29 +123,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         config = _config(args)
         if not start(config):
-            print(
-                "failed to start data processing component: already running",
-                file=sys.stderr,
-            )
+            logging.error("failed to start data processing component: already running")
             return 1
     except Exception as exc:  # 参数不兼容或组件内部失败时给出明确日志
-        print("process_start failed: {}".format(exc), file=sys.stderr)
+        logging.error("process_start failed: %s", exc)
         return 1
 
     # 把 start 传入的进程级参数一次性打进日志：排查"当时用的是哪套配置"只看这一行；
     # remote_write_url 可能带查询串，只记录是否配置。
-    print(
-        "=== msmonitor processor start pid={} input_dir={} job_id={} "
-        "trace_steps_per_file={} trace_keep_files={} monitor_target={} remote_write={} ===".format(
-            os.getpid(),
-            config["input_dir"],
-            args.job_id,
-            args.trace_steps_per_file,
-            args.trace_keep_files,
-            args.monitor_target,
-            "on" if args.remote_write_url else "off",
-        ),
-        flush=True,
+    logging.info(
+        "=== msmonitor processor start pid=%s input_dir=%s job_id=%s "
+        "trace_steps_per_file=%s trace_keep_files=%s monitor_target=%s remote_write=%s ===",
+        os.getpid(),
+        config["input_dir"],
+        args.job_id,
+        args.trace_steps_per_file,
+        args.trace_keep_files,
+        args.monitor_target,
+        "on" if args.remote_write_url else "off",
     )
     control = MonitorConfig(state_dir=os.path.expanduser(DEFAULT_STATE_DIR))
     flush_request = state_file(control.state_dir, TRACE_FLUSH_FILE)
@@ -147,13 +150,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         except FileNotFoundError:
             pass
         except OSError as exc:
-            print(f"could not consume trace flush request: {exc}", file=sys.stderr, flush=True)
+            logging.warning("could not consume trace flush request: %s", exc)
         else:
             ipc.process_request_trace_flush()
         if ipc.process_poll_group_request():
             path = _socket_path(control)
             ok, reason = _send_ctrl(path, {"group_request": True}) if path else (False, "collector unavailable")
-            print("group request:", "sent" if ok else reason, flush=True)
+            logging.info("group request: %s", "sent" if ok else reason)
         # 信号处理在主线程执行，用短 sleep 保证及时响应 SIGTERM
         time.sleep(POLL_INTERVAL_S)
 

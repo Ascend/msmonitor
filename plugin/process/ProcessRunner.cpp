@@ -21,12 +21,15 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
 
 #include "ProcessHeartbeat.h"
 #include "ProcessRunnerDetail.h"
+#include "ProcessTimeUtil.h"
 #include "Processor.h"
 #include "StepDataAnalyser.h"
 #include "metric/StepMetricReporter.h"
@@ -38,6 +41,7 @@ namespace
 {
 
 using detail::ParseRankFileName;
+using process::NowStampMilliseconds;
 using process::Options;
 using process::Processor;
 using RankFile = detail::RankFile;
@@ -66,9 +70,9 @@ class RankWorker
     RankWorker(const RunnerConfig &config, const RankFile &rankFile, std::atomic<bool> &firstStepComplete)
         : rank_(rankFile.rank), processId_(rankFile.processId)
     {
-        LOG(INFO) << "rank worker init: rank=" << rank_ << " pid=" << processId_
-                  << " input_dir=" << config.inputDir.string() << " job_id=" << config.jobId
-                  << " trace=" << config.enableTrace << " metric=" << config.enableMetric;
+        VLOG(1) << "rank worker init: rank=" << rank_ << " pid=" << processId_
+                << " input_dir=" << config.inputDir.string() << " job_id=" << config.jobId
+                << " trace=" << config.enableTrace << " metric=" << config.enableMetric;
 
         Options options;
         options.inputDir = config.inputDir;
@@ -372,6 +376,12 @@ class RankSupervisor
             {
                 continue;
             }
+            // Files stamped no later than startupStamp_ predate this run: skip them instead of replaying history.
+            // Files whose timestamp failed to parse are not filtered here.
+            if (!ShouldReplayFile(rankFile, startupStamp_))
+            {
+                continue;
+            }
             auto found = latestFiles.find(rankFile.rank);
             if (found == latestFiles.end() || rankFile.timestamp > found->second.timestamp)
             {
@@ -407,6 +417,7 @@ class RankSupervisor
             // 遍历不完整时保留现有 worker，等下一轮扫描结果
             return;
         }
+        TrackObservedRanks(latestFiles);
         for (const auto &[rank, file] : latestFiles)
         {
             auto found = workers_.find(rank);
@@ -454,6 +465,24 @@ class RankSupervisor
         }
     }
 
+    // Pre-startup files were already filtered out by the scan; every entry here is JSONL written by this run,
+    // so its rank joins the observed set.
+    void TrackObservedRanks(const std::map<std::int64_t, RankFile> &latestFiles)
+    {
+        for (const auto &entry : latestFiles)
+        {
+            observedRanks_.insert(entry.first);
+        }
+        // Log only when the count changes; a 1s coalescing window avoids bursts when adjacent ranks show up together.
+        if (observedRanks_.size() != reportedObserved_ &&
+            std::chrono::steady_clock::now() - lastObservedLog_ > std::chrono::seconds{1})
+        {
+            reportedObserved_ = observedRanks_.size();
+            lastObservedLog_ = std::chrono::steady_clock::now();
+            LOG(INFO) << "observed_ranks=" << observedRanks_.size();
+        }
+    }
+
     std::atomic<bool> firstStepComplete_{false};
     bool groupRequestIssued_{false};  // PollGroupRequest is serialized by g_runnerMutex.
     std::atomic<std::uint64_t> traceFlushGeneration_{0};
@@ -471,6 +500,13 @@ class RankSupervisor
     std::condition_variable waitCv_;
     std::thread supervisor_;
     std::map<std::int64_t, std::unique_ptr<RankWorker>> workers_;
+
+    // Filename timestamp of the processor startup moment (same format as RotateLogger);
+    // JSONL stamped no later than this predates the run, so the scan skips it and it never joins observed_ranks.
+    std::uint64_t startupStamp_{NowStampMilliseconds()};
+    std::set<std::int64_t> observedRanks_;
+    std::size_t reportedObserved_{0};
+    std::chrono::steady_clock::time_point lastObservedLog_{};
 };
 
 std::mutex g_runnerMutex;

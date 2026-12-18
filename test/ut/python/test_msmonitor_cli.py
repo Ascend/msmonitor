@@ -22,6 +22,7 @@
 
 import io
 import json
+import logging
 import os
 import signal
 import sys
@@ -156,6 +157,15 @@ class ValidateTest(unittest.TestCase):
         cfg = commands.load_config(_args(**kwargs))
         commands._validate(cfg)
 
+    @staticmethod
+    def _credential_files(tmp):
+        """造一份可读的非空 token/CA 文件，供凭证类参数校验使用。"""
+        token = Path(tmp) / "write.token"
+        token.write_text("secret\n", encoding="utf-8")
+        ca = Path(tmp) / "ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+        return str(token), str(ca)
+
     def test_validate_should_reject_memory_when_given(self):
         with self.assertRaises(ConfigError):
             self._validate(mspti_activity_kind="Memory")
@@ -192,12 +202,14 @@ class ValidateTest(unittest.TestCase):
             self._validate(monitor_target="metric")
 
     def test_validate_should_allow_metric_when_center_given(self):
-        self._validate(
-            monitor_target="metric",
-            remote_write_url="https://center/api/write",
-            token_file="/t",
-            ca_file="/ca",
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file, ca_file = self._credential_files(tmp)
+            self._validate(
+                monitor_target="metric",
+                remote_write_url="https://center/api/write",
+                token_file=token_file,
+                ca_file=ca_file,
+            )
 
     def test_metric_accepts_dedicated_center_without_credentials(self):
         for url in (
@@ -210,7 +222,49 @@ class ValidateTest(unittest.TestCase):
             self.assertEqual(cfg.remote_write_url, "http://center:8443/insert/10/prometheus/api/v1/write")
 
     def test_validate_should_allow_metric_with_system_trust(self):
-        self._validate(monitor_target="metric", remote_write_url="https://center/api/write", token_file="/t")
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file, _ = self._credential_files(tmp)
+            self._validate(monitor_target="metric", remote_write_url="https://center/api/write", token_file=token_file)
+
+    def test_validate_should_reject_missing_token_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ConfigError, "--token-file must point to a readable file"):
+                self._validate(
+                    monitor_target="metric",
+                    remote_write_url="https://center/api/write",
+                    token_file=str(Path(tmp) / "absent.token"),
+                )
+
+    def test_validate_should_reject_directory_as_token_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ConfigError, "--token-file must point to a readable file"):
+                self._validate(
+                    monitor_target="metric",
+                    remote_write_url="https://center/api/write",
+                    token_file=tmp,
+                )
+
+    def test_validate_should_reject_empty_token_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / "empty.token"
+            token_file.write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "--token-file must not point to an empty file"):
+                self._validate(
+                    monitor_target="metric",
+                    remote_write_url="https://center/api/write",
+                    token_file=str(token_file),
+                )
+
+    def test_validate_should_reject_missing_ca_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file, _ = self._credential_files(tmp)
+            with self.assertRaisesRegex(ConfigError, "--ca-file must point to a readable file"):
+                self._validate(
+                    monitor_target="metric",
+                    remote_write_url="https://center/api/write",
+                    token_file=token_file,
+                    ca_file=str(Path(tmp) / "absent.pem"),
+                )
 
     def test_trace_accepts_original_job_id(self):
         cfg = commands.load_config(_args(monitor_target="trace", job_id="team/train"))
@@ -769,6 +823,22 @@ class ProcessorTest(unittest.TestCase):
 class ProcessorMainTest(unittest.TestCase):
     """数据处理子进程入口：参数到扩展 dict 的映射与 start/stop 生命周期。"""
 
+    def setUp(self):
+        super().setUp()
+        root = logging.getLogger()
+        self._root_handlers = list(root.handlers)
+        self._root_level = root.level
+
+    def tearDown(self):
+        # main() 里的 basicConfig 只在首次调用时生效，恢复 root handlers/level，
+        # 防止日志配置跨用例泄漏影响后续断言
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if handler not in self._root_handlers:
+                root.removeHandler(handler)
+        root.setLevel(self._root_level)
+        super().tearDown()
+
     @staticmethod
     def _parse(argv):
         return processor._build_parser().parse_args(argv)
@@ -865,15 +935,20 @@ class ProcessorMainTest(unittest.TestCase):
         ipc = SimpleNamespace(process_start=_boom, process_stop=lambda: None)
         raw = io.BytesIO()
         stream = io.TextIOWrapper(raw, encoding="ascii")
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(processor, "DEFAULT_STATE_DIR", tmp),
-            mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc}),
-            mock.patch("sys.stdout", new=stream),
-            mock.patch("sys.stderr", new=stream),
-        ):
-            self.assertEqual(processor.main(["--output-dir", "/d", "--job-id", "job-1"]), 1)
-            stream.flush()
+        handler = logging.StreamHandler(stream)
+        logging.getLogger().addHandler(handler)
+        try:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(processor, "DEFAULT_STATE_DIR", tmp),
+                mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc}),
+                mock.patch("sys.stdout", new=stream),
+                mock.patch("sys.stderr", new=stream),
+            ):
+                self.assertEqual(processor.main(["--output-dir", "/d", "--job-id", "job-1"]), 1)
+                stream.flush()
+        finally:
+            logging.getLogger().removeHandler(handler)
         self.assertIn(b"\\u542f\\u52a8", raw.getvalue())
 
     def test_main_should_start_then_stop_when_signaled(self):

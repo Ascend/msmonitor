@@ -31,6 +31,9 @@ struct RankFile
     std::uint64_t processId{0};
     // 文件名里的时间戳是 17 位定宽，可直接比较，省掉逐文件 stat
     std::uint64_t timestamp{0};
+    // True when the timestamp segment parsed; on failure timestamp degrades to 0 and the file is still processed,
+    // only without startup filtering.
+    bool timestampValid{false};
     std::filesystem::path path;
 };
 
@@ -64,8 +67,13 @@ inline bool ParseRankFileName(const std::filesystem::path &path, RankFile &rankF
     }
 
     std::uint64_t timestamp = 0;
+    bool timestampValid = false;
     auto stampResult = std::from_chars(body.data() + first + 1, body.data() + last, timestamp);
-    if (stampResult.ec != std::errc() || stampResult.ptr != body.data() + last)
+    if (stampResult.ec == std::errc() && stampResult.ptr == body.data() + last)
+    {
+        timestampValid = true;
+    }
+    else
     {
         // 时间戳缺失或非数字时不丢文件，退化为最小值参与比较
         timestamp = 0;
@@ -78,8 +86,16 @@ inline bool ParseRankFileName(const std::filesystem::path &path, RankFile &rankF
         return false;
     }
 
-    rankFile = RankFile{rank, processId, timestamp, path};
+    rankFile = RankFile{rank, processId, timestamp, timestampValid, path};
     return true;
+}
+
+// Only files stamped later than the processor startup moment are replayed; older ones would replay history;
+// files whose timestamp failed to parse (timestamp degrades to 0) are kept and still replayed, preserving the
+// "never drop a file" contract of the parsing layer.
+inline bool ShouldReplayFile(const RankFile &file, std::uint64_t startupStamp)
+{
+    return !file.timestampValid || file.timestamp > startupStamp;
 }
 
 }  // namespace msmonitor::process_runner::detail

@@ -135,7 +135,7 @@ def _pid_alive(pid: int) -> bool:
     """进程是否仍在运行；已退出但尚未被父进程回收的僵尸进程视为已退出。
 
     ``os.kill(pid, 0)`` 对僵尸进程同样成功。``--follow`` 模式下 msmonitor 自己就是
-    两个子进程的父进程，不区分僵尸态会让停止逻辑白等到超时并误报 SIGKILL。
+    两个子进程的父进程，不区分僵尸态会让停止逻辑一直等待已退出的子进程。
     """
     if pid <= 0:
         return False
@@ -492,28 +492,39 @@ def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) 
     return proc.pid, log_path
 
 
-def _terminate(pid: int, timeout_s: float = 5.0) -> None:
-    """SIGTERM 让进程自行收尾，超时仍未退出再 SIGKILL。"""
+STOP_DRAIN_WARN_S = 30.0
+
+
+def _terminate(pid: int) -> None:
+    """SIGTERM 后等待进程把已落盘数据处理完并自行退出，不强杀。
+
+    数据完整性优先于退出速度：排空可能慢（NFS 写、网络阻塞），等待无上限，
+    但先输出等待提示、超时后再告警一次，避免用户面对无输出的挂起无法判断。
+    """
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
         return
-    deadline = time.time() + timeout_s
-    while time.time() < deadline and _pid_alive(pid):
+    print("waiting for pid {} to drain and exit ...".format(pid), flush=True)
+    waited = 0.0
+    warned = False
+    while _pid_alive(pid):
         time.sleep(0.05)
-    if _pid_alive(pid):
-        print("warning: process {} did not exit on SIGTERM, sending SIGKILL".format(pid), file=sys.stderr)
-        try:
-            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except OSError:
-            pass
+        waited += 0.05
+        if waited >= STOP_DRAIN_WARN_S and not warned:
+            print(
+                "pid {} still exiting after {:.0f}s, keep waiting; "
+                "kill it manually only if it is definitely stuck".format(pid, waited),
+                flush=True,
+            )
+            warned = True
 
 
-def _stop_processor(cfg: MonitorConfig, timeout_s: float = 5.0) -> Optional[int]:
-    """回收数据处理子进程，返回被回收的 pid。"""
+def _stop_processor(cfg: MonitorConfig) -> Optional[int]:
+    """等待数据处理子进程处理完并退出，返回被回收的 pid。"""
     pid = _running_processor_pid(cfg)
     if pid:
-        _terminate(pid, timeout_s)
+        _terminate(pid)
     try:
         _processor_pid_path(cfg).unlink()
     except OSError:
@@ -630,20 +641,17 @@ def _silence_stdout() -> None:
 
 
 def _stop_all(cfg: MonitorConfig) -> Tuple[Optional[int], Optional[int], bool]:
-    """回收 processor 与 collector，并清理运行时状态。
+    """停止 collector 后等 processor 处理完退出，并清理运行时状态。
 
     返回 ``(processor pid, collector pid, 停止配置是否送达)``；对应进程未运行时 pid 为 None。
     """
-    processor_pid = _stop_processor(cfg)
     pid = _running_pid(cfg)
-    if not pid:
-        _purge_runtime_files(cfg)
-        _remove_started_config(cfg)
-        return processor_pid, None, True
-
-    sock_path = _socket_path(cfg)
-    delivered = sock_path is not None and _send_ctrl(sock_path, {"enabled": False})[0]
-    _terminate(pid)
+    delivered = True
+    if pid:
+        sock_path = _socket_path(cfg)
+        delivered = sock_path is not None and _send_ctrl(sock_path, {"enabled": False})[0]
+        _terminate(pid)
+    processor_pid = _stop_processor(cfg)
     _purge_runtime_files(cfg)
     _remove_started_config(cfg)
     return processor_pid, pid, delivered

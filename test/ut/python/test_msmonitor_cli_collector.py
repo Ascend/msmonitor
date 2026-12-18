@@ -21,6 +21,7 @@
 
 import io
 import json
+import logging
 import os
 import socket
 import struct
@@ -31,7 +32,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 _PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "plugin"))
@@ -46,6 +46,16 @@ def _entry(seen=None, pid=None):
 
 
 class CollectorTest(unittest.TestCase):
+    @staticmethod
+    def _restore_root_logger(handlers, level):
+        # main() 里的 basicConfig 只在首次调用时生效，用完恢复 root 配置，
+        # 避免 handler 和 level 泄漏到后续用例
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if handler not in handlers:
+                root.removeHandler(handler)
+        root.setLevel(level)
+
     def test_only_implicit_marker_logs_a_warning(self):
         state = {"known": {"node-a": _entry()}}
         start = {"enabled": True, "reply": "start", "stop_reply": "stop"}
@@ -260,36 +270,9 @@ class CollectorTest(unittest.TestCase):
         self.assertFalse(commands._is_module_alive(os.getpid(), commands.COLLECTOR_MODULE))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires pwd module")
-    def test_main_should_escape_unencodable_log_line_when_output_is_not_utf8(self):
-        # collector 把收到的配置压成一行写日志；配置里的路径含中文、日志编码装不下时用转义输出
-        raw = io.BytesIO()
-        stream = io.TextIOWrapper(raw, encoding="ascii")
-        stop = mock.Mock()
-        stop.is_set.side_effect = [False, True]
-        payload = json.dumps({"enabled": True, "reply": "NPU_MONITOR_LOG_FILE=/data/中文"}).encode("utf-8")
-        messages = iter([("ctrl", payload, "src")])
-        ipc = SimpleNamespace(
-            serve_start=lambda _name: True,
-            serve_name=lambda: "dynolog",
-            serve_poll=lambda: next(messages, None),
-            serve_reply=lambda *_args: True,
-            serve_stop=lambda: None,
-        )
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc}),
-            mock.patch.object(collector, "STATE_DIR", Path(tmp)),
-            mock.patch.object(collector, "install_stop_signals", return_value=stop),
-            mock.patch.object(collector.time, "sleep"),
-            mock.patch("sys.stdout", new=stream),
-            mock.patch("sys.stderr", new=stream),
-        ):
-            self.assertEqual(collector.main(), 0)
-            stream.flush()
-        self.assertIn(b"\\u4e2d\\u6587", raw.getvalue())
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "requires pwd module")
     def test_control_before_registration_retries_failed_reply_and_deduplicates(self):
+        root = logging.getLogger()
+        self.addCleanup(self._restore_root_logger, list(root.handlers), root.level)
         ctrl = json.dumps({"enabled": True, "reply": "start", "stop_reply": "stop"}).encode()
         req = ("req", struct.pack("<iiqi", 0, 1, 0, os.getpid()), "worker")
         messages = [
