@@ -139,13 +139,13 @@ class ProcessorMainTest(unittest.TestCase):
             mock.patch.object(commands, "_running_pid", side_effect=[None, 123]),
             mock.patch.object(commands, "_running_processor_pid", return_value=456),
             mock.patch.object(commands, "_socket_path", return_value="/collector.sock"),
-            mock.patch.object(commands, "_send_ctrl", return_value=(True, "ok pending=1 rank=3 pid=137")) as send,
+            mock.patch.object(commands, "_send_ctrl", return_value=(True, "ok pending=1 pid=137")) as send,
         ):
             with self.assertRaisesRegex(ConfigError, "collector is not running"):
                 commands.cmd_collect_stop(SimpleNamespace())
             send.assert_not_called()
             with mock.patch.object(commands.time, "monotonic", side_effect=[0, 0.75, 1]):
-                with self.assertRaisesRegex(ConfigError, "timed out.*training clients.*rank=3 pid=137"):
+                with self.assertRaisesRegex(ConfigError, "timed out.*training clients.*pid=137"):
                     commands.cmd_collect_stop(SimpleNamespace(timeout=1))
             self.assertEqual(send.call_args.args[2], 0.25)
 
@@ -178,15 +178,6 @@ class ProcessorMainTest(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigError, "rank 7"):
                     commands.cmd_collect_stop(SimpleNamespace())
             self.assertEqual(list(Path(state_dir).iterdir()), [])
-            send.return_value = (True, "ok pending=0 MSPTI flush failed for rank=2 pid=100")
-
-            def complete_export(_):
-                request = next(Path(state_dir).iterdir())
-                (request / "done").write_text("ok", encoding="utf-8")
-
-            with mock.patch.object(commands.time, "sleep", side_effect=complete_export):
-                with self.assertRaisesRegex(ConfigError, "MSPTI flush failed for rank=2 pid=100"):
-                    commands.cmd_collect_stop(SimpleNamespace())
             self.assertTrue(send.call_args.args[1]["complete"])
             send.return_value = (False, "no collector")
             with self.assertRaisesRegex(ConfigError, "no collector"):

@@ -39,8 +39,6 @@ const std::string MSG_TYPE_CONTEXT = "ctxt";
 const std::string MSG_TYPE_TRACE_STATUS = "npuTraceStatus";
 const std::string MSG_TYPE_MONITOR_STATUS = "npuMonitorStatus";
 const std::string MSG_TYPE_DATA = "data";
-constexpr int32_t MONITOR_FLUSH_FAILED = -2;
-constexpr int32_t MONITOR_RANK_PRESENT = 2;
 
 // 状态上报信息
 const std::string PROFILER_STATUS = "profiler_status";
@@ -78,8 +76,7 @@ struct NpuStatus
     int32_t queueDepth = 0;
     int32_t rejected = 0;
     // Append-only; keep in sync with dynolog's LibkinetoConfigManager.h.
-    int32_t extended = 0;  // 1 for trace details, 2 for monitor rank
-    int32_t rankId = -1;   // Former tail padding, valid only with MONITOR_RANK_PRESENT.
+    int32_t extended = 0;  // 1 when trace_id/queue_depth/rejected were reported
 };
 
 struct Metadata

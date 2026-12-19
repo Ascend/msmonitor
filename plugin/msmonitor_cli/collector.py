@@ -76,9 +76,6 @@ MSG_MONITOR_STATUS = "npuMonitorStatus"
 _PID_OFFSET_CTXT = 4
 _PID_OFFSET_DEFAULT = 16
 _EXITED = -1
-_MSPTI_FLUSH_FAILED = -2
-# NpuStatus.extended and rankId. Older packets do not carry a global rank.
-_MONITOR_EXT_OFFSET = 80
 
 
 def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
@@ -144,8 +141,6 @@ class _Collection:
         self.parents = {}
         self.writers = {}
         self.idle = set()
-        self.ranks = {}
-        self.flush_failed = set()
 
     def started(self, src, identity, request):
         self.pollers[src] = identity
@@ -165,14 +160,10 @@ class _Collection:
             return
         status = struct.unpack_from("<i", payload)[0]
         key = (src, pid)
-        if len(payload) >= _MONITOR_EXT_OFFSET + 8:
-            extended, rank = struct.unpack_from("<ii", payload, _MONITOR_EXT_OFFSET)
-            if extended == 2 and rank >= 0:
-                self.ranks[key] = rank
         if status == 1:
             self.writers.setdefault(key, _pid_start_time(pid))
             self.idle.discard(key)
-        elif status in (0, _MSPTI_FLUSH_FAILED):
+        elif status == 0:
             # Registration also sends IDLE. Only accept it after stop delivery.
             poller = self._poller(src, pid)
             if poller is None:
@@ -186,8 +177,6 @@ class _Collection:
                 if parent == pid and _pid_alive(parent, started):
                     key = (poller, self.pollers[poller][0])
             self.idle.add(key)
-            if status == _MSPTI_FLUSH_FAILED:
-                self.flush_failed.add((src, pid))
 
     def pending(self, stopped):
         shared = {
@@ -208,13 +197,6 @@ class _Collection:
         )
         return waiting
 
-    def describe(self, clients):
-        # Bound control replies even for a large local worker pool.
-        labels = [f"rank={self.ranks.get(key, '?')} pid={key[1]}" for key in sorted(clients)[:32]]
-        if len(clients) > len(labels):
-            labels.append(f"and {len(clients) - len(labels)} more")
-        return ", ".join(labels)
-
 
 def _ctrl_ack(doc: Dict[str, Optional[object]], state: Dict[str, Optional[object]]) -> str:
     """启动应答区分等待注册和已有活跃客户端。"""
@@ -222,12 +204,15 @@ def _ctrl_ack(doc: Dict[str, Optional[object]], state: Dict[str, Optional[object
         collection = state.get("collection")
         pending = collection.pending(state["delivered"]) if collection else set()
         if pending:
-            return f"ok pending={len(pending)} {collection.describe(pending)}"
+            # Bound the control reply even for a large local worker pool.
+            pids = sorted(pid for _, pid in pending)
+            detail = ", ".join(f"pid={pid}" for pid in pids[:32])
+            if len(pids) > 32:
+                detail += f", and {len(pids) - 32} more"
+            return f"ok pending={len(pids)} {detail}"
         # Do not release the current collection until the CLI has a terminal processor result.
         if "stop_status" in doc and doc.get("complete"):
             state.pop("stop_id")
-        if collection and collection.flush_failed:
-            return f"ok pending=0 MSPTI flush failed for {collection.describe(collection.flush_failed)}"
         return "ok pending=0"
     if doc.get("enabled"):
         count = len(state["armed"])

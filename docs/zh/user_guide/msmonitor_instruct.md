@@ -245,9 +245,9 @@ msmonitor collect stop
 
 `collect stop` 默认等待本节点参与本轮采集的训练进程停止采集。processor 随后重新扫描原始文件，读完尾批，等待各 Rank 完成解析和导出。命令成功返回后，可以复制或上传已启用的本地 Metric 和 Trace 文件。collector 和 processor 保持运行，可继续执行 `msmonitor collect start`。
 
-默认最多等待 300 秒。训练端轮询间隔较长或导出量较大时，可用 `msmonitor collect stop --timeout 600` 将等待时间设为 600 秒。参数取正整数，单位为秒。超时提示会指出正在等待的阶段。若仍有训练进程未确认停止，提示会列出这些进程的 PID 和已知的 Rank。超时后后台仍在处理，请重试 `msmonitor collect stop`。在本轮停止得到最终确认前，`msmonitor collect start` 会被拒绝。
+默认最多等待 300 秒。训练端轮询间隔较长或导出量较大时，可用 `msmonitor collect stop --timeout 600` 将等待时间设为 600 秒。参数取正整数，单位为秒。超时提示会指出正在等待的阶段。若仍有训练进程未确认停止，提示会列出这些进程的 PID。超时后后台仍在处理，请重试 `msmonitor collect stop`。在本轮停止得到最终确认前，`msmonitor collect start` 会被拒绝。
 
-等待超时、MSPTI 最终刷新失败、原始 JSONL 尾行损坏、processor 异常退出或本地导出失败时，命令返回非零退出码。请结合报错和日志检查数据完整性。
+等待超时、原始 JSONL 尾行损坏、processor 异常退出或本地导出失败时，命令返回非零退出码。请结合报错和日志检查数据完整性。
 
 多机作业需要在各节点执行此命令。启用 Remote Write 时，命令等待本节点的上报任务处理完毕，远端是否接收成功请检查 processor 日志。
 

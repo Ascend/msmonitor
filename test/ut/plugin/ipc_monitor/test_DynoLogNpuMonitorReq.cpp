@@ -18,11 +18,9 @@
 
 #include <gtest/gtest.h>
 
-#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <memory>
 #include <mockcpp/mockcpp.hpp>
 #include <string>
 #include <vector>
@@ -35,18 +33,6 @@ using namespace dynolog_npu::ipc_monitor;
 
 namespace
 {
-
-bool CheckFlushError(IpcClient *, const NpuStatus &status, const std::string &type)
-{
-    // collector.py reads the extended flag and rank from these offsets.
-    static_assert(sizeof(NpuStatus) == 88 && offsetof(NpuStatus, extended) == 80 && offsetof(NpuStatus, rankId) == 84);
-    EXPECT_EQ(type, MSG_TYPE_MONITOR_STATUS);
-    EXPECT_EQ(status.status, MONITOR_FLUSH_FAILED);
-    EXPECT_EQ(status.extended, MONITOR_RANK_PRESENT);
-    EXPECT_EQ(status.rankId, 0);
-    EXPECT_FALSE(MsptiMonitor::GetInstance()->IsStarted());
-    return true;
-}
 
 class TempDir
 {
@@ -104,26 +90,6 @@ TEST_F(DynoLogNpuMonitorReqTest, DealMonitorReqStopWithoutStart)
     cmd.monitorStop = true;
     EXPECT_EQ(monitor->DealMonitorReq(cmd), ErrCode::SUC);
     EXPECT_FALSE(MsptiMonitor::GetInstance()->IsStarted());
-}
-
-TEST_F(DynoLogNpuMonitorReqTest, StopReportsFinalFlushFailureOnce)
-{
-    auto *monitor = DynoLogNpuMonitor::GetInstance();
-    auto *mspti = MsptiMonitor::GetInstance();
-    MOCKER_CPP(&msptiActivityFlushAll).expects(exactly(1)).will(returnValue(MSPTI_ERROR_INNER));
-    MOCKER_CPP(&IpcClient::SendNpuStatus).expects(exactly(1)).will(invoke(CheckFlushError));
-    auto processor = std::make_shared<MsptiDataProcessBase>("TestProcessor");
-    mspti->SetDataProcessor(processor);
-    mspti->SetFlushInterval(0);
-    mspti->Start();
-    ASSERT_TRUE(mspti->IsStarted());
-    std::unordered_map<std::string, std::string> stop = {
-        {"MSPTI_ACTIVITY_KIND", "Kernel"},   {"REPORT_INTERVAL_S", "0"},   {"DURATION", "0"},
-        {"NPU_MONITOR_START", "false"},      {"NPU_MONITOR_STOP", "true"}, {"NPU_MONITOR_LOG_FILE", ""},
-        {"NPU_MONITOR_EXPORT_TYPE", "Jsonl"}};
-    monitor->EnableMsptiMonitor(stop);
-    EXPECT_FALSE(processor->IsRunning());
-    EXPECT_TRUE(mspti->Stop());  // An idle stop must not inherit the previous error or flush again.
 }
 
 TEST_F(DynoLogNpuMonitorReqTest, DealMonitorReqStartNarrowAndStop)

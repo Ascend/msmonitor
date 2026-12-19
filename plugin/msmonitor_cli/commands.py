@@ -889,9 +889,8 @@ def _wait_for_stop(cfg, sock_path, timeout):
     pending, detail = poll({"stop_status": stop_id, "complete": True}, "final stop confirmation")
     if pending:
         raise ConfigError(f"training clients changed during export ({detail}). Retry collect stop")
-    if result != "ok" or detail:
-        errors = [detail, result if result != "ok" else ""]
-        raise ConfigError("collection ended with errors: " + ". ".join(filter(None, errors)))
+    if result != "ok":
+        raise ConfigError("collection ended with errors: " + result)
 
 
 def cmd_collect_stop(args) -> int:

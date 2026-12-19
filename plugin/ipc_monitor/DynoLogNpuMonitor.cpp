@@ -56,7 +56,12 @@ ErrCode DynoLogNpuMonitor::DealMonitorReq(MsptiMonitorCfg& cmd)
     auto msptiMonitor = MsptiMonitor::GetInstance();
     if (cmd.monitorStop)
     {
-        return msptiMonitor->Stop() ? ErrCode::SUC : ErrCode::INTERNAL;
+        if (msptiMonitor->IsStarted())
+        {
+            msptiMonitor->Stop();
+            LOG(INFO) << "Stop mspti monitor thread successfully";
+        }
+        return ErrCode::SUC;
     }
 
     if (cmd.reportIntervals != 0)
@@ -134,15 +139,7 @@ void DynoLogNpuMonitor::EnableMsptiMonitor(std::unordered_map<std::string, std::
             LOG(ERROR) << "Deal monitor request failed, because" << IPC_ERROR(ans);
         }
         NpuStatus npuStatus;
-        npuStatus.status = cmd.monitorStop && ans != ErrCode::SUC
-                               ? MONITOR_FLUSH_FAILED
-                               : static_cast<int32_t>(MsptiMonitor::GetInstance()->IsStarted());
-        // GetRankId caches its first result. A STOP can arrive before a rank has started.
-        if (npuStatus.status != 0)
-        {
-            npuStatus.extended = MONITOR_RANK_PRESENT;
-            npuStatus.rankId = GetRankId();
-        }
+        npuStatus.status = static_cast<int32_t>(MsptiMonitor::GetInstance()->IsStarted());
         UpdateNpuStatus(npuStatus, MSG_TYPE_MONITOR_STATUS);
     }
 }
