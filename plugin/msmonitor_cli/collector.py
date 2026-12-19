@@ -195,8 +195,8 @@ class _Collection:
             for src, pid in self.writers
             if src not in self.pollers or self.pollers[src][0] != pid
         }
-        # A shared poller can also serve unrelated writers with no identifiable parent.
-        if None in shared:
+        # A sibling rank need not be the poller's parent. Only infer its poller when unique.
+        if len(self.pollers) == 1 and None in shared:
             shared = self.pollers
         waiting = {
             (src, pid)

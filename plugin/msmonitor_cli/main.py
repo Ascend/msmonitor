@@ -391,8 +391,8 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
 
 _OUTPUT_FILES = (
     "<output-dir>/<job-id>/jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl  collected events per rank",
-    "<output-dir>/<job-id>/trace/  local traces by step range and rank",
-    "<output-dir>/<job-id>/metric/  local JSONL metrics by step range and rank",
+    "<output-dir>/<job-id>/trace/step_<range>/msmonitor_trace_<pid>_<timestamp>_<rank>.json[.gz]",
+    "<output-dir>/<job-id>/metric/step_<range>/msmonitor_metric_<pid>_<timestamp>_<rank>.jsonl",
 )
 
 

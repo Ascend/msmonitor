@@ -1,18 +1,12 @@
-# -------------------------------------------------------------------------
-# This file is part of the MindStudio project.
 # Copyright (c) 2026 Huawei Technologies Co.,Ltd.
-#
 # MindStudio is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
 # You may obtain a copy of Mulan PSL v2 at:
-#
 #          http://license.coscl.org.cn/MulanPSL2
-#
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
-# -------------------------------------------------------------------------
 
 """Processor configuration, native callbacks and collection stop behavior."""
 
@@ -290,7 +284,7 @@ class ProcessorMainTest(unittest.TestCase):
             callbacks.update(cfg)
             self.assertEqual(cfg["metric_step_per_file"], 2)
             for rank in range(2):
-                cfg["prepare_output"](rank)
+                cfg["prepare_output"](rank, 500 + rank)
                 write_steps(rank, 1, 2)
                 cfg["trace_write"](rank, 1, 3, lambda write, r=rank: write(json.dumps({"rank": r}).encode()))
             write_steps(0, 3, 3)
@@ -299,7 +293,7 @@ class ProcessorMainTest(unittest.TestCase):
             return True
 
         def read_rows(rank):
-            paths = sorted(metrics.glob(f"step_*/rank_{rank}/metric.jsonl"))
+            paths = sorted(metrics.glob(f"step_*/msmonitor_metric_{500 + rank}_*_{rank}.jsonl"))
             return [json.loads(line) for path in paths for line in path.read_bytes().splitlines()]
 
         ipc = SimpleNamespace(process_start=start, process_stop=lambda: write_steps(1, 3, 3))
@@ -311,7 +305,7 @@ class ProcessorMainTest(unittest.TestCase):
             self.assertEqual({p.name for p in metrics.glob("step_*")}, {"step_1_2", "step_3"})
             for rank in range(2):
                 self.assertEqual(read_rows(rank), [[rank, step] for step in (1, 2, 3)])
-                path = Path(tmp) / f"job/trace/step_1_3/rank_{rank}/trace.json.gz"
+                (path,) = (Path(tmp) / "job/trace/step_1_3").glob(f"msmonitor_trace_{500 + rank}_*_{rank}.json.gz")
                 self.assertEqual(json.loads(gzip.decompress(path.read_bytes())), {"rank": rank})
 
     def test_main_should_start_then_stop_when_signaled(self):

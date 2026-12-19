@@ -76,19 +76,17 @@ KDE 在单个 Rank 的单个 Step 内分组计算。每组有效样本少于 12 
 
 ### 2.2 事件时间线（Trace）
 
-找到可疑的 Step 和 Rank 后，先选择包含该步的 Step 目录，再进入对应的全局 Rank 目录查看 Trace。
-
-以作业 `job_1` 的全局 Rank 0、Step 1～10 为例。
+先找到包含目标 Step 的目录，再按文件名末尾的全局 Rank 编号查找 Trace。例如，查看作业 `job_1` 中 Rank 0 的 Step 3 时，若该步落在 `step_1_10` 中，默认查找该目录下的 `msmonitor_trace_*_0.json.gz`。
 
 | 启动选项 | Trace 路径 |
 | --- | --- |
-| 默认开启压缩 | `<output-dir>/job_1/trace/step_1_10/rank_0/trace.json.gz` |
-| `--compress off` | `<output-dir>/job_1/trace/step_1_10/rank_0/trace.json` |
-| `--trace-dir <trace-dir>` | `<trace-dir>/job_1/step_1_10/rank_0/trace.json.gz` |
+| 默认开启压缩 | `<output-dir>/job_1/trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json.gz` |
+| `--compress off` | `<output-dir>/job_1/trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json` |
+| `--trace-dir <trace-dir>` | `<trace-dir>/job_1/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json.gz` |
 
-设置 `--trace-steps-per-file 1` 后，每步单独保存，如 `step_1/rank_0/trace.json.gz`。重启后的目录命名见[文件组织与查看方式](msmonitor_output.md#41-文件组织与查看方式)。
+设置 `--trace-steps-per-file 1` 后，每步单独保存，例如 Step 3 的文件放在 `step_3` 中。若同一 Rank 有多份文件，请按训练进程 PID 和导出时间区分，详见[文件组织与查看方式](msmonitor_output.md#41-文件组织与查看方式)。
 
-用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 `trace.json`，查看事件的先后和重叠关系。若文件已压缩，请先解压。时间线中显示的事件取决于[采集配置](#下发采集配置)和实际采集到的数据。已有 [MindStudio DB](msmonitor_output.md#43-mindstudio-db) 文件时，请用 **MindStudio Insight** 打开。
+若文件已压缩，请先解压，再用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 Chrome Trace JSON，查看事件的先后和重叠关系。时间线中显示的事件取决于[采集配置](#下发采集配置)和实际采集到的数据。已有 [MindStudio DB](msmonitor_output.md#43-mindstudio-db) 文件时，请用 **MindStudio Insight** 打开。
 
 各泳道的含义见[时间线泳道说明](msmonitor_output.md#42-时间线泳道说明)。
 
@@ -199,7 +197,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | `--trace-keep-files` | 可选 | 每个 Rank 在本次运行中保留的 Trace 文件数，默认 100。设为 0 时不自动清理。 |
 | `--metric-dir` | 可选 | [本地指标文件](msmonitor_output.md#5-本地指标文件)的导出根目录。省略时写入 `<output-dir>/<job-id>/metric`，指定后写入 `<metric-dir>/<job-id>`。不能与 `--remote-write-url`、`--token-file` 或 `--ca-file` 同时使用。 |
 | `--metric-step-per-file` | 可选 | 每个 Rank 的单个本地指标文件最多包含的 Step 数，默认 10，取正整数。满一批或停止采集时一次写出，设为 1 可逐步导出。 |
-| `--compress` | 可选 | 仅控制 Trace 压缩。默认 `on`，以 gzip 级别 1 生成 `trace.json.gz`。设为 `off` 时生成 `trace.json`。本地指标始终保存为未压缩的 JSONL。 |
+| `--compress` | 可选 | 仅控制 Trace 压缩。默认 `on`，使用 gzip 级别 1，文件后缀为 `.json.gz`。设为 `off` 时后缀为 `.json`。本地指标始终保存为未压缩的 JSONL。 |
 
 命令执行后会打印 msmonitor 的 LOGO 和一张结果表格，给出输出目录、日志目录、进程 pid 等关键信息。
 
@@ -274,16 +272,18 @@ msmonitor stop
 ```text
 <output-dir>/<job-id>/
 ├── jsonl/msmonitor_<pid>_<timestamp>_0.jsonl
-├── metric/step_1_10/rank_0/metric.jsonl
-├── trace/step_1_10/rank_0/trace.json.gz
+├── metric/step_1_10/msmonitor_metric_<pid>_<timestamp>_0.jsonl
+├── trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json.gz
 └── log/
 ```
 
-Metric 与 Trace 均按实际 Step 范围、全局 Rank 分层保存。指定 `--remote-write-url` 时只上报指标，不生成[本地指标文件](msmonitor_output.md#5-本地指标文件)。
+Metric 与 Trace 按实际 Step 范围分目录，文件名中的 `<pid>` 与原始 JSONL 文件名中的训练进程 PID 一致。`<timestamp>` 为各自导出时的本地时间，格式为 `YYYYMMDDHHMMSSmmm`（17 位，精确到毫秒）。两类文件独立导出，查找同一步时请分别按步号范围和 Rank 定位。
+
+指定 `--remote-write-url` 时只上报指标，不生成[本地指标文件](msmonitor_output.md#5-本地指标文件)。
 
 ### 日志说明
 
-collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/<job-id>/log`。每次启动新建一个文件，每类日志只保留最近 5 份，避免无限堆积：
+collector 与 processor 各自输出一份日志，默认写入 `<output-dir>/<job-id>/log`。日志文件名中的 `<timestamp>` 为启动时的本地时间，格式为 `YYYYMMDD-HHMMSS`。每类日志只保留最近 5 份。
 
 ```text
 <output-dir>/<job-id>/log/msmonitor_collector.<host>.<user>.log.<timestamp>

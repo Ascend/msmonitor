@@ -101,7 +101,7 @@ class RankWorker
         {
             metricExporter_ = std::make_unique<DisabledMetrics>();
         }
-        const bool traceReady = !config.prepareOutput || config.prepareOutput(rank_);
+        const bool traceReady = !config.prepareOutput || config.prepareOutput(rank_, processId_);
         traceUnavailable_ = config.enableTrace && !traceReady;
         if (config.enableTrace && traceReady)
         {

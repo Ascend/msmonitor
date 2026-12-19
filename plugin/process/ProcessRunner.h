@@ -34,8 +34,8 @@ struct RunnerConfig
     // trace 产物切分：每个 trace 文件包含的 step 数、保留的 trace 文件数。
     int traceStepsPerFile{10};
     int traceKeepFiles{100};
-    // Reserve this run's output directories. False disables Trace for this worker only.
-    std::function<bool(std::int64_t)> prepareOutput;
+    // Prepare rank-local writers with the PID from the input JSONL filename.
+    std::function<bool(std::int64_t, std::uint64_t)> prepareOutput;
     int metricStepsPerFile{10};
     process::TraceSink writeTrace;
     process::MetricSink writeMetric;

@@ -137,8 +137,12 @@ void DynoLogNpuMonitor::EnableMsptiMonitor(std::unordered_map<std::string, std::
         npuStatus.status = cmd.monitorStop && ans != ErrCode::SUC
                                ? MONITOR_FLUSH_FAILED
                                : static_cast<int32_t>(MsptiMonitor::GetInstance()->IsStarted());
-        npuStatus.extended = MONITOR_RANK_PRESENT;
-        npuStatus.rankId = GetRankId();
+        // GetRankId caches its first result. A STOP can arrive before a rank has started.
+        if (npuStatus.status != 0)
+        {
+            npuStatus.extended = MONITOR_RANK_PRESENT;
+            npuStatus.rankId = GetRankId();
+        }
         UpdateNpuStatus(npuStatus, MSG_TYPE_MONITOR_STATUS);
     }
 }

@@ -20,8 +20,8 @@ msMonitor 将各训练进程（Rank）的事件写入本地 JSONL 文件，默�
 ```text
 <output-dir>/<job-id>/
 ├── jsonl/msmonitor_<pid>_<timestamp>_<rank>.jsonl
-├── metric/step_1_10/rank_<rank>/metric.jsonl
-└── trace/step_1_10/rank_<rank>/trace.json.gz
+├── metric/step_1_10/msmonitor_metric_<pid>_<timestamp>_<rank>.jsonl
+└── trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_<rank>.json.gz
 ```
 
 执行 `msmonitor start` 时，可通过 `--monitor-target` 选择输出。
@@ -274,25 +274,27 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 
 ### 4.1 文件组织与查看方式
 
-按作业、步号范围和全局 Rank 查找 Trace。例如，查看作业 `job_1` 中 Rank 0 的 Step 3 时，先找到包含该步的 `step_1_10` 目录，再进入 `rank_0` 目录。
+每个 Step 目录直接存放各个 Rank 的文件。目录名取这批数据的实际首尾步号，如 `step_1_10`。若只包含一个 Step，则只写一个步号，如 `step_3`。
+
+例如，查看作业 `job_1` 中全局 Rank 0 的 Step 3 时，若该步落在 `step_1_10` 中，先进入这个目录，再查找文件名以 `msmonitor_trace_` 开头、以 `_0.json.gz` 或 `_0.json` 结尾的文件。
 
 | 压缩选项 | 默认路径 | 查看方式 |
 | --- | --- | --- |
-| `--compress on`（默认） | `<output-dir>/job_1/trace/step_1_10/rank_0/trace.json.gz` | 解压后打开 `trace.json`。 |
-| `--compress off` | `<output-dir>/job_1/trace/step_1_10/rank_0/trace.json` | 直接打开 `trace.json`。 |
+| `--compress on`（默认） | `<output-dir>/job_1/trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json.gz` | 解压后打开 JSON 文件。 |
+| `--compress off` | `<output-dir>/job_1/trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json` | 直接打开 JSON 文件。 |
 
-指定 `--trace-dir` 后，上表中的压缩文件写入 `<trace-dir>/job_1/step_1_10/rank_0/trace.json.gz`。可用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 Chrome Trace JSON。可见的事件和泳道取决于[采集配置](msmonitor_instruct.md#下发采集配置)和实际采集到的数据。
+指定 `--trace-dir` 后，上表中的 `<output-dir>/job_1/trace` 替换为 `<trace-dir>/job_1`。可用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 Chrome Trace JSON。可见的事件和泳道取决于[采集配置](msmonitor_instruct.md#下发采集配置)和实际采集到的数据。
 
-**重复运行**　processor 在 Trace 和本地 Metric 各自的作业目录下通过 `.runs/` 预留 Rank 目录名。如果 `rank_0` 已被使用，后续运行会依次尝试 `rank_0_run_1`、`rank_0_run_2` 等名称，保留历史数据。同一 Rank 的训练进程 PID 变更时也会重新分配目录名。本次运行中，该 Rank 在各个 Step 目录下使用相同的目录名。
+**文件名与重复运行**　Trace 和本地 Metric 文件名中的 `<pid>` 是原始 JSONL 文件名中的训练进程 PID，`<timestamp>` 是该文件导出时的本地时间，格式为 `YYYYMMDDHHMMSSmmm`（17 位，精确到毫秒），`<rank>` 是全局 Rank 编号。重启后若同一 Rank 再次导出相同步号的文件，可按 PID 和导出时间区分。遇到同名文件时，processor 不会覆盖已有文件。
 
 <details>
 <summary>Trace 分文件与保留规则</summary>
 
-每个 Rank 独立写出 Trace，无需等待其他 Rank。默认每份最多包含 10 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，如 `step_1/rank_0/trace.json.gz` 或 `step_1/rank_0/trace.json`。
+每个 Rank 独立写出 Trace，无需等待其他 Rank。默认每份最多包含 10 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，如 `step_1/msmonitor_trace_<pid>_<timestamp>_0.json.gz`。
 
 processor 先在目标目录中写入临时文件，默认使用 gzip 级别 1 压缩。写完后通过硬链接发布最终文件，避免读到未写完的 Trace。请确保 Trace 所在的文件系统支持硬链接。
 
-同时导出 Trace 和 Metric 时，如果 processor 无法为某个 Rank 预留 Trace 目录，或 Trace 导出线程遇到异常，processor 会记录错误并停用该 Rank 的 Trace，尚未写出的 Trace 会被丢弃。只要 Metric 输出正常，该 Rank 仍会继续写入或上报指标。重建该 Rank 的处理线程时会重新尝试导出 Trace。
+同时导出 Trace 和 Metric 时，如果某个 Rank 的 Trace 导出失败，processor 会记录错误并停用该 Rank 的 Trace，尚未写出的 Trace 会被丢弃。只要 Metric 输出正常，该 Rank 仍会继续写入或上报指标。重建该 Rank 的处理线程时会重新尝试导出 Trace。
 
 `--trace-keep-files` 默认让每个 Rank 保留本次运行最近写入的 100 份 Trace。设为 `0` 时不自动清理。
 
@@ -355,11 +357,13 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 | Step 范围 | 指标文件路径 |
 | --- | --- |
-| 1～10 | `<output-dir>/job_1/metric/step_1_10/rank_0/metric.jsonl` |
-| 11～20 | `<output-dir>/job_1/metric/step_11_20/rank_0/metric.jsonl` |
-| 21～23 | `<output-dir>/job_1/metric/step_21_23/rank_0/metric.jsonl` |
+| 1～10 | `<output-dir>/job_1/metric/step_1_10/msmonitor_metric_<pid>_<timestamp>_0.jsonl` |
+| 11～20 | `<output-dir>/job_1/metric/step_11_20/msmonitor_metric_<pid>_<timestamp>_0.jsonl` |
+| 21～23 | `<output-dir>/job_1/metric/step_21_23/msmonitor_metric_<pid>_<timestamp>_0.jsonl` |
 
-本地指标沿用 Trace 的[Rank 目录命名和重启规则](#41-文件组织与查看方式)，所在的文件系统需支持硬链接。
+要查看上例中 Rank 0 的 Step 22，请在 `step_21_23` 中查找 `msmonitor_metric_*_0.jsonl`，再读取 `step` 为 `22` 的记录。Metric 和 Trace 独立分批导出，步号范围和导出时间可能不同。
+
+本地指标沿用 Trace 的[文件命名和重启规则](#41-文件组织与查看方式)，所在的文件系统需支持硬链接。
 
 `msmonitor collect stop` 成功返回后即可读取各 Rank 的最后一批指标。各 Rank 实际采集的首末步不同，目录范围也会不同。直接关闭服务时，未确认完成的 Step 标记为 `complete=false`。若 processor 异常退出，内存中尚未写出的指标可能丢失。
 

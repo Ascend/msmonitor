@@ -397,12 +397,42 @@ class CollectorStopTest(unittest.TestCase):
             collection.started("poller", (101, 10), struct.pack("<iiqii", 0, 2, 0, 101, 102))
             collection.started("direct", (103, 10), b"")
             collection.monitor_status("parent", 102, running, set())
+            collection.monitor_status("sibling", 104, running, set())
             collection.monitor_status("parent", 102, idle, {"direct"})
-            self.assertEqual(len(collection.pending(stopped)), 2)
+            collection.monitor_status("sibling", 104, idle, stopped)
+            self.assertEqual(collection.pending(stopped), {("parent", 102), ("direct", 103)})
             collection.monitor_status("parent", 102, idle, stopped)
-            self.assertEqual(len(collection.pending(stopped)), 1)
+            self.assertEqual(collection.pending(stopped), {("direct", 103)})
             collection.monitor_status("direct", 103, idle, stopped)
-            self.assertEqual(len(collection.pending(stopped)), 0)
+            self.assertFalse(collection.pending(stopped))
+
+    def test_unmatched_writer_cannot_confirm_either_of_two_pollers(self):
+        collection = collector._Collection()
+        stopped = {"a", "b"}
+        idle = struct.pack("<i", 0)
+        with mock.patch.object(collector, "_pid_start_time", return_value=10):
+            collection.started("a", (101, 10), b"")
+            collection.started("b", (102, 10), b"")
+            collection.monitor_status("writer", 103, struct.pack("<i", 1), set())
+            collection.monitor_status("writer", 103, idle, stopped)
+            self.assertEqual(collection.pending(stopped), {("a", 101), ("b", 102)})
+            collection.monitor_status("a", 101, idle, stopped)
+            self.assertEqual(collection.pending(stopped), {("b", 102)})
+            collection.monitor_status("b", 102, idle, stopped)
+            self.assertFalse(collection.pending(stopped))
+
+    def test_shared_pollers_are_confirmed_by_their_own_parents(self):
+        collection = collector._Collection()
+        stopped = {"a", "b"}
+        running, idle = struct.pack("<i", 1), struct.pack("<i", 0)
+        with mock.patch.object(collector, "_pid_start_time", return_value=10):
+            for src, pid in (("a", 101), ("b", 102)):
+                collection.started(src, (pid, 10), struct.pack("<iiqii", 0, 2, 0, pid, pid + 10))
+                collection.monitor_status("parent-" + src, pid + 10, running, set())
+            collection.monitor_status("parent-a", 111, idle, {"a"})
+            self.assertEqual(collection.pending(stopped), {("parent-b", 112)})
+            collection.monitor_status("parent-b", 112, idle, stopped)
+            self.assertFalse(collection.pending(stopped))
 
     def test_shared_poller_waits_for_each_training_process(self):
         collection = collector._Collection()
