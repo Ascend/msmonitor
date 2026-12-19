@@ -32,6 +32,7 @@
 #include "ProcessTimeUtil.h"
 #include "Processor.h"
 #include "StepDataAnalyser.h"
+#include "metric/StepMetricExporter.h"
 #include "metric/StepMetricReporter.h"
 #include "trace/StepTraceExporter.h"
 
@@ -81,11 +82,17 @@ class RankWorker
         options.pollInterval = config.pollInterval;
         options.emptyPollGrace = config.jsonlDumpInterval + config.pollInterval;
         options.queueCapacity = config.queueCapacity;
+        options.enableMetric = config.enableMetric;
         options.recursiveInput = false;
         options.onLiveStep = [&firstStepComplete](const process::StepDataOutput &) { firstStepComplete.store(true); };
         analyser_ = std::make_unique<process::StepDataAnalyser>(
             options, [this](const nlohmann::json &record) { ReadGroups(record); });
-        if (config.enableMetric)
+        if (config.enableMetric && config.writeMetric)
+        {
+            metricExporter_ = std::make_unique<process::LocalMetricExporter>(config.jobId, config.metricStepsPerFile,
+                                                                             config.writeMetric);
+        }
+        else if (config.enableMetric)
         {
             metricExporter_ = std::make_unique<process::StepMetricReporter>(config.jobId, config.remoteWriteUrl,
                                                                             config.token, config.caFile);
@@ -94,10 +101,13 @@ class RankWorker
         {
             metricExporter_ = std::make_unique<DisabledMetrics>();
         }
-        if (config.enableTrace)
+        const bool traceReady = !config.prepareOutput || config.prepareOutput(rank_, processId_);
+        traceUnavailable_ = config.enableTrace && !traceReady;
+        if (config.enableTrace && traceReady)
         {
             process::TraceOptions traceOptions;
             traceOptions.outputDir = config.traceDir;
+            traceOptions.writeTrace = config.writeTrace;
             traceOptions.keepFiles = static_cast<std::size_t>(config.traceKeepFiles);
             traceOptions.stepsPerFile = std::max(1, config.traceStepsPerFile);
             traceExporter_ = std::make_unique<process::StepTraceExporter>(std::move(traceOptions));
@@ -124,7 +134,18 @@ class RankWorker
     RankWorker &operator=(RankWorker &&) = delete;
 
     std::uint64_t ProcessId() const { return processId_; }
-    void RequestTraceFlush() { processor_->RequestTraceFlush(); }
+    bool RequestAndCheckFlush(std::uint64_t generation)
+    {
+        if (requestedFlush_ != generation)
+        {
+            processor_->RequestOutputFlush(generation);
+            requestedFlush_ = generation;
+        }
+        return processor_->FlushComplete(generation);
+    }
+
+    bool IncompleteTail() const { return processor_->IncompleteTail(); }
+    bool TraceFailed() const { return traceUnavailable_ || processor_->TraceFailed(); }
 
     bool IsRunning() const { return running_.load(); }
 
@@ -200,6 +221,8 @@ class RankWorker
 
     std::int64_t rank_;
     std::uint64_t processId_;
+    std::uint64_t requestedFlush_{0};
+    bool traceUnavailable_{false};
     std::map<std::string, std::string> knownGroups_;
     // stage 必须先于 processor_ 声明：Processor 只持有它们的引用。
     std::unique_ptr<process::StepDataAnalyser> analyser_;
@@ -215,7 +238,7 @@ class RankSupervisor
    public:
     explicit RankSupervisor(RunnerConfig config) : config_(std::move(config))
     {
-        if (config_.enableMetric)
+        if (config_.ReportsMetrics())
         {
             heartbeat_ = std::make_unique<ProcessHeartbeat>(config_);
         }
@@ -231,12 +254,20 @@ class RankSupervisor
         return true;
     }
 
-    void RequestTraceFlush()
+    void RequestOutputFlush()
     {
-        if (config_.enableTrace)
         {
-            ++traceFlushGeneration_;
+            std::lock_guard<std::mutex> lock(waitMutex_);
+            flushResult_.clear();
+            ++flushGeneration_;
         }
+        waitCv_.notify_all();
+    }
+
+    std::string PollOutputFlush()
+    {
+        std::lock_guard<std::mutex> lock(waitMutex_);
+        return flushResult_;
     }
 
     ~RankSupervisor() { Stop(); }
@@ -270,8 +301,10 @@ class RankSupervisor
     void Run()
     {
         auto interval = config_.scanInterval;
-        while (!stopped_.load())
+        while (true)
         {
+            // A short collection may first create its JSONL while the supervisor is asleep.
+            const bool finalScan = stopped_.load();
             const auto begin = std::chrono::steady_clock::now();
             try
             {
@@ -286,6 +319,10 @@ class RankSupervisor
             {
                 LOG(ERROR) << "reconcile failed with unknown error";
             }
+            if (finalScan)
+            {
+                break;
+            }
             const auto cost =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
             if (cost > config_.scanInterval / 2)
@@ -298,7 +335,7 @@ class RankSupervisor
             // 扫描耗时增长时按十倍耗时放宽间隔，把遍历占用压在 10% 左右，上限见 MAX_SCAN_INTERVAL。
             interval = std::clamp(std::max(config_.scanInterval, cost * 10), config_.scanInterval, MAX_SCAN_INTERVAL);
             std::unique_lock<std::mutex> lock(waitMutex_);
-            waitCv_.wait_for(lock, interval, [this] { return stopped_.load(); });
+            waitCv_.wait_for(lock, interval, [this] { return stopped_.load() || flushGeneration_ != scannedFlush_; });
         }
     }
 
@@ -366,11 +403,6 @@ class RankSupervisor
         }
         for (; it != end; it.increment(ec))
         {
-            if (ec)
-            {
-                LOG(WARNING) << "scan incomplete: " << ec.message();
-                return false;
-            }
             RankFile rankFile;
             if (!ParseRankFileName(it->path(), rankFile))
             {
@@ -388,6 +420,12 @@ class RankSupervisor
                 latestFiles[rankFile.rank] = rankFile;
             }
         }
+        // increment(ec) sets the iterator to end on error. Never acknowledge a partial scan.
+        if (ec)
+        {
+            LOG(WARNING) << "scan incomplete: " << ec.message();
+            return false;
+        }
 
         // 每个 rank 只对胜出的文件做一次类型校验，其余条目不再访问文件系统。
         for (auto it = latestFiles.begin(); it != latestFiles.end();)
@@ -395,13 +433,16 @@ class RankSupervisor
             std::error_code fileEc;
             if (!std::filesystem::is_regular_file(it->second.path, fileEc))
             {
+                if (fileEc)
+                {
+                    LOG(WARNING) << "cannot inspect rank=" << it->first << " input: " << fileEc.message();
+                    return false;
+                }
                 VLOG(1) << "skip non-regular file: " << it->second.path.string();
                 it = latestFiles.erase(it);
+                continue;
             }
-            else
-            {
-                ++it;
-            }
+            ++it;
         }
         return true;
     }
@@ -410,7 +451,8 @@ class RankSupervisor
     void Reconcile()
     {
         // Include ranks whose JSONL was already on disk when collect stop was requested.
-        const auto flushGeneration = traceFlushGeneration_.load();
+        const auto flushGeneration = flushGeneration_.load();
+        scannedFlush_ = flushGeneration;
         std::map<std::int64_t, RankFile> latestFiles;
         if (!Scan(latestFiles))
         {
@@ -430,9 +472,17 @@ class RankSupervisor
                 }
                 workers_.erase(found);
             }
-            auto worker = std::make_unique<RankWorker>(config_, file, firstStepComplete_);
-            worker->Start();
-            workers_.emplace(rank, std::move(worker));
+            try
+            {
+                auto worker = std::make_unique<RankWorker>(config_, file, firstStepComplete_);
+                worker->Start();
+                workers_.emplace(rank, std::move(worker));
+            }
+            catch (const std::exception &e)
+            {
+                // Retry this rank on the next scan without skipping other ranks or their flush requests.
+                LOG(ERROR) << "rank=" << rank << " worker startup failed: " << e.what();
+            }
         }
 
         ProcessHeartbeat::RankFiles sources;
@@ -455,13 +505,46 @@ class RankSupervisor
         {
             heartbeat_->Update(std::move(sources));
         }
-        if (flushGeneration != lastTraceFlush_)
+        if (flushGeneration != completedFlush_)
         {
-            for (const auto &entry : workers_)
+            CheckOutputFlush(flushGeneration, latestFiles);
+        }
+    }
+
+    // Only the supervisor reads workers_. Python polls the result without waiting under the GIL.
+    void CheckOutputFlush(std::uint64_t generation, const std::map<std::int64_t, RankFile> &files)
+    {
+        bool pending = false;
+        std::string result = "ok";
+        for (const auto &[rank, file] : files)
+        {
+            auto it = workers_.find(rank);
+            if (it == workers_.end() || !it->second->IsRunning())
             {
-                entry.second->RequestTraceFlush();
+                result = "processor failed for rank " + std::to_string(rank);
             }
-            lastTraceFlush_ = flushGeneration;
+            else if (!it->second->RequestAndCheckFlush(generation))
+            {
+                pending = true;
+            }
+            else if (it->second->IncompleteTail())
+            {
+                result = "incomplete JSONL tail for rank " + std::to_string(rank);
+            }
+            else if (it->second->TraceFailed())
+            {
+                result = "Trace export failed for rank " + std::to_string(rank);
+            }
+        }
+        if (pending)
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(waitMutex_);
+        if (generation == flushGeneration_)
+        {
+            flushResult_ = std::move(result);
+            completedFlush_ = generation;
         }
     }
 
@@ -485,8 +568,10 @@ class RankSupervisor
 
     std::atomic<bool> firstStepComplete_{false};
     bool groupRequestIssued_{false};  // PollGroupRequest is serialized by g_runnerMutex.
-    std::atomic<std::uint64_t> traceFlushGeneration_{0};
-    std::uint64_t lastTraceFlush_{0};
+    std::atomic<std::uint64_t> flushGeneration_{0};
+    std::uint64_t scannedFlush_{0};
+    std::uint64_t completedFlush_{0};
+    std::string flushResult_;
     RunnerConfig config_;
     std::unique_ptr<ProcessHeartbeat> heartbeat_;
     std::atomic<bool> stopped_{false};
@@ -521,6 +606,10 @@ bool Start(const RunnerConfig &config)
         LOG(WARNING) << "process runner already started";
         return false;
     }
+    if (config.writeMetric && config.metricStepsPerFile <= 0)
+    {
+        throw std::invalid_argument("metric steps per file must be positive");
+    }
     if (config.traceStepsPerFile < 0 || config.traceKeepFiles < 0)
     {
         throw std::invalid_argument("trace step count and retention must be non-negative");
@@ -530,7 +619,7 @@ bool Start(const RunnerConfig &config)
               << " poll_interval_ms=" << config.pollInterval.count() << " queue_capacity=" << config.queueCapacity
               << " trace_steps_per_file=" << config.traceStepsPerFile << " trace_keep_files=" << config.traceKeepFiles;
     auto resolved = config;
-    if (resolved.enableMetric && !resolved.tokenFile.empty())
+    if (resolved.ReportsMetrics() && !resolved.tokenFile.empty())
     {
         std::ifstream tokenFile(resolved.tokenFile);
         if (!(tokenFile >> resolved.token))
@@ -549,13 +638,19 @@ bool PollGroupRequest()
     return g_supervisor && g_supervisor->PollGroupRequest();
 }
 
-void RequestTraceFlush()
+void RequestOutputFlush()
 {
     std::lock_guard<std::mutex> lock(g_runnerMutex);
     if (g_supervisor)
     {
-        g_supervisor->RequestTraceFlush();
+        g_supervisor->RequestOutputFlush();
     }
+}
+
+std::string PollOutputFlush()
+{
+    std::lock_guard<std::mutex> lock(g_runnerMutex);
+    return g_supervisor ? g_supervisor->PollOutputFlush() : "processor is not running";
 }
 
 void Stop()

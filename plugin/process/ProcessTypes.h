@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -36,6 +37,12 @@ struct GroupSnapshot
     std::int64_t timestampMs{0};
 };
 
+// Both local exporters call their sink once per complete file.
+using MetricSink =
+    std::function<void(std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &jsonl)>;
+using RenderTrace = std::function<void(std::ostream &)>;
+using TraceSink = std::function<void(std::int64_t rank, std::uint64_t first, std::uint64_t last, RenderTrace render)>;
+
 struct Options
 {
     std::filesystem::path inputDir;
@@ -52,6 +59,7 @@ struct Options
     std::chrono::milliseconds emptyPollGrace{std::chrono::seconds{30}};
     bool recursiveInput{true};
     std::function<void(const StepDataOutput &)> onLiveStep{};
+    bool enableMetric{true};
 };
 
 struct JsonlLine
@@ -65,6 +73,7 @@ struct ReadBatch
 {
     bool hasData{false};
     bool hasPartialLine{false};
+    bool incompleteTail{false};  // A stopped producer left a malformed final record.
 };
 
 struct StepBoundary

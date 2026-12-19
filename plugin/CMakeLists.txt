@@ -113,6 +113,7 @@ add_subdirectory(process)
 # CLI-only extension: IPC server and data processing, without the mspti dependency.
 add_library(msmonitor_cli_C MODULE
     bindings_cli.cpp
+    bindings_output.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/NpuIpcServer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/utils/utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor/dcmi/DcmiApiLoader.cpp

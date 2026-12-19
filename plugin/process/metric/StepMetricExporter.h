@@ -24,11 +24,28 @@ class StepMetricExporter final : public MetricExporter
     void ExportStep(const StepDataOutput &step) override;
 
    private:
-    StepMetricData CollectStepMetrics(const StepDataOutput &step) const;
-    StepSummary BuildStepSummary(StepMetricData step) const;
-
     MetricOptions options_;
     StepMetricSink stepSink_;
     StepSummarySink summarySink_;
+};
+
+// A rank's metric worker accumulates JSONL in memory until a file is ready.
+class LocalMetricExporter final : public MetricExporter
+{
+   public:
+    LocalMetricExporter(std::string job, int stepsPerFile, MetricSink write);
+    void ExportGroups(std::int64_t rank, const GroupSnapshot &groups) override;
+    void ExportStep(const StepDataOutput &step) override;
+    void Flush(std::int64_t rank) override;
+
+   private:
+    std::string job_;
+    int stepsPerFile_;
+    MetricSink write_;
+    GroupSnapshot groups_;
+    std::string jsonl_;
+    std::uint64_t first_{0};
+    std::uint64_t last_{0};
+    int count_{0};
 };
 }  // namespace msmonitor::process

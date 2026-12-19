@@ -25,9 +25,6 @@ struct MetricConstants final
     static constexpr std::size_t KdeGrid{512};
     static constexpr std::size_t MinKdeSamples{12};
     static constexpr std::size_t MinClusterSamples{5};
-    static constexpr std::size_t MaxGroups{256};
-    static constexpr std::size_t MaxSamplesPerGroup{65536};
-    static constexpr std::size_t MaxSamplesPerStep{262144};
     static constexpr double MinSigma{1e-6};
     static constexpr double ValleyProminence{0.02};
     static constexpr double ValleySpacing{0.5};
@@ -36,9 +33,6 @@ struct MetricConstants final
 
 struct MetricOptions
 {
-    std::size_t maxGroups{MetricConstants::MaxGroups};
-    std::size_t maxSamplesPerGroup{MetricConstants::MaxSamplesPerGroup};
-    std::size_t maxSamplesPerStep{MetricConstants::MaxSamplesPerStep};
     bool includeOperatorSamples{false};
 };
 

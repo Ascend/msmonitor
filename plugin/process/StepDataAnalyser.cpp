@@ -154,11 +154,11 @@ struct StepDataAnalyser::Impl
     {
     }
 
-    void ProcessLine(const JsonlLine &line)
+    bool ProcessLine(const JsonlLine &line)
     {
         if (line.text.find_first_not_of(" \t\r\n") == std::string::npos)
         {
-            return;
+            return false;
         }
         auto data = nlohmann::json::parse(line.text);
         const auto kind = data.at(ProcessConstants::KindKey).get<std::string>();
@@ -169,7 +169,9 @@ struct StepDataAnalyser::Impl
                 metadataSink_(data);
             }
             VLOG(1) << "Process received non-timed metadata, kind: " << kind << ", rank: " << options_.rank;
-            return;
+            // JsonlProcessManager::RunPostTask writes this after the last activity records.
+            return kind == ProcessConstants::RankDeviceMapKind && data.contains("rank") &&
+                   data.at("rank") == options_.rank && data.contains("device") && data.at("device").is_array();
         }
         const auto start = ReadTimestamp(data, ProcessConstants::StartNsKey);
         const auto end = ReadTimestamp(data, ProcessConstants::EndNsKey);
@@ -189,7 +191,7 @@ struct StepDataAnalyser::Impl
             LOG(ERROR) << "Process skipped late record, rank: " << options_.rank << ", file: " << line.file
                        << ", line: " << line.lineNumber << ", kind: " << kind << ", start_ns: " << start
                        << ", end_ns: " << end;
-            return;
+            return false;
         }
         if (line.text.size() > options_.maxBufferedInputBytes - bufferedInputBytes_)
         {
@@ -200,7 +202,7 @@ struct StepDataAnalyser::Impl
         {
             if (!RecordStepMarker(side, {*boundary, std::move(record), line.text.size()}))
             {
-                return;
+                return false;
             }
         }
         else
@@ -212,6 +214,7 @@ struct StepDataAnalyser::Impl
         const auto intervalEnd = end == start && end != std::numeric_limits<std::uint64_t>::max() ? end + 1 : end;
         lane.batchIntervals.emplace_back(start, intervalEnd);
         bufferedInputBytes_ += line.text.size();
+        return false;
     }
 
     bool RecordStepMarker(EventSide side, StepMarker marker)
@@ -475,18 +478,11 @@ StepDataAnalyser::StepDataAnalyser(Options options, StepMarkerDecoder decodeStep
 
 StepDataAnalyser::~StepDataAnalyser() = default;
 
-void StepDataAnalyser::ProcessLine(const JsonlLine &line) { impl_->ProcessLine(line); }
+bool StepDataAnalyser::ProcessLine(const JsonlLine &line) { return impl_->ProcessLine(line); }
 
 void StepDataAnalyser::EndBatch(const ReadBatch &batch, const EmitStepData &emit) { impl_->EndBatch(batch, emit); }
 
-std::optional<std::uint64_t> StepDataAnalyser::LastPendingStepId() const
-{
-    if (impl_->steps_.empty())
-    {
-        return std::nullopt;
-    }
-    return impl_->steps_.rbegin()->first;
-}
+bool StepDataAnalyser::HasPendingSteps() const { return !impl_->steps_.empty(); }
 
 void StepDataAnalyser::Finish(bool inputComplete, const EmitStepData &emit)
 {

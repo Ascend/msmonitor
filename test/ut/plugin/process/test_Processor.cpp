@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <future>
@@ -41,18 +42,29 @@ std::filesystem::path FindTraceFile(const std::filesystem::path &dir, int rank)
     return {};
 }
 
+bool WaitFor(const std::function<bool()> &ready)
+{
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!ready() && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(1ms);
+    }
+    return ready();
+}
+
 // Turn each complete line into one synthetic step to exercise reader and queue behavior.
 class RecordingAnalyser final : public StepAnalyser
 {
    public:
     std::int64_t Rank() const override { return rank; }
-    void ProcessLine(const JsonlLine &line) override
+    bool ProcessLine(const JsonlLine &line) override
     {
         lines.push_back(line.text);
         if (onLine)
         {
             onLine();
         }
+        return false;
     }
 
     void EndBatch(const ReadBatch &batch, const EmitStepData &emit) override
@@ -95,6 +107,7 @@ class RecordingAnalyser final : public StepAnalyser
 class RecordingMetrics final : public MetricExporter
 {
    public:
+    void Flush(std::int64_t) override { onFlush(); }
     void ExportStep(const StepDataOutput &step) override
     {
         if (onExport)
@@ -105,6 +118,7 @@ class RecordingMetrics final : public MetricExporter
     }
 
     std::function<void(const StepDataOutput &)> onExport;
+    std::function<void()> onFlush = [] {};
     std::vector<std::uint64_t> steps;
 };
 
@@ -114,13 +128,16 @@ class RecordingTrace final : public TraceExporter
     void WriteStep(StepDataPtr step) override
     {
         steps.push_back(step->boundary.stepId);
-        if (onWrite)
-        {
-            onWrite();
-        }
+        onWrite();
     }
+    void Flush() override { onFlush(); }
+    void UpdateGroups(const GroupSnapshot &) override { onGroups(); }
+    void Discard() noexcept override { discarded = true; }
 
-    std::function<void()> onWrite;
+    std::function<void()> onWrite = [] {};
+    std::function<void()> onFlush = [] {};
+    std::function<void()> onGroups = [] {};
+    bool discarded{false};
     std::vector<std::uint64_t> steps;
 };
 
@@ -206,7 +223,7 @@ TEST_F(ProcessorTest, RejectsNullStep)
     {
        public:
         std::int64_t Rank() const override { return 2; }
-        void ProcessLine(const JsonlLine &) override {}
+        bool ProcessLine(const JsonlLine &) override { return false; }
         void EndBatch(const ReadBatch &, const EmitStepData &emit) override { emit({}); }
         void Finish(bool, const EmitStepData &) override {}
     } nullAnalyser;
@@ -252,6 +269,8 @@ TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
 
 TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
 {
+    // Match RankWorker: the input scan must not recurse into the live trace output.
+    options.recursiveInput = false;
     const auto appendStep = [&](int id)
     {
         for (const auto *side : {"Host", "Device"})
@@ -289,17 +308,81 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
         }
     };
 
-    processor.RequestTraceFlush();
+    processor.RequestOutputFlush(1);
     auto worker = std::async(std::launch::async, [&] { processor.Run(); });
     EXPECT_NO_THROW({
         EXPECT_TRUE(waitForTrace("step_38_39"));
         appendStep(40);
-        processor.RequestTraceFlush();
+        processor.RequestOutputFlush(2);
         EXPECT_TRUE(waitForTrace("step_40"));
     });
     processor.RequestStop();
     EXPECT_NO_THROW(worker.get());
     EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{38, 39, 40}));
+}
+
+TEST_F(ProcessorTest, EndsEachCollectionAtItsRankFooterEvenWhenStopPrecedesTheLastSteps)
+{
+    options.emptyPollGrace = 1h;
+    const std::string file = "msmonitor_10_100_2.jsonl";
+    const std::string next = "msmonitor_10_200_2.jsonl";
+    const std::string footer = R"({"kind":"rank_device_map","rank":2,"device":[0]})"
+                               "\n";
+    const auto marker = [](int id)
+    {
+        return nlohmann::json{{"kind", "Marker"},       {"name", "step " + std::to_string(id)},
+                              {"sourceKind", "Device"}, {"domain", "default"},
+                              {"startNs", id * 100},    {"endNs", (id + 1) * 100}}
+                   .dump() +
+               "\n";
+    };
+    Append(file, marker(42) + R"({"kind":"parallel_group_info","value":"{}"})"
+                              "\n");
+    StepDataAnalyser stepAnalyser(
+        options,
+        [&](const nlohmann::json &metadata)
+        {
+            if (metadata.at("kind") == "parallel_group_info")
+            {
+                // The current snapshot ends at 42. The writer then appends, rotates and starts a new collection.
+                Append(file, marker(43) + marker(44) + marker(45));
+                Append(next, R"({"kind":"Kernel","name":"late","startNs":4501,"endNs":4510,"deviceId":0})"
+                             "\n" +
+                                 footer + marker(46) + footer);
+            }
+        });
+    Processor processor(options, stepAnalyser, metrics, trace);
+    std::vector<std::size_t> windows;
+    std::promise<void> flushed;
+    auto ready = flushed.get_future();
+    trace.onFlush = [&]
+    {
+        if (windows.empty() || windows.back() != trace.steps.size())
+        {
+            windows.push_back(trace.steps.size());
+            if (trace.steps.size() == 5)
+            {
+                flushed.set_value();
+            }
+        }
+    };
+    metrics.onExport = [](const StepDataOutput &step)
+    {
+        EXPECT_EQ(step.completion, StepCompletion::EndOfInput);
+        if (step.boundary.stepId == 45)
+        {
+            ASSERT_EQ(step.ownedEvents.size(), 1U);
+            EXPECT_EQ(step.ownedEvents.front()->data.at("name"), "late");
+        }
+    };
+    processor.RequestOutputFlush(1);
+    auto worker = std::async(std::launch::async, [&] { processor.Run(); });
+    EXPECT_EQ(ready.wait_for(2s), std::future_status::ready);
+    processor.RequestStop();
+    worker.get();
+    EXPECT_EQ(windows, (std::vector<std::size_t>{4, 5}));
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{42, 43, 44, 45, 46}));
+    EXPECT_EQ(trace.steps, metrics.steps);
 }
 
 TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
@@ -337,6 +420,23 @@ TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
     const KernelKey add{0, 2, "Kernel", "Add", "Kernel"};
     EXPECT_EQ(summary.operators.at(add).count, 1U);
     EXPECT_EQ(summary.kernels.at(add).size(), 1U);
+
+    std::string record;
+    std::int64_t flushedRank = -1;
+    LocalMetricExporter local("job", 10,
+                              [&](std::int64_t rank, std::uint64_t, std::uint64_t, const std::string &batch)
+                              {
+                                  record = batch;
+                                  flushedRank = rank;
+                              });
+    local.ExportStep(*steps.front());
+    EXPECT_TRUE(record.empty());
+    local.Flush(steps.front()->rank);
+    EXPECT_EQ(flushedRank, steps.front()->rank);
+    const auto row = nlohmann::json::parse(record);
+    EXPECT_EQ(row.at("step"), 7U);
+    EXPECT_EQ(row.at("kernels").at(0).at("name"), "Add");
+    EXPECT_EQ(row.at("communications").at(0).at("name"), "AllReduce");
 
     stepAnalyser.Finish(false, emit);
     ASSERT_EQ(steps.size(), 2U);
@@ -537,6 +637,130 @@ TEST_F(ProcessorTest, FollowsAppendsAndRotatedFilesUntilStopped)
     EXPECT_EQ(trace.steps, metrics.steps);
 }
 
+TEST_F(ProcessorTest, TraceFailureUnblocksFullQueueAndKeepsMetricsAcrossPolls)
+{
+    const std::string active = "msmonitor_10_100_2.jsonl";
+    Append(active, "{}\n{}\n{}\n{}\n");
+    trace.onWrite = [] { throw std::runtime_error("trace sink failed"); };
+    Processor processor(options, analyser, metrics, trace);
+    unsigned polls = 0;
+    analyser.onBatch = [&](const ReadBatch &)
+    {
+        if (++polls == 1)
+        {
+            Append(active, "{}\n");
+        }
+        else
+        {
+            processor.RequestStop();
+        }
+    };
+
+    EXPECT_NO_THROW(processor.Run());
+    EXPECT_TRUE(trace.discarded);
+    EXPECT_EQ(trace.steps, std::vector<std::uint64_t>{1});
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2, 3, 4, 5}));
+}
+
+TEST_F(ProcessorTest, TraceGroupFailureKeepsMetrics)
+{
+    Append("msmonitor_10_100_2.jsonl", "{}\n{}\n");
+    trace.onGroups = [] { throw std::runtime_error("trace groups failed"); };
+    Processor processor(options, analyser, metrics, trace);
+    processor.PublishGroups({});
+    analyser.onBatch = [&](const ReadBatch &) { processor.RequestStop(); };
+
+    EXPECT_NO_THROW(processor.Run());
+    EXPECT_TRUE(trace.discarded);
+    EXPECT_TRUE(trace.steps.empty());
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
+}
+
+TEST_F(ProcessorTest, FlushAcknowledgesEachGenerationOnlyAfterBothWritersReturn)
+{
+    Processor processor(options, analyser, metrics, trace);
+    std::atomic<unsigned> traceCalls{0}, metricCalls{0};
+    std::promise<void> releaseTrace, releaseMetric;
+    trace.onFlush = [&]
+    {
+        if (++traceCalls == 1)
+        {
+            EXPECT_EQ(releaseTrace.get_future().wait_for(5s), std::future_status::ready);
+        }
+    };
+    metrics.onFlush = [&]
+    {
+        if (++metricCalls == 2)
+        {
+            EXPECT_EQ(releaseMetric.get_future().wait_for(5s), std::future_status::ready);
+        }
+    };
+    processor.RequestOutputFlush(1);
+    auto worker = std::async(std::launch::async, [&] { processor.Run(); });
+    EXPECT_TRUE(WaitFor([&] { return traceCalls == 1; }));
+    processor.RequestOutputFlush(2);
+    // Metric reached its second flush while Trace is still inside the first.
+    EXPECT_TRUE(WaitFor([&] { return metricCalls == 2; }));
+    EXPECT_FALSE(processor.FlushComplete(1));
+    releaseTrace.set_value();
+    EXPECT_TRUE(WaitFor([&] { return traceCalls == 2 && processor.FlushComplete(1); }));
+    EXPECT_FALSE(processor.FlushComplete(2));
+    releaseMetric.set_value();
+    EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(2); }));
+    processor.RequestStop();
+    worker.get();
+    EXPECT_FALSE(processor.TraceFailed());
+}
+
+TEST_F(ProcessorTest, FailedTraceStillWaitsForMetricBeforeAcknowledgingFlush)
+{
+    Append("msmonitor_10_100_2.jsonl", "{}\n");
+    Processor processor(options, analyser, metrics, trace);
+    std::promise<void> releaseMetric;
+    metrics.onExport = [&](const StepDataOutput &)
+    { EXPECT_EQ(releaseMetric.get_future().wait_for(5s), std::future_status::ready); };
+    trace.onFlush = [] { throw std::runtime_error("trace flush failed"); };
+    processor.RequestOutputFlush(1);
+    auto worker = std::async(std::launch::async, [&] { processor.Run(); });
+    EXPECT_TRUE(WaitFor([&] { return processor.TraceFailed(); }));
+    EXPECT_FALSE(processor.FlushComplete(1));
+    releaseMetric.set_value();
+    EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(1); }));
+    processor.RequestStop();
+    worker.get();
+    EXPECT_TRUE(processor.TraceFailed());
+    EXPECT_EQ(metrics.steps, std::vector<std::uint64_t>{1});
+}
+
+TEST_F(ProcessorTest, TraceFlushFailureIsNotRetriedAtShutdown)
+{
+    Append("msmonitor_10_100_2.jsonl", "{}\n");
+    unsigned flushes = 0;
+    trace.onFlush = [&]
+    {
+        ++flushes;
+        throw std::runtime_error("trace flush failed");
+    };
+    Processor processor(options, analyser, metrics, trace);
+    processor.RequestOutputFlush(1);
+    analyser.onBatch = [&](const ReadBatch &) { processor.RequestStop(); };
+
+    EXPECT_NO_THROW(processor.Run());
+    EXPECT_TRUE(trace.discarded);
+    EXPECT_EQ(flushes, 1U);
+    EXPECT_EQ(metrics.steps, std::vector<std::uint64_t>{1});
+}
+
+TEST_F(ProcessorTest, PropagatesTraceFailureWhenMetricsDisabled)
+{
+    options.enableMetric = false;
+    Append("msmonitor_10_100_2.jsonl", "{}\n");
+    trace.onWrite = [] { throw std::runtime_error("trace sink failed"); };
+    Processor processor(options, analyser, metrics, trace);
+    analyser.onBatch = [&](const ReadBatch &) { processor.RequestStop(); };
+    EXPECT_THROW(processor.Run(), std::runtime_error);
+}
+
 TEST_F(ProcessorTest, PropagatesExporterFailureWithBoundedQueues)
 {
     Append("msmonitor_10_100_2.jsonl", "{}\n{}\n{}\n{}\n");
@@ -590,6 +814,23 @@ TEST_F(ProcessorTest, StopFromAnotherThreadWakesPollingReader)
     EXPECT_EQ(trace.steps, metrics.steps);
 }
 
+TEST_F(ProcessorTest, StopReadsLinesCompletedSinceTheLastPoll)
+{
+    const std::string file = "msmonitor_10_100_2.jsonl";
+    Append(file, "first\npar");
+    Processor processor(options, analyser, metrics, trace);
+    analyser.onBatch = [&](const ReadBatch &)
+    {
+        Append(file, "tial\nlast\nunfinished");
+        processor.RequestStop();
+    };
+    processor.Run();
+    EXPECT_EQ(analyser.lines, (std::vector<std::string>{"first", "partial", "last"}));
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2, 3}));
+    EXPECT_EQ(trace.steps, metrics.steps);
+    EXPECT_EQ(analyser.complete, false);
+}
+
 TEST_F(ProcessorTest, StopsWithPartialTailAndDrainsCompleteLines)
 {
     Append("msmonitor_10_100_2.jsonl", "{}\n{\"id\":");
@@ -605,6 +846,68 @@ TEST_F(ProcessorTest, StopsWithPartialTailAndDrainsCompleteLines)
     EXPECT_EQ(analyser.complete, false);
     EXPECT_EQ(analyser.lines, std::vector<std::string>{"{}"});
     EXPECT_EQ(metrics.steps, std::vector<std::uint64_t>{1});
+    EXPECT_EQ(trace.steps, metrics.steps);
+}
+
+TEST_F(ProcessorTest, CollectStopConsumesUnterminatedJsonOnceAndKeepsReadOffsets)
+{
+    Append("msmonitor_10_100_2.jsonl", "{\"id\":1}\n{\"id\":2}\r");
+    Processor processor(options, analyser, metrics, trace);
+    unsigned polls = 0;
+    analyser.onBatch = [&](const ReadBatch &batch)
+    {
+        if (++polls == 1)
+        {
+            EXPECT_TRUE(batch.hasPartialLine);
+            EXPECT_EQ(analyser.lines.size(), 1U);
+            Append("msmonitor_10_200_2.jsonl", "{\"id\":3}\n");
+            processor.RequestOutputFlush(1);
+        }
+        else
+        {
+            EXPECT_FALSE(batch.hasPartialLine);
+            EXPECT_FALSE(batch.incompleteTail);
+            processor.RequestStop();
+        }
+    };
+
+    processor.Run();
+
+    EXPECT_TRUE(processor.FlushComplete(1));
+    EXPECT_FALSE(processor.IncompleteTail());
+    EXPECT_EQ(analyser.lines, (std::vector<std::string>{"{\"id\":1}", "{\"id\":2}", "{\"id\":3}"}));
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2, 3}));
+    EXPECT_EQ(trace.steps, metrics.steps);
+}
+
+TEST_F(ProcessorTest, CollectStopReportsTruncatedTailAfterDrainingAndAcceptsNextCollection)
+{
+    options.emptyPollGrace = 1h;
+    Append("msmonitor_10_100_2.jsonl",
+           R"({"kind":"Marker","name":"step 1","sourceKind":"Host","domain":"default","startNs":1,"endNs":2})"
+           "\n{\"kind\":");
+    StepDataAnalyser stepAnalyser(options);
+    Processor processor(options, stepAnalyser, metrics, trace);
+    metrics.onExport = [](const StepDataOutput &step)
+    { EXPECT_EQ(step.completion, step.boundary.stepId == 1 ? StepCompletion::Stopped : StepCompletion::EndOfInput); };
+    processor.RequestOutputFlush(1);
+    auto worker = std::async(std::launch::async, [&] { processor.Run(); });
+    EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(1); }));
+    EXPECT_TRUE(processor.IncompleteTail());
+    processor.RequestOutputFlush(2);
+    EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(2); }));
+    EXPECT_TRUE(processor.IncompleteTail());
+    Append("msmonitor_10_200_2.jsonl",
+           R"({"kind":"Marker","name":"step 2","sourceKind":"Host","domain":"default","startNs":2,"endNs":3})"
+           "\n"
+           R"({"kind":"rank_device_map","rank":2,"device":[0]})");
+    processor.RequestOutputFlush(3);
+    EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(3); }));
+    processor.RequestStop();
+    worker.get();
+
+    EXPECT_FALSE(processor.IncompleteTail());
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
     EXPECT_EQ(trace.steps, metrics.steps);
 }
 

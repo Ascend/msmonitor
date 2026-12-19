@@ -109,12 +109,26 @@ std::optional<FileIdentity> ParseFileIdentity(const std::filesystem::path &path)
 }
 }  // namespace
 
-ReadBatch JsonlReader::Poll(const LineConsumer &consume)
+ReadBatch JsonlReader::Poll(const LineConsumer &consume, bool producerStopped)
 {
-    const auto files = SnapshotFiles();
+    auto files = SnapshotFiles();
     ReadBatch batch;
-    for (const auto &snapshot : files)
+    // List all rotations before measuring any of them. Otherwise a new file can contain
+    // the collection footer while the preceding file's size still excludes its tail.
+    for (auto &snapshot : files)
     {
+        std::error_code ec;
+        snapshot.size = std::filesystem::file_size(snapshot.file, ec);
+        if (ec == std::errc::no_such_file_or_directory)
+        {
+            batch.hasPartialLine = true;
+            cursors_.erase(snapshot.file);
+            continue;
+        }
+        if (ec)
+        {
+            throw std::filesystem::filesystem_error("cannot size JSONL", snapshot.file, ec);
+        }
         auto [position, inserted] = cursors_.try_emplace(snapshot.file);
         if (inserted)
         {
@@ -127,6 +141,10 @@ ReadBatch JsonlReader::Poll(const LineConsumer &consume)
             batch.hasPartialLine = true;
             cursors_.erase(position);
         }
+        else if (producerStopped && !cursor.pending.empty())
+        {
+            batch.incompleteTail |= !EmitTail(snapshot.file, cursor, consume);
+        }
     }
     auto snapshot = files.begin();
     for (auto cursor = cursors_.begin(); cursor != cursors_.end();)
@@ -136,10 +154,10 @@ ReadBatch JsonlReader::Poll(const LineConsumer &consume)
         {
             ++snapshot;
         }
-        batch.hasPartialLine |= !state.consumed;
+        batch.hasPartialLine |= !state.pending.empty();
         if ((snapshot == files.end() || snapshot->file != file) && !std::filesystem::exists(file))
         {
-            if (!state.consumed)
+            if (!state.pending.empty())
             {
                 LOG(WARNING) << "Process JSONL removed with a partial line, rank: " << options_.rank
                              << ", file: " << file;
@@ -171,14 +189,12 @@ std::vector<JsonlReader::FileSnapshot> JsonlReader::SnapshotFiles()
         {
             return;
         }
-        std::uintmax_t size;
         try
         {
             if (!std::filesystem::is_regular_file(entry.symlink_status()))
             {
                 return;
             }
-            size = entry.file_size();
         }
         catch (const std::filesystem::filesystem_error &error)
         {
@@ -195,7 +211,7 @@ std::vector<JsonlReader::FileSnapshot> JsonlReader::SnapshotFiles()
                                      "; set Options.processId or isolate the input directory");
         }
         processId_ = identity->processId;
-        files.push_back({entry.path(), size});
+        files.push_back({entry.path(), 0});
     };
     if (options_.recursiveInput)
     {
@@ -261,8 +277,7 @@ bool JsonlReader::ReadAppendedBytes(const FileSnapshot &snapshot, Cursor &cursor
         cursor.offset += static_cast<std::uintmax_t>(count);
         EmitCompleteLines(snapshot.file, cursor, consume);
     }
-    cursor.consumed = cursor.pending.empty();
-    if (cursor.consumed)
+    if (cursor.pending.empty())
     {
         std::string{}.swap(cursor.pending);
     }
@@ -294,28 +309,33 @@ void JsonlReader::EmitCompleteLines(const std::filesystem::path &file, Cursor &c
     }
 }
 
-void JsonlReader::Finish(bool inputComplete, const LineConsumer &consume)
+bool JsonlReader::EmitTail(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume)
 {
-    for (auto &[file, cursor] : cursors_)
+    auto tail = std::exchange(cursor.pending, {});
+    ++cursor.line;
+    if (tail.back() == '\r')
     {
-        if (cursor.pending.empty())
-        {
-            continue;
-        }
-        if (inputComplete)
-        {
-            if (cursor.pending.back() == '\r')
-            {
-                cursor.pending.pop_back();
-            }
-            consume({file, ++cursor.line, std::move(cursor.pending)});
-        }
-        else
+        tail.pop_back();
+    }
+    if (!nlohmann::json::accept(tail))
+    {
+        LOG(ERROR) << "Incomplete JSONL tail, rank: " << options_.rank << ", file: " << file
+                   << ", line: " << cursor.line << ", bytes: " << tail.size();
+        return false;
+    }
+    consume({file, cursor.line, std::move(tail)});
+    return true;
+}
+
+void JsonlReader::WarnPartialLines() const
+{
+    for (const auto &[file, cursor] : cursors_)
+    {
+        if (!cursor.pending.empty())
         {
             LOG(WARNING) << "Process stopped with partial JSONL line, rank: " << options_.rank << ", file: " << file
                          << ", line: " << cursor.line + 1 << ", bytes: " << cursor.pending.size();
         }
     }
-    cursors_.clear();
 }
 }  // namespace msmonitor::process

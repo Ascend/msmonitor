@@ -50,7 +50,8 @@ struct Processor::Impl
         LOG(INFO) << "Process started, rank: " << options_.rank << ", input: " << options_.inputDir.string();
         try
         {
-            metricThread_ = StartExportWorker("metric export", metricQueue_, [] {});
+            metricThread_ =
+                StartExportWorker("metric export", metricQueue_, [this] { metricExporter_.Flush(options_.rank); });
             traceThread_ = StartExportWorker("trace export", traceQueue_, [this] { traceExporter_.Flush(); });
             ReadJsonlAndPublishSteps();
         }
@@ -72,7 +73,22 @@ struct Processor::Impl
         metricQueue_.Push([this, groups = std::move(groups)] { metricExporter_.ExportGroups(options_.rank, groups); });
     }
 
-    void RequestTraceFlush() { traceFlushRequested_ = true; }
+    void RequestOutputFlush(std::uint64_t generation)
+    {
+        {
+            std::lock_guard<std::mutex> lock(waitMutex_);
+            flushRequested_ = generation;
+        }
+        wake_.notify_all();
+    }
+
+    bool FlushComplete(std::uint64_t generation) const
+    {
+        return metricFlushed_ >= generation && (traceFlushed_ >= generation || traceFailed_);
+    }
+
+    bool IncompleteTail() const { return incompleteTail_; }
+    bool TraceFailed() const { return traceFailed_; }
 
     // Change scheduling state without accessing stage objects from another thread.
     void RequestStop()
@@ -86,7 +102,7 @@ struct Processor::Impl
     }
 
    private:
-    // Each consumer drains its own queue and reports failures with the current step.
+    // Each consumer owns its queue and exporter.
     template <typename FinishExport>
     std::thread StartExportWorker(const char *stage, StepQueue &queue, FinishExport finish)
     {
@@ -103,6 +119,14 @@ struct Processor::Impl
                 }
                 catch (...)
                 {
+                    if (&queue == &traceQueue_ && options_.enableMetric)
+                    {
+                        queue.Cancel();
+                        traceExporter_.Discard();
+                        traceFailed_ = true;
+                        LogFailure("Trace disabled, metrics continue", stage, std::current_exception());
+                        return;
+                    }
                     Fail(stage, std::current_exception());
                 }
             });
@@ -112,7 +136,8 @@ struct Processor::Impl
     {
         const EmitStepData publish = [this](StepDataPtr step) { EnqueueStepForExport(std::move(step)); };
         bool firstRecordLogged = false;
-        const auto analyseLine = [this, &firstRecordLogged](const JsonlLine &line)
+        std::uint64_t pendingFlush = 0;
+        const auto analyseLine = [&](const JsonlLine &line)
         {
             if (!firstRecordLogged)
             {
@@ -123,7 +148,11 @@ struct Processor::Impl
             }
             try
             {
-                analyser_.ProcessLine(line);
+                if (analyser_.ProcessLine(line))
+                {
+                    analyser_.Finish(true, publish);
+                    EnqueueOutputFlush();
+                }
             }
             catch (const std::exception &e)
             {
@@ -133,17 +162,26 @@ struct Processor::Impl
         while (!stop_.load())
         {
             const auto nextPoll = std::chrono::steady_clock::now() + options_.pollInterval;
-            const bool flushRequested = traceFlushRequested_.exchange(false);
-            const auto batch = reader_.Poll(analyseLine);
-            analyser_.EndBatch(batch, publish);
-            if (flushRequested)
+            if (const auto requested = flushRequested_.exchange(0))
             {
-                // Late events may still belong to these steps. Keep the normal publication order.
-                flushAfterStep_ = analyser_.LastPendingStepId();
-                if (!flushAfterStep_)
-                {
-                    EnqueueTraceFlush();
-                }
+                pendingFlush = requested;
+            }
+            const auto batch = reader_.Poll(analyseLine, pendingFlush != 0);
+            // A stop retry must report the same corruption until the next collection supplies new input.
+            if (batch.incompleteTail || batch.hasData)
+            {
+                incompleteTail_ = batch.incompleteTail;
+            }
+            if (batch.incompleteTail)
+            {
+                analyser_.Finish(false, publish);
+            }
+            analyser_.EndBatch(batch, publish);
+            // Without a footer the analyser still enforces its normal quiet period.
+            if (pendingFlush && !batch.hasPartialLine && !analyser_.HasPendingSteps())
+            {
+                EnqueueOutputFlush(pendingFlush);
+                pendingFlush = 0;
             }
             // Pace polls even when new data was read.
             if (std::chrono::steady_clock::now() > nextPoll)
@@ -152,12 +190,14 @@ struct Processor::Impl
                              << ", poll interval ms: " << options_.pollInterval.count();
             }
             std::unique_lock<std::mutex> lock(waitMutex_);
-            if (wake_.wait_until(lock, nextPoll, [this] { return stop_.load(); }))
-            {
-                break;
-            }
+            wake_.wait_until(lock, nextPoll, [this] { return stop_.load() || flushRequested_.load(); });
         }
-        reader_.Finish(false, analyseLine);
+        // A writer may have appended complete lines while the reader was asleep.
+        if (std::filesystem::is_directory(options_.inputDir))
+        {
+            reader_.Poll(analyseLine);
+        }
+        reader_.WarnPartialLines();
         analyser_.Finish(false, publish);
     }
 
@@ -172,21 +212,35 @@ struct Processor::Impl
         {
             options_.onLiveStep(*step);
         }
-        if (!metricQueue_.Push([this, step] { metricExporter_.ExportStep(*step); }) ||
-            !traceQueue_.Push([this, step] { traceExporter_.WriteStep(step); }))
+        if (!metricQueue_.Push([this, step] { metricExporter_.ExportStep(*step); }))
         {
             throw std::runtime_error("consumer queue closed");
         }
-        if (flushAfterStep_ && step->boundary.stepId == *flushAfterStep_)
-        {
-            EnqueueTraceFlush();
-            flushAfterStep_.reset();
-        }
+        // A failed trace worker closes only its own queue when metrics are enabled.
+        traceQueue_.Push([this, step] { traceExporter_.WriteStep(step); });
     }
 
-    void EnqueueTraceFlush()
+    void EnqueueOutputFlush(std::uint64_t generation = 0)
     {
-        traceQueue_.Push([this] { traceExporter_.Flush(); });
+        // A queued flush is not an acknowledgement. Publish progress only after the writer returns.
+        metricQueue_.Push(
+            [this, generation]
+            {
+                metricExporter_.Flush(options_.rank);
+                if (generation)
+                {
+                    metricFlushed_ = generation;
+                }
+            });
+        traceQueue_.Push(
+            [this, generation]
+            {
+                traceExporter_.Flush();
+                if (generation)
+                {
+                    traceFlushed_ = generation;
+                }
+            });
     }
 
     // Shared by normal shutdown and failure handling; closing a queue is idempotent.
@@ -210,7 +264,7 @@ struct Processor::Impl
     }
 
     // Keep the first error, unblock producers, then rethrow after joining. Branches have no atomic rollback.
-    void Fail(const char *stage, std::exception_ptr error, const StepDataOutput *step = nullptr)
+    void Fail(const char *stage, std::exception_ptr error)
     {
         {
             std::lock_guard<std::mutex> lock(errorMutex_);
@@ -222,20 +276,22 @@ struct Processor::Impl
         }
         CloseQueues();
         RequestStop();
-        const auto stepContext = step ? ", step: " + std::to_string(step->boundary.stepId) : std::string{};
+        LogFailure("Process failed", stage, error);
+    }
+
+    void LogFailure(const char *message, const char *stage, const std::exception_ptr &error) const
+    {
         try
         {
             std::rethrow_exception(error);
         }
         catch (const std::exception &e)
         {
-            LOG(ERROR) << "Process failed, rank: " << options_.rank << ", stage: " << stage << stepContext << ": "
-                       << e.what();
+            LOG(ERROR) << message << ", rank: " << options_.rank << ", stage: " << stage << ": " << e.what();
         }
         catch (...)
         {
-            LOG(ERROR) << "Process failed, rank: " << options_.rank << ", stage: " << stage << stepContext
-                       << ": unknown exception";
+            LOG(ERROR) << message << ", rank: " << options_.rank << ", stage: " << stage << ": unknown exception";
         }
     }
 
@@ -253,8 +309,11 @@ struct Processor::Impl
     std::thread traceThread_;
 
     // Lifecycle and failure state; the first error reaches the caller after all workers exit.
-    std::atomic<bool> traceFlushRequested_{false};
-    std::optional<std::uint64_t> flushAfterStep_;  // Reader thread only.
+    std::atomic<std::uint64_t> flushRequested_{0};
+    std::atomic<std::uint64_t> metricFlushed_{0};
+    std::atomic<std::uint64_t> traceFlushed_{0};
+    std::atomic<bool> incompleteTail_{false};
+    std::atomic<bool> traceFailed_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> used_{false};
     std::mutex errorMutex_;
@@ -282,7 +341,10 @@ void Processor::PublishGroups(GroupSnapshot groups) { impl_->PublishGroups(std::
 
 void Processor::Run() { impl_->Run(); }
 
-void Processor::RequestTraceFlush() { impl_->RequestTraceFlush(); }
+void Processor::RequestOutputFlush(std::uint64_t generation) { impl_->RequestOutputFlush(generation); }
+bool Processor::FlushComplete(std::uint64_t generation) const { return impl_->FlushComplete(generation); }
+bool Processor::IncompleteTail() const { return impl_->IncompleteTail(); }
+bool Processor::TraceFailed() const { return impl_->TraceFailed(); }
 
 void Processor::RequestStop() { impl_->RequestStop(); }
 }  // namespace msmonitor::process

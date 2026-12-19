@@ -32,6 +32,7 @@ struct TraceOptions
     TraceFormat format{TraceFormat::ChromeTrace};
     std::size_t keepFiles{0};
     std::size_t stepsPerFile{1};
+    TraceSink writeTrace;
 };
 
 // One instance per rank's trace worker. Files are closed before publication.
@@ -42,6 +43,7 @@ class StepTraceExporter final : public TraceExporter
     void UpdateGroups(const GroupSnapshot &groups) override { groupNames_ = groups.names; }
     void WriteStep(StepDataPtr step) override;
     void Flush() override;
+    void Discard() noexcept override { steps_.clear(); }
 
    private:
     std::map<std::string, std::string> groupNames_;

@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import signal
 import socket
 import struct
 import subprocess  # nosec B404
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple
@@ -44,9 +46,10 @@ from .config import (
     PROCESSOR_PID_FILE,
     READY_FILE,
     SOCKET_FILE,
-    TRACE_FLUSH_FILE,
+    OUTPUT_FLUSH_FILE,
     ConfigError,
     MonitorConfig,
+    _host_name,
     remove_state_files,
     resolve,
     state_file,
@@ -70,24 +73,35 @@ METADATA_FMT = "=Q32s"
 METADATA_SIZE = struct.calcsize(METADATA_FMT)
 MAX_IPC_MESSAGE_SIZE = 4096
 CTRL_TIMEOUT_S = 5.0
+COLLECT_STOP_TIMEOUT_S = 300
+STOP_POLL_INTERVAL_S = 0.2
 # --follow 模式下读日志与探活之间的轮询间隔
 FOLLOW_POLL_INTERVAL_S = 0.2
+
+# 同一份启动参数用于状态文件和子进程命令行。
+PROCESSOR_FIELDS = {
+    "output_dir": {"required": True, "help": "root directory for job outputs"},
+    "job_id": {"required": True},
+    "trace_dir": {},
+    "trace_steps_per_file": {"type": int, "help": "steps contained in each trace file"},
+    "trace_keep_files": {"type": int, "help": "trace files to keep; older files are removed"},
+    "metric_dir": {},
+    "metric_step_per_file": {"type": int},
+    "compress": {"choices": ("on", "off")},
+    "remote_write_url": {},
+    "token_file": {},
+    "ca_file": {},
+    "monitor_target": {"help": "comma-separated output targets: trace, metric"},
+}
 
 
 def _cli_values(args) -> Dict[str, Any]:
     # stop 不带任何参数，其余参数用默认值兜底
     return {
-        "job_id": getattr(args, "job_id", None),
-        "output_dir": getattr(args, "output_dir", None),
+        **{key: getattr(args, key, None) for key in PROCESSOR_FIELDS},
         "activity_kind": getattr(args, "mspti_activity_kind", None),
         "json_rotate_log_lines": getattr(args, "json_rotate_log_lines", None),
         "json_rotate_log_files": getattr(args, "json_rotate_log_files", None),
-        "trace_steps_per_file": getattr(args, "trace_steps_per_file", None),
-        "trace_keep_files": getattr(args, "trace_keep_files", None),
-        "remote_write_url": getattr(args, "remote_write_url", None),
-        "token_file": getattr(args, "token_file", None),
-        "ca_file": getattr(args, "ca_file", None),
-        "monitor_target": getattr(args, "monitor_target", None),
     }
 
 
@@ -180,21 +194,17 @@ def _running_pid(cfg: MonitorConfig) -> Optional[int]:
     return None
 
 
-def _write_started_config(cfg: MonitorConfig) -> None:
-    """把 ``start`` 时的进程级参数落盘，供 ``collect start`` 复用。
+def _processor_options(cfg: MonitorConfig) -> dict[str, Any]:
+    options = {key: getattr(cfg, key) for key in PROCESSOR_FIELDS}
+    if "metric" not in cfg.local_targets:
+        options.pop("metric_step_per_file")
+    options["monitor_target"] = ",".join(cfg.monitor_target)
+    return options
 
-    保存 output_dir / job_id、trace 切分参数、产物去向与数据中心参数；采集参数每次由 collect 自己给。
-    """
-    doc = {
-        "output_dir": cfg.output_dir,
-        "job_id": cfg.job_id,
-        "monitor_target": ",".join(cfg.monitor_target),
-        "trace_steps_per_file": cfg.trace_steps_per_file,
-        "trace_keep_files": cfg.trace_keep_files,
-        "remote_write_url": cfg.remote_write_url,
-        "token_file": cfg.token_file,
-        "ca_file": cfg.ca_file,
-    }
+
+def _write_started_config(cfg: MonitorConfig) -> None:
+    """把 ``start`` 时的进程级参数落盘，供 ``collect start`` 复用。"""
+    doc = _processor_options(cfg)
     state_file(cfg.state_dir, CONFIG_FILE).write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -220,12 +230,12 @@ def _purge_runtime_files(cfg: MonitorConfig) -> None:
     remove_state_files(cfg.state_dir, (READY_FILE, SOCKET_FILE))
 
 
-def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
+def _send_ctrl(path: Path, doc: Dict[str, Any], timeout: float = CTRL_TIMEOUT_S) -> Tuple[bool, str]:
     """直连 collector 的 UNIX socket 下发控制消息，等待 ack。
 
     帧格式与 PTA 侧一致：40 字节 Metadata + payload，type 固定为 ``ctrl``。
     返回 ``(是否成功, ack 文本)``：成功时 ack 是 collector 应答原文
-    （``"ok"``、``"ok waiting"`` 或 ``"ok armed=N"``）；失败时是失败原因，
+    （``"ok"``、``"ok waiting"``、``"ok armed=N"`` 或 ``"ok pending=N"``）；失败时是失败原因，
     用于区分 socket 不存在、连接被拒、超时等不同修复方向。
     """
     payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
@@ -240,7 +250,7 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
         # 3 + strlen(name) 注册名字，长度差 1 会导致内核按名字精确匹配失败，
         # ack 永远到不了。这里显式补一个 '\0' 对齐 C++ 的 addrlen。
         client.bind(b"\0msmonitorctl" + str(os.getpid()).encode() + b"\0")
-        client.settimeout(CTRL_TIMEOUT_S)
+        client.settimeout(timeout)
         client.sendto(frame, str(path))
         data = client.recv(METADATA_SIZE + MAX_IPC_MESSAGE_SIZE)
     except OSError as e:
@@ -252,7 +262,9 @@ def _send_ctrl(path: Path, doc: Dict[str, Any]) -> Tuple[bool, str]:
         return False, "ack shorter than {} bytes".format(METADATA_SIZE)
     size, _ = struct.unpack(METADATA_FMT, data[:METADATA_SIZE])
     text = data[METADATA_SIZE : METADATA_SIZE + size].decode("utf-8", "replace")
-    if text not in ("ok", "ok waiting") and not text.startswith("ok armed="):
+    if text.startswith("err:"):
+        return False, text[4:]
+    if text not in ("ok", "ok waiting") and not text.startswith(("ok armed=", "ok pending=")):
         return False, "collector replied without ok"
     return True, text
 
@@ -296,13 +308,6 @@ def build_stop_reply(cfg: MonitorConfig) -> str:
 def _validate(cfg: MonitorConfig) -> None:
     """全量校验，供测试与需要一次性校验两侧参数的场景使用。"""
     validate(cfg)
-
-
-def _host_name() -> str:
-    try:
-        return socket.gethostname() or "localhost"
-    except OSError:
-        return "localhost"
 
 
 def _user_name() -> str:
@@ -368,7 +373,7 @@ def _spawn_detached(argv: List[str], log_path: Path) -> subprocess.Popen:
         )
 
 
-def _ensure_dir(path: str) -> None:
+def _ensure_dir(path: str, *, writable: bool = False) -> None:
     """建目录并复用仓内安全校验（拒绝软链目录）。"""
     # 延迟导入：IPCMonitor 包访问对外 API 时才加载扩展 .so，避免纯参数解析场景强依赖
     from IPCMonitor.file_manager import FileManager
@@ -377,6 +382,8 @@ def _ensure_dir(path: str) -> None:
         FileManager.make_dir_safety(path)
     except RuntimeError as exc:
         raise ConfigError(str(exc))
+    if writable and (not os.path.isdir(path) or not os.access(path, os.W_OK | os.X_OK)):
+        raise ConfigError(f"export directory is not writable: {path}")
 
 
 def _ensure_input_dir(cfg: MonitorConfig) -> None:
@@ -429,28 +436,10 @@ def _running_processor_pid(cfg: MonitorConfig) -> Optional[int]:
 
 
 def _processor_argv(cfg: MonitorConfig) -> List[str]:
-    """将输出根目录和原始作业名传给处理进程。"""
-    argv = [
-        sys.executable,
-        "-m",
-        PROCESSOR_MODULE,
-        "--output-dir",
-        cfg.output_dir,
-        "--job-id",
-        cfg.job_id,
-        "--monitor-target",
-        ",".join(cfg.monitor_target),
-        "--trace-steps-per-file",
-        str(cfg.trace_steps_per_file),
-        "--trace-keep-files",
-        str(cfg.trace_keep_files),
-    ]
-    if cfg.remote_write_url:
-        argv += ["--remote-write-url", cfg.remote_write_url]
-    if cfg.token_file:
-        argv += ["--token-file", cfg.token_file]
-    if cfg.ca_file:
-        argv += ["--ca-file", cfg.ca_file]
+    argv = [sys.executable, "-m", PROCESSOR_MODULE]
+    for key, value in _processor_options(cfg).items():
+        if value != "":
+            argv += ["--" + key.replace("_", "-"), str(value)]
     return argv
 
 
@@ -467,8 +456,6 @@ def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) 
 
     log_path = _processor_log_path(cfg)
     _prune_logs(log_path.parent, "processor")
-    # Discard requests left by a previous processor before publishing the new PID.
-    state_file(cfg.state_dir, TRACE_FLUSH_FILE).unlink(missing_ok=True)
     # Keep bearer credentials out of argv and state files.
     proc = _spawn_detached(_processor_argv(cfg), log_path)
     _processor_pid_path(cfg).write_text(str(proc.pid), encoding="utf-8")
@@ -723,16 +710,31 @@ def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> L
 
     日志只给目录，不给具体文件：文件名带主机名、用户名和时间戳，太长会折行，也不便复制。
     """
-    return [
+    rows = [
         ("Job Id", cfg.job_id or "-"),
         ("Output Dir", cfg.output_dir),
         ("Log", str(_log_dir(cfg))),
         ("Monitor Target", ", ".join(cfg.monitor_target)),
-        ("Trace Steps/File", str(cfg.trace_steps_per_file)),
-        ("Trace Keep Files", str(cfg.trace_keep_files)),
-        ("Center Url", cfg.remote_write_url or "-"),
-        ("Token File", cfg.token_file or "-"),
-        ("Ca File", cfg.ca_file or "-"),
+    ]
+    if "trace" in cfg.monitor_target:
+        rows += [
+            ("Trace Dir", str(cfg.export_dir("trace"))),
+            ("Trace Compress", cfg.compress),
+            ("Trace Steps/File", str(cfg.trace_steps_per_file)),
+            ("Trace Keep Files", str(cfg.trace_keep_files)),
+        ]
+    if "metric" in cfg.local_targets:
+        rows += [
+            ("Metric Dir", str(cfg.export_dir("metric"))),
+            ("Metric Steps/File", str(cfg.metric_step_per_file)),
+        ]
+    elif "metric" in cfg.monitor_target:
+        rows += [
+            ("Center Url", cfg.remote_write_url or "-"),
+            ("Token File", cfg.token_file or "-"),
+            ("Ca File", cfg.ca_file or "-"),
+        ]
+    return rows + [
         ("Collector Pid", str(pid)),
         ("Processor Pid", str(processor_pid) if processor_pid else "not running"),
     ]
@@ -760,9 +762,11 @@ def cmd_start(args) -> int:
     validate_collector(cfg)
     _ensure_dir(cfg.state_dir)
     _ensure_input_dir(cfg)
-    if "trace" in cfg.monitor_target:
-        _ensure_dir(str(cfg.trace_dir))
     _ensure_dir(str(_log_dir(cfg)))
+    directories = [cfg.trace_dir, cfg.metric_dir, *(str(cfg.export_dir(target)) for target in cfg.local_targets)]
+    for directory in dict.fromkeys(directories):
+        if directory:
+            _ensure_dir(directory, writable=True)
 
     warnings: List[str] = []
     pid, collector_log = _ensure_collector(cfg)
@@ -837,31 +841,80 @@ def cmd_collect_start(args) -> int:
     return EXIT_OK
 
 
+def _wait_for_stop(cfg, sock_path, timeout):
+    deadline = time.monotonic() + timeout
+    stop_id = secrets.token_hex(16)
+    processor_pid = _running_processor_pid(cfg)
+
+    def remaining(stage):
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ConfigError(f"collect stop timed out waiting for {stage}. Check collector and processor logs")
+        return seconds
+
+    def poll(doc, stage="the collector"):
+        ok, reply = _send_ctrl(sock_path, doc, min(CTRL_TIMEOUT_S, remaining(stage)))
+        if not ok:
+            raise ConfigError(f"could not confirm collection stop while waiting for {stage}: {reply}")
+        prefix, separator, status = reply.partition("=")
+        count, _, detail = status.partition(" ")
+        if prefix != "ok pending" or not separator or not count.isdecimal():
+            raise ConfigError("collector cannot confirm stop. Restart msmonitor after upgrading")
+        return int(count), detail
+
+    def wait(stage):
+        time.sleep(min(STOP_POLL_INTERVAL_S, remaining(stage)))
+
+    pending, detail = poll({"enabled": False, "stop_id": stop_id})
+    while pending:
+        stage = f"training clients to stop (pending={pending}, {detail})"
+        wait(stage)
+        pending, detail = poll({"stop_status": stop_id}, stage)
+
+    if not processor_pid:
+        raise ConfigError("cannot confirm output because the processor is not running")
+    # Only request the final scan after the producers have stopped. A private directory
+    # keeps an earlier or timed-out command's acknowledgement from satisfying this one.
+    try:
+        state_dir = os.path.expanduser(cfg.state_dir)
+        with tempfile.TemporaryDirectory(prefix=f"{OUTPUT_FLUSH_FILE}.{processor_pid}.", dir=state_dir) as folder:
+            done = Path(folder) / "done"
+            while not done.exists():
+                if _running_processor_pid(cfg) != processor_pid:
+                    raise ConfigError("processor exited or restarted before output was confirmed")
+                wait("the processor to finish parsing and writing output")
+            result = done.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"could not confirm output: {exc}") from exc
+    pending, detail = poll({"stop_status": stop_id, "complete": True}, "final stop confirmation")
+    if pending:
+        raise ConfigError(f"training clients changed during export ({detail}). Retry collect stop")
+    if result != "ok":
+        raise ConfigError("collection ended with errors: " + result)
+
+
 def cmd_collect_stop(args) -> int:
-    """下发停止配置，collector 保持运行。"""
+    """等待本节点训练进程停止采集，processor 处理并写完尾批。"""
+    timeout = getattr(args, "timeout", COLLECT_STOP_TIMEOUT_S)
+    if timeout <= 0:
+        raise ConfigError("--timeout must be positive")
     cfg = load_config(args)
     pid = _running_pid(cfg)
     if not pid:
+        if _running_processor_pid(cfg):
+            raise ConfigError("cannot confirm output because the collector is not running")
         print("msmonitor is not running")
         return EXIT_OK
 
     sock_path = _socket_path(cfg)
     if sock_path is None:
         raise ConfigError("collector socket file not found (pid={})".format(pid))
-    ok, ack = _send_ctrl(sock_path, {"enabled": False})
-    if not ok:
-        raise ConfigError("failed to send stop config to collector (pid={}, socket={}): {}".format(pid, sock_path, ack))
-
-    if _running_processor_pid(cfg):
-        try:
-            state_file(cfg.state_dir, TRACE_FLUSH_FILE).touch(mode=0o600)
-        except OSError as exc:
-            raise ConfigError(f"stop config sent, but could not request trace flush: {exc}") from exc
+    _wait_for_stop(cfg, sock_path, timeout)
 
     render.print_result(
         [
             ("Output Dir", _started_output_dir(cfg)),
-            ("Note", "each rank stops collecting after its next poll"),
+            ("Note", "Local processing and file exports finished"),
         ]
     )
     return EXIT_OK

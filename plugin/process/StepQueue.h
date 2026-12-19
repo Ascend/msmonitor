@@ -63,6 +63,15 @@ class StepQueue
         changed_.notify_all();
     }
 
+    // A failed consumer cannot drain the remaining tasks or their captured steps.
+    void Cancel()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+        items_.clear();
+        changed_.notify_all();
+    }
+
    private:
     std::size_t capacity_;
     std::mutex mutex_;

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <sstream>
 
 #include "trace/StepTraceExporter.h"
 
@@ -82,6 +83,7 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
     std::ifstream file(FindTraceFile(output / "step_1_2", 2));
     ASSERT_TRUE(file.is_open());
     const auto trace = nlohmann::json::parse(file);
+    file.close();
     std::size_t crossingCount = 0;
     for (const auto &event : trace.at("traceEvents"))
     {
@@ -99,6 +101,35 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
     writeStep(3, 3);
     otherRank.Flush();
     EXPECT_FALSE(std::filesystem::exists(output / "step_1_2"));
+}
+
+TEST_F(StepTraceExporterTest, StreamsRankWindowsWithoutIntermediateFiles)
+{
+    TraceOptions options;
+    options.outputDir = outputDir;
+    options.stepsPerFile = 2;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> windows;
+    options.writeTrace = [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, RenderTrace source)
+    {
+        std::ostringstream stream;
+        source(stream);
+        const auto metadata = nlohmann::json::parse(stream.str()).at("metadata");
+        EXPECT_EQ(metadata.at("rank"), rank);
+        EXPECT_EQ(metadata.at("steps").front().at("stepId"), first);
+        EXPECT_EQ(metadata.at("steps").back().at("stepId"), last);
+        windows.emplace_back(first, last);
+    };
+    StepTraceExporter exporter(options);
+    for (std::uint64_t id = 1; id <= 3; ++id)
+    {
+        auto step = std::make_shared<StepDataOutput>();
+        step->rank = 2;
+        step->boundary = {id, id * 1000, (id + 1) * 1000};
+        exporter.WriteStep(std::move(step));
+    }
+    exporter.Flush();
+    EXPECT_EQ(windows, (decltype(windows){{1, 2}, {3, 3}}));
+    EXPECT_TRUE(std::filesystem::is_empty(outputDir));
 }
 
 TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)

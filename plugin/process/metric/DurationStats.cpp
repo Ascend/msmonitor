@@ -11,6 +11,7 @@
  */
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 
@@ -30,30 +31,23 @@ double SortedQuantile(std::vector<double>::const_iterator begin, std::size_t siz
 
 std::vector<double> CalculateDensity(const std::vector<double> &logs, double bandwidth)
 {
-    // Nanosecond durations repeat frequently. Weighted identical samples preserve the KDE
-    // while evaluating one Gaussian per distinct duration instead of per call.
-    std::vector<std::pair<double, std::size_t>> frequencies;
-    for (const auto value : logs)
-    {
-        if (frequencies.empty() || frequencies.back().first != value)
-        {
-            frequencies.emplace_back(value, 1);
-        }
-        else
-        {
-            ++frequencies.back().second;
-        }
-    }
     std::vector<double> density(MetricConstants::KdeGrid, 0);
     const auto spacing = (logs.back() - logs.front()) / (density.size() - 1);
-    for (std::size_t i = 0; i < density.size(); ++i)
+    // Weight equal durations directly from the sorted runs, without a separate frequency table.
+    for (std::size_t first = 0; first < logs.size();)
     {
-        const auto x = logs.front() + i * spacing;
-        for (const auto &[value, count] : frequencies)
+        auto end = first + 1;
+        while (end < logs.size() && logs[end] == logs[first])
         {
-            const auto z = (x - value) / bandwidth;
-            density[i] += count * std::exp(-0.5 * z * z);
+            ++end;
         }
+        for (std::size_t i = 0; i < density.size(); ++i)
+        {
+            const auto x = logs.front() + i * spacing;
+            const auto z = (x - logs[first]) / bandwidth;
+            density[i] += (end - first) * std::exp(-0.5 * z * z);
+        }
+        first = end;
     }
     return density;
 }
@@ -129,22 +123,26 @@ double Quantile(std::vector<double> values, double probability)
 
 std::vector<KernelCluster> ClusterDurations(const std::vector<double> &durations)
 {
-    std::vector<double> sorted;
-    sorted.reserve(durations.size());
-    for (const auto value : durations)
+    // SummariseDurations already sorted the metric samples. Copy only if filtering or sorting is necessary.
+    const auto valid = [](double value) { return value > 0 && std::isfinite(value); };
+    const bool reuse =
+        std::all_of(durations.begin(), durations.end(), valid) && std::is_sorted(durations.begin(), durations.end());
+    std::vector<double> filtered;
+    if (!reuse)
     {
-        if (value > 0 && std::isfinite(value))
-        {
-            sorted.push_back(value);
-        }
+        filtered.reserve(durations.size());
+        std::copy_if(durations.begin(), durations.end(), std::back_inserter(filtered), valid);
+        std::sort(filtered.begin(), filtered.end());
     }
+    const auto &sorted = reuse ? durations : filtered;
     if (sorted.empty())
     {
         return {};
     }
-    if (!std::is_sorted(sorted.begin(), sorted.end()))
+    if (sorted.front() == sorted.back())
     {
-        std::sort(sorted.begin(), sorted.end());
+        const auto value = sorted.front();
+        return {{sorted.size(), value, value, value, value}};
     }
     std::vector<double> logs;
     logs.reserve(sorted.size());

@@ -17,14 +17,12 @@
 """msmonitor_cli 单测：参数映射、reply 报文组织、collector 内存状态、控制通道与
 数据处理子进程生命周期。
 
-运行：python -m unittest discover -s test/ut/python -p "test_msmonitor_cli.py"
+运行：python -m unittest discover -s test/ut/python -p "test_msmonitor_cli*.py"
 """
 
 import io
 import json
-import logging
 import os
-import signal
 import sys
 import tempfile
 import unittest
@@ -197,9 +195,20 @@ class ValidateTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             self._validate(json_rotate_log_lines=99)
 
-    def test_validate_should_reject_metric_without_center_when_given(self):
-        with self.assertRaises(ConfigError):
-            self._validate(monitor_target="metric")
+    def test_local_metric_ignores_shared_enrollment_without_a_remote_url(self):
+        cfg = commands.load_config(_args(monitor_target="metric"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ENROLLMENT_DIR", Path(tmp)):
+            config.apply_shared_enrollment(cfg)
+            commands._validate(cfg)
+        self.assertEqual(cfg.local_targets, ["metric"])
+        self.assertEqual(cfg.export_dir("metric"), cfg.job_dir / "metric")
+
+    def test_local_metric_rejects_remote_credentials_and_conflicting_destinations(self):
+        for key in ("token_file", "ca_file"):
+            with self.subTest(key=key), self.assertRaisesRegex(ConfigError, "--remote-write-url"):
+                self._validate(monitor_target="metric", **{key: "/secret"})
+        with self.assertRaisesRegex(ConfigError, "--metric-dir"):
+            self._validate(monitor_target="metric", metric_dir="/metrics", remote_write_url="https://c/w")
 
     def test_validate_should_allow_metric_when_center_given(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,7 +281,7 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(cfg.job_id, "team/train")
 
     def test_validate_should_preserve_trace_steps_per_file_values(self):
-        self.assertEqual(MonitorConfig().trace_steps_per_file, 5)
+        self.assertEqual(MonitorConfig().trace_steps_per_file, 10)
         for steps in (0, 1, 5, 10):
             with self.subTest(steps=steps):
                 self._validate(trace_steps_per_file=steps)
@@ -459,6 +468,22 @@ class ParserTest(unittest.TestCase):
                     self.assertEqual(_dyno_parse(payload[key])["NPU_MONITOR_LOG_FILE"], doc["input_dir"])
                 (Path(doc["input_dir"]) / filename).touch()
             self.assertTrue((root / "job-A" / "jsonl" / filename).is_file())
+
+    def test_start_rejects_a_file_in_place_of_the_export_job_directory(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(commands, "DEFAULT_STATE_DIR", str(Path(tmp) / "state")),
+            mock.patch.object(commands, "_running_pid", return_value=None),
+            mock.patch.object(commands, "_ensure_collector") as launch,
+        ):
+            export = Path(tmp) / "export"
+            export.mkdir()
+            (export / "job-1").touch()
+            for target in ("metric", "trace"):
+                args = _args(output_dir=tmp, monitor_target=target, **{f"{target}_dir": str(export)})
+                with self.subTest(target=target), self.assertRaisesRegex(ConfigError, "export directory"):
+                    commands.cmd_start(args)
+            launch.assert_not_called()
 
     def test_started_config_should_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -650,7 +675,7 @@ class ProcessorTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            (directory / "write.token").touch()
+            (directory / "write.token").write_text("test", encoding="utf-8")
             cfg = self._cfg(remote_write_url=write_url, monitor_target="metric")
             with mock.patch.object(config, "ENROLLMENT_DIR", directory):
                 with self.assertRaisesRegex(ConfigError, "check the mounted files and HTTPS address"):
@@ -736,6 +761,26 @@ class ProcessorTest(unittest.TestCase):
         argv = commands._processor_argv(self._cfg())
         self.assertEqual(argv[argv.index("--monitor-target") + 1], "trace")
 
+    def test_stop_notifies_collector_before_draining_processor(self):
+        order = []
+
+        def send_stop(_, doc):
+            self.assertEqual(doc, {"enabled": False})
+            order.append("notify")
+            return True, "ok"
+
+        with (
+            mock.patch.object(commands, "_running_pid", return_value=42),
+            mock.patch.object(commands, "_socket_path", return_value=Path("socket")),
+            mock.patch.object(commands, "_send_ctrl", side_effect=send_stop),
+            mock.patch.object(commands, "_stop_processor", side_effect=lambda _: order.append("drain")),
+            mock.patch.object(commands, "_terminate", side_effect=lambda _: order.append("terminate")),
+            mock.patch.object(commands, "_purge_runtime_files"),
+            mock.patch.object(commands, "_remove_started_config"),
+        ):
+            commands._stop_all(self._cfg())
+        self.assertEqual(order, ["notify", "terminate", "drain"])
+
     def test_stop_processor_should_return_none_without_pid(self):
         self.assertIsNone(commands._stop_processor(self._cfg()))
 
@@ -818,168 +863,6 @@ class ProcessorTest(unittest.TestCase):
         self.assertIn("data processing process exited after start (code=1)", warnings[0])
         # 传入列表时不再直接打 stderr，由调用方在结果表格之后统一输出
         self.assertEqual(stderr.getvalue(), "")
-
-
-class ProcessorMainTest(unittest.TestCase):
-    """数据处理子进程入口：参数到扩展 dict 的映射与 start/stop 生命周期。"""
-
-    def setUp(self):
-        super().setUp()
-        root = logging.getLogger()
-        self._root_handlers = list(root.handlers)
-        self._root_level = root.level
-
-    def tearDown(self):
-        # main() 里的 basicConfig 只在首次调用时生效，恢复 root handlers/level，
-        # 防止日志配置跨用例泄漏影响后续断言
-        root = logging.getLogger()
-        for handler in list(root.handlers):
-            if handler not in self._root_handlers:
-                root.removeHandler(handler)
-        root.setLevel(self._root_level)
-        super().tearDown()
-
-    @staticmethod
-    def _parse(argv):
-        return processor._build_parser().parse_args(argv)
-
-    def test_output_dir_should_be_required_when_parsed(self):
-        with mock.patch("sys.stderr", new_callable=io.StringIO):
-            with self.assertRaises(SystemExit):
-                self._parse([])
-
-    def test_config_should_isolate_input_and_trace_by_job(self):
-        doc = processor._config(self._parse(["--output-dir", "/data/out", "--job-id", "team/train"]))
-        job_dir = Path("/data/out/team%2Ftrain")
-        self.assertEqual(Path(doc["input_dir"]), job_dir / "jsonl")
-        self.assertEqual(Path(doc["trace_dir"]), job_dir / "trace")
-        self.assertEqual(doc["job_id"], "team/train")
-        self.assertEqual(
-            set(doc),
-            {
-                "input_dir",
-                "trace_dir",
-                "job_id",
-                "enable_trace",
-                "enable_metric",
-                "trace_steps_per_file",
-                "trace_keep_files",
-                "remote_write_url",
-                "token_file",
-                "ca_file",
-            },
-        )
-
-    def test_config_should_use_monitorconfig_defaults_when_absent(self):
-        defaults = MonitorConfig()
-        doc = processor._config(self._parse(["--output-dir", "/d", "--job-id", "job-1"]))
-        self.assertEqual(doc["trace_steps_per_file"], defaults.trace_steps_per_file)
-        self.assertEqual(doc["trace_keep_files"], defaults.trace_keep_files)
-        self.assertTrue(doc["enable_trace"])
-        self.assertTrue(doc["enable_metric"])
-
-    def _run_main(self, fake_ipc, argv=None, state_dir=None):
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(processor, "DEFAULT_STATE_DIR", state_dir or tmp),
-            mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": fake_ipc}),
-            mock.patch("sys.stdout", new_callable=io.StringIO),
-            mock.patch("sys.stderr", new_callable=io.StringIO),
-        ):
-            return processor.main(argv or ["--output-dir", "/d", "--job-id", "job-1"])
-
-    def test_collect_stop_requests_one_trace_flush_after_collector_ack(self):
-        with (
-            tempfile.TemporaryDirectory() as state_dir,
-            mock.patch.object(commands, "DEFAULT_STATE_DIR", state_dir),
-            mock.patch.object(commands, "_running_pid", return_value=123),
-            mock.patch.object(commands, "_running_processor_pid", return_value=456),
-            mock.patch.object(commands, "_socket_path", return_value="/collector.sock"),
-            mock.patch.object(commands, "_send_ctrl", side_effect=[(False, "timeout"), (True, "")]),
-            mock.patch.object(commands.render, "print_result"),
-            mock.patch.object(processor, "install_stop_signals") as stop_signal,
-            mock.patch.object(processor.time, "sleep"),
-        ):
-            request = Path(state_dir) / config.TRACE_FLUSH_FILE
-            with self.assertRaises(ConfigError):
-                commands.cmd_collect_stop(_args())
-            self.assertFalse(request.exists())
-            self.assertEqual(commands.cmd_collect_stop(_args()), commands.EXIT_OK)
-
-            ipc = mock.Mock()
-            ipc.process_poll_group_request.return_value = False
-            stop_signal.return_value.is_set.side_effect = [False, False, True]
-            self.assertEqual(self._run_main(ipc, state_dir=state_dir), 0)
-            ipc.process_request_trace_flush.assert_called_once_with()
-            self.assertFalse(request.exists())
-
-    def test_main_should_fail_when_extension_lacks_process_api(self):
-        self.assertEqual(self._run_main(SimpleNamespace()), 1)
-
-    def test_main_should_fail_when_start_rejected(self):
-        ipc = SimpleNamespace(process_start=lambda _cfg: False, process_stop=lambda: None)
-        self.assertEqual(self._run_main(ipc), 1)
-
-    def test_main_should_fail_when_start_raises(self):
-        def _boom(_cfg):
-            raise RuntimeError("boom")
-
-        ipc = SimpleNamespace(process_start=_boom, process_stop=lambda: None)
-        self.assertEqual(self._run_main(ipc), 1)
-
-    def test_main_should_escape_unencodable_message_when_output_is_not_utf8(self):
-        # 日志文件编码装不下中文时，启动失败信息用转义输出，子进程不能因此带着 traceback 退出
-        def _boom(_cfg):
-            raise RuntimeError("启动失败")
-
-        ipc = SimpleNamespace(process_start=_boom, process_stop=lambda: None)
-        raw = io.BytesIO()
-        stream = io.TextIOWrapper(raw, encoding="ascii")
-        handler = logging.StreamHandler(stream)
-        logging.getLogger().addHandler(handler)
-        try:
-            with (
-                tempfile.TemporaryDirectory() as tmp,
-                mock.patch.object(processor, "DEFAULT_STATE_DIR", tmp),
-                mock.patch.dict(sys.modules, {"msmonitor_cli.msmonitor_cli_C": ipc}),
-                mock.patch("sys.stdout", new=stream),
-                mock.patch("sys.stderr", new=stream),
-            ):
-                self.assertEqual(processor.main(["--output-dir", "/d", "--job-id", "job-1"]), 1)
-                stream.flush()
-        finally:
-            logging.getLogger().removeHandler(handler)
-        self.assertIn(b"\\u542f\\u52a8", raw.getvalue())
-
-    def test_main_should_start_then_stop_when_signaled(self):
-        called = {}
-        handlers = {}
-
-        def fake_start(cfg):
-            called.update(cfg)
-            return True
-
-        def fake_stop():
-            called["stopped"] = True
-
-        def fake_signal(signum, handler):
-            handlers[signum] = handler
-
-        def fake_sleep(_seconds):
-            # 主循环第一次 sleep 时触发 SIGTERM，验证退出后一定调用 process_stop
-            handlers[signal.SIGTERM](signal.SIGTERM, None)
-
-        ipc = SimpleNamespace(process_start=fake_start, process_stop=fake_stop, process_poll_group_request=lambda: True)
-        with (
-            mock.patch.object(config.signal, "signal", side_effect=fake_signal),
-            mock.patch.object(processor.time, "sleep", side_effect=fake_sleep),
-            mock.patch.object(processor, "_socket_path", return_value="/collector.sock"),
-            mock.patch.object(processor, "_send_ctrl", return_value=(True, "")) as send,
-        ):
-            self.assertEqual(self._run_main(ipc, ["--output-dir", "/data/x", "--job-id", "job-1"]), 0)
-        send.assert_called_once_with("/collector.sock", {"group_request": True})
-        self.assertEqual(Path(called["input_dir"]), Path("/data/x/job-1/jsonl"))
-        self.assertTrue(called["stopped"])
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@
 * ``process_start(config: dict)``  按 rank 起处理线程后立即返回；
 * ``process_stop()``               置停止位并等待各 rank 线程退出。
 
-input_dir 和 trace_dir 分别指向当前作业的 JSONL 输入目录和 Trace 输出目录。
+input_dir 为作业的原始 JSONL 目录，trace_dir 和 metric_dir 为各自启用的本地输出目录。
 """
 
 from __future__ import annotations
@@ -29,73 +29,71 @@ import logging
 import os
 import sys
 import time
-from typing import List, Optional
+from pathlib import Path
 
-from .commands import _send_ctrl, _socket_path
+from .commands import PROCESSOR_FIELDS, _send_ctrl, _socket_path
 from .config import (
     DEFAULT_STATE_DIR,
-    TRACE_FLUSH_FILE,
+    OUTPUT_FLUSH_FILE,
     MonitorConfig,
     install_stop_signals,
-    normalize_monitor_target,
-    state_file,
+    resolve,
+    validate_collector,
 )
+from .output import RankOutputs
 from .render import harden_output
 
 POLL_INTERVAL_S = 1.0
-# 默认值只存于 MonitorConfig，避免 CLI / 子进程两处漂移
-_DEFAULTS = MonitorConfig()
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="msmonitor processor", allow_abbrev=False)
-    parser.add_argument(
-        "--output-dir",
-        required=True,
-        help="root directory for job outputs",
-    )
-    parser.add_argument("--job-id", required=True)
-    parser.add_argument(
-        "--trace-steps-per-file",
-        type=int,
-        default=_DEFAULTS.trace_steps_per_file,
-        help="steps contained in each trace file",
-    )
-    parser.add_argument(
-        "--trace-keep-files",
-        type=int,
-        default=_DEFAULTS.trace_keep_files,
-        help="trace files to keep; older files are removed",
-    )
-    parser.add_argument("--remote-write-url", default=_DEFAULTS.remote_write_url)
-    parser.add_argument("--token-file", default=_DEFAULTS.token_file)
-    parser.add_argument("--ca-file", default=_DEFAULTS.ca_file)
-    parser.add_argument(
-        "--monitor-target",
-        default=",".join(_DEFAULTS.monitor_target),
-        help="output targets: trace writes files to --output-dir, metric reports to the data center",
-    )
+    for field, options in PROCESSOR_FIELDS.items():
+        parser.add_argument("--" + field.replace("_", "-"), **options)
     return parser
 
 
 def _config(args) -> dict:
-    targets = normalize_monitor_target(args.monitor_target)
-    cfg = MonitorConfig(output_dir=args.output_dir, job_id=args.job_id)
+    cfg = resolve(vars(args))
+    validate_collector(cfg)
+    paths = {target: str(cfg.export_dir(target)) for target in cfg.local_targets}
     return {
         "input_dir": str(cfg.jsonl_dir),
-        "trace_dir": str(cfg.trace_dir),
-        "job_id": args.job_id,
-        "enable_trace": "trace" in targets,
-        "enable_metric": "metric" in targets,
-        "trace_steps_per_file": args.trace_steps_per_file,
-        "trace_keep_files": args.trace_keep_files,
-        "remote_write_url": args.remote_write_url,
-        "token_file": args.token_file,
-        "ca_file": args.ca_file,
+        "trace_dir": paths.get("trace", ""),
+        "metric_dir": paths.get("metric", ""),
+        "job_id": cfg.job_id,
+        "enable_trace": "trace" in cfg.monitor_target,
+        "enable_metric": "metric" in cfg.monitor_target,
+        "trace_steps_per_file": cfg.trace_steps_per_file,
+        "trace_keep_files": cfg.trace_keep_files,
+        "metric_step_per_file": cfg.metric_step_per_file,
+        "compress": cfg.compress,
+        "remote_write_url": cfg.remote_write_url,
+        "token_file": cfg.token_file,
+        "ca_file": cfg.ca_file,
     }
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def _configure_output(config):
+    metric, trace = config["metric_dir"], config["trace_dir"]
+    if not (metric or trace):
+        return
+
+    output = RankOutputs(
+        Path(metric) if metric else None,
+        Path(trace) if trace else None,
+        config["trace_keep_files"],
+        config["compress"] == "on",
+        remote_metric=config["enable_metric"] and not metric,
+    )
+    config["prepare_output"] = output.prepare
+    if metric:
+        config["metric_write"] = output.metric_write
+    if trace:
+        config["trace_write"] = output.trace_write
+
+
+def main(argv: list[str] | None = None) -> int:
     # 日志文件编码装不下中文时用转义代替抛异常，避免启动信息里的作业名让子进程直接退出
     # 两入口的日志初始化样板有意保持一致，屏蔽 duplicate-code
     # pylint: disable=duplicate-code
@@ -122,6 +120,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         config = _config(args)
+        _configure_output(config)
         if not start(config):
             logging.error("failed to start data processing component: already running")
             return 1
@@ -129,6 +128,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         logging.error("process_start failed: %s", exc)
         return 1
 
+    try:
+        _serve(ipc, config, stop_signal)
+    finally:
+        stop()
+    return 0
+
+
+def _publish_flush_result(folders, result):
+    for folder in folders:
+        if not folder.exists():
+            continue
+        staging = folder / "result"
+        staging.write_text(result, encoding="utf-8")
+        staging.replace(folder / "done")
+
+
+def _serve(ipc, config, stop_signal):
     # 把 start 传入的进程级参数一次性打进日志：排查"当时用的是哪套配置"只看这一行；
     # remote_write_url 可能带查询串，只记录是否配置。
     logging.info(
@@ -136,32 +152,41 @@ def main(argv: Optional[List[str]] = None) -> int:
         "trace_steps_per_file=%s trace_keep_files=%s monitor_target=%s remote_write=%s ===",
         os.getpid(),
         config["input_dir"],
-        args.job_id,
-        args.trace_steps_per_file,
-        args.trace_keep_files,
-        args.monitor_target,
-        "on" if args.remote_write_url else "off",
+        config["job_id"],
+        config["trace_steps_per_file"],
+        config["trace_keep_files"],
+        ",".join(target for target in ("trace", "metric") if config[f"enable_{target}"]),
+        "on" if config["remote_write_url"] else "off",
     )
     control = MonitorConfig(state_dir=os.path.expanduser(DEFAULT_STATE_DIR))
-    flush_request = state_file(control.state_dir, TRACE_FLUSH_FILE)
+    active = []
+    state_dir = Path(control.state_dir)
+    pattern = f"{OUTPUT_FLUSH_FILE}.{os.getpid()}.*"
     while not stop_signal.is_set():
         try:
-            flush_request.unlink()
-        except FileNotFoundError:
-            pass
+            if not active:
+                active = [
+                    p
+                    for p in state_dir.glob(pattern)
+                    if p.is_dir() and not p.is_symlink() and not (p / "done").exists()
+                ]
+                if active:
+                    ipc.process_request_output_flush()
+            if active:
+                result = ipc.process_poll_output_flush()
+                if result:
+                    _publish_flush_result(active, result)
+                    active = []
+                else:
+                    active = [p for p in active if p.exists()]
         except OSError as exc:
-            logging.warning("could not consume trace flush request: %s", exc)
-        else:
-            ipc.process_request_trace_flush()
+            logging.warning("could not acknowledge output flush: %s", exc)
         if ipc.process_poll_group_request():
             path = _socket_path(control)
             ok, reason = _send_ctrl(path, {"group_request": True}) if path else (False, "collector unavailable")
             logging.info("group request: %s", "sent" if ok else reason)
         # 信号处理在主线程执行，用短 sleep 保证及时响应 SIGTERM
         time.sleep(POLL_INTERVAL_S)
-
-    stop()
-    return 0
 
 
 if __name__ == "__main__":
