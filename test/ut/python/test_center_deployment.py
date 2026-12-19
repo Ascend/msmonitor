@@ -18,6 +18,212 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deplo
 
 
 class CenterDeploymentTest(unittest.TestCase):
+    def test_auth_script_in_guide(self):
+        root = Path(__file__).resolve().parents[3]
+        guide = (root / "docs/zh/install_guide/msmonitor_center.md").read_text(encoding="utf-8")
+        script = (root / "deploy/center/start_auth.sh").read_text(encoding="utf-8")
+        self.assertIn(f"```bash\n{script}```", guide)
+
+    def prepare_auth_script(self):
+        script = Path(__file__).resolve().parents[3] / "deploy/center/start_auth.sh"
+        state = self.directory / "my-center"
+        config = state / "config" / "center.json"
+        config.parent.mkdir(parents=True)
+        for name in ("tls.pem", "grafana-admin-password"):
+            (config.parent / name).touch()
+        docker = self.directory / "docker"
+        docker.write_text('#!/bin/sh\necho "$@"\nexit "${DOCKER_EXIT:-0}"\n', encoding="utf-8")
+        docker.chmod(0o700)
+
+        def run_script(*args, **options):
+            return subprocess.run(  # nosec B603 B607
+                ["bash", str(script), *args],
+                env={
+                    "HOME": str(self.directory),
+                    "NAME": state.name,
+                    "PATH": f"{self.directory}:{os.environ['PATH']}",
+                    **options,
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+
+        return run_script, state, config
+
+    def test_auth_script_batch(self):
+        run_script, state, config = self.prepare_auth_script()
+        args = ("192.0.2.10", "center:beta")
+        output = run_script(*args, TENANT_IDS="20,10")
+        self.assertEqual(output.count("run -d --name my-center"), 1)
+        self.assertIn("MSMONITOR_GRAFANA_TENANT=20", output)
+        cfg = center_config.load_config(config)
+        self.assertEqual(cfg["scope_accounts"], {"tenant-20": "20", "tenant-10": "10"})
+        for tenant in ("10", "20"):
+            (directory,) = state.glob(f"client-credentials.{tenant}.*")
+            self.assertIn(str(directory), output)
+            for role in ("write", "read"):
+                self.assertEqual(
+                    (directory / f"{role}.token").read_text().strip(), cfg["tenants"][tenant][role + "_token"]
+                )
+            self.assertEqual((directory / "control.token").read_text().strip(), cfg["i8_tokens"][f"tenant-{tenant}"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_script(*args, TENANT_IDS="10,30")
+        self.assertEqual(center_config.load_config(config), cfg)
+        run_script("add-tenant", "30", "team-c")
+        updated = center_config.load_config(config)
+        for tenant in ("10", "20"):
+            self.assertEqual(updated["tenants"][tenant], cfg["tenants"][tenant])
+        self.assertEqual(updated["scope_accounts"]["team-c"], "30")
+
+    def test_auth_script_rejects_duplicate_tokens_before_export(self):
+        run_script, state, config = self.prepare_auth_script()
+        args = ("192.0.2.10", "center:beta")
+        run_script(*args, TENANT_IDS="10,30")
+        cfg = center_config.load_config(config)
+        files = set(state.iterdir())
+        duplicate = cfg["tenants"]["10"]["write_token"]
+        for field, value in (
+            ("tenants.30.read_token", duplicate),
+            ("i8_tokens.tenant-30", duplicate),
+            ("i8_tokens.tenant-30[0]", [duplicate, cfg["i8_tokens"]["tenant-30"]]),
+        ):
+            with self.subTest(field=field):
+                invalid = json.loads(json.dumps(cfg))
+                if field.startswith("tenants."):
+                    invalid["tenants"]["30"]["read_token"] = value
+                else:
+                    invalid["i8_tokens"]["tenant-30"] = value
+                original = json.dumps(invalid)
+                config.write_text(original, encoding="utf-8")
+                for command in (args, ("add-tenant", "40", "team-d")):
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        run_script(*command)
+                    self.assertIn("tenants.10.write_token", error.exception.stderr)
+                    self.assertIn(field, error.exception.stderr)
+                    self.assertNotIn(duplicate, error.exception.stderr + error.exception.stdout)
+                    self.assertEqual(config.read_text(encoding="utf-8"), original)
+                    self.assertEqual(set(state.iterdir()), files)
+
+    def test_auth_script_rolls_back_failed_save(self):
+        run_script, state, config = self.prepare_auth_script()
+        args = ("192.0.2.10", "center:beta")
+        # 仅在测试子进程中模拟配置替换失败。
+        (self.directory / "sitecustomize.py").write_text(
+            "from pathlib import Path\n"
+            "def fail(self, target):\n"
+            "    raise OSError('simulated replace failure')\n"
+            "Path.replace = fail\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            run_script(*args, TENANT_IDS="20,10", PYTHONPATH=str(self.directory))
+        self.assertIn("simulated replace failure", error.exception.stderr)
+        self.assertFalse(config.exists())
+        self.assertFalse(list(state.glob("client-credentials.*")))
+        self.assertFalse(list(state.glob(".center.json.*")))
+        run_script(*args)
+        original = config.read_bytes()
+        files = set(state.iterdir())
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            run_script("add-tenant", "30", "team-c", PYTHONPATH=str(self.directory))
+        self.assertIn("simulated replace failure", error.exception.stderr)
+        self.assertNotIn("凭据目录", error.exception.stdout)
+        self.assertNotIn("原配置备份", error.exception.stderr)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(set(state.iterdir()), files)
+
+    def test_auth_script_rejects_invalid_existing_config(self):
+        run_script, state, config = self.prepare_auth_script()
+        args = ("192.0.2.10", "center:beta")
+        run_script(*args)
+        original = config.read_text(encoding="utf-8")
+        files = set(state.iterdir())
+        for field, value in (
+            ("tenants.10", []),
+            ("tenants.10.write_token", "short"),
+            ("tenants.10.read_token", "a" * 32 + "\n"),
+            ("i8_tokens.demo-job", []),
+            ("i8_tokens.demo-job", ["a" * 32, "short"]),
+            ("scope_accounts", []),
+            ("scope_accounts", {"missing": "10"}),
+            ("scope_accounts.demo-job", 10),
+            ("scope_accounts.demo-job", "30"),
+            ("public_write_origin", "http://center"),
+        ):
+            with self.subTest(field=field, value=value):
+                cfg = json.loads(original)
+                parent = cfg
+                *keys, key = field.split(".")
+                for part in keys:
+                    parent = parent[part]
+                parent[key] = value
+                invalid = json.dumps(cfg)
+                config.write_text(invalid, encoding="utf-8")
+                for command in (args, ("add-tenant", "30", "team-c")):
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        run_script(*command)
+                    self.assertIn(field, error.exception.stderr)
+                    self.assertNotIn("Traceback", error.exception.stderr)
+                    self.assertEqual(config.read_text(encoding="utf-8"), invalid)
+                    self.assertEqual(set(state.iterdir()), files)
+
+    def test_auth_script_retry_after_docker_failure(self):
+        run_script, state, config = self.prepare_auth_script()
+        args = ("192.0.2.10", "center:beta")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            run_script(*args, TENANT_IDS="20,10", DOCKER_EXIT="125")
+        self.assertEqual(error.exception.returncode, 125)
+        self.assertIn("TENANT_ID=20", error.exception.stderr)
+        self.assertIn("client-credentials.10.", error.exception.stdout)
+        original = config.read_bytes()
+        output = run_script(*args, TENANT_ID="20")
+        self.assertIn("MSMONITOR_GRAFANA_TENANT=20", output)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(len(list(state.glob("client-credentials.10.*"))), 1)
+        self.assertEqual(len(list(state.glob("client-credentials.20.*"))), 2)
+
+    def test_auth_script_invalid_batch(self):
+        run_script, state, config = self.prepare_auth_script()
+        args = ("192.0.2.10", "center:beta")
+        for ids in ("", "10,10", "10,", "10,01", "10,4294967296"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                run_script(*args, TENANT_IDS=ids)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_script(*args, str(state), TENANT_IDS="10,20")
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_script(*args, TENANT_IDS="10,20", TENANT_ID="10")
+        self.assertFalse(config.exists())
+        self.assertFalse(list(state.glob("client-credentials.*")))
+
+    def test_auth_script_add_tenant(self):
+        run_script, state, config = self.prepare_auth_script()
+        self.assertIn("run -d --name my-center", run_script("192.0.2.10", "center:beta"))
+        original = config.read_bytes()
+        (first,) = state.glob("client-credentials.*")
+        self.assertRegex(first.name, r"^client-credentials\.10\.\d{8}-\d{6}-\d{6}$")
+        self.assertIn("docker restart my-center", run_script("add-tenant", "20", "team-b"))
+        updated = center_config.load_config(config)
+        self.assertEqual(updated["tenants"]["10"], json.loads(original)["tenants"]["10"])
+        self.assertEqual(updated["scope_accounts"]["team-b"], "20")
+        (backup,) = state.glob("center.json.*.bak")
+        self.assertEqual(backup.read_bytes(), original)
+        (second,) = set(state.glob("client-credentials.*")) - {first}
+        for role in ("read", "write", "control"):
+            token = (second / f"{role}.token").read_text(encoding="utf-8").strip()
+            expected = (
+                updated["i8_tokens"]["team-b"] if role == "control" else updated["tenants"]["20"][role + "_token"]
+            )
+            self.assertEqual(token, expected)
+        for tenant, scope in (("20", "team-c"), ("30", "team-b"), ("01", "team-c"), ("30", "bad/scope")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                run_script("add-tenant", tenant, scope)
+        (config.parent / "enrollment").mkdir()
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_script("add-tenant", "30", "team-c")
+        self.assertEqual(center_config.load_config(config), updated)
+        self.assertEqual(set(state.glob("client-credentials.*")), {first, second})
+
     def test_dedicated_routes_and_volume_guard(self):
         self.path.unlink()
         url = "http://center:8080/insert/10/prometheus/api/v1/write"

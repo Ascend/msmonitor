@@ -214,11 +214,17 @@ msmonitor start --output-dir /path/to/output --job-id job-1 \
 
 ### 下发采集配置
 
-```bash
-# 默认采集 Marker、Communication 和 Kernel，每份原始 JSONL 最多 100,000 行，每个训练进程保留 10 份
-msmonitor collect start
+以下两种方式任选其一。
 
-# 自定义采集示例：每份 JSONL 最多 5,000 行，保留 5 份
+**默认采集**。采集 `Marker`、`Communication` 和 `Kernel`，每份原始 JSONL 最多 100,000 行，每个训练进程保留最近 10 份。
+
+```bash
+msmonitor collect start
+```
+
+**自定义采集**。以下示例只指定 `Kernel`，msMonitor 会自动补充 `Marker`。每份原始 JSONL 最多 5,000 行，每个训练进程保留最近 5 份。
+
+```bash
 msmonitor collect start --mspti-activity-kind Kernel \
     --json-rotate-log-lines 5000 --json-rotate-log-files 5
 ```
@@ -227,7 +233,7 @@ msmonitor collect start --mspti-activity-kind Kernel \
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，区分大小写。默认采集 `Marker,Communication,Kernel`；`Marker` 用于识别训练 Step，始终下发，未指定时自动补充。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
+| `--mspti-activity-kind` | 可选 | 默认采集 `Marker`、`Communication` 和 `Kernel`。`Marker` 用于识别训练 Step，始终采集。自定义采集类型时，若未指定 `Marker`，系统会自动补充。多个类型用英文逗号分隔，区分大小写。 |
 | `--json-rotate-log-lines` | 可选 | 每份 JSONL 的最大行数，默认 100,000，取值范围为 100～500,000。 |
 | `--json-rotate-log-files` | 可选 | 每个训练进程默认保留最近 10 份 JSONL（含正在写入的文件），超出后自动删除最早的文件。可设为大于等于 2 的整数，设为 `-1` 则保留全部文件。 |
 
