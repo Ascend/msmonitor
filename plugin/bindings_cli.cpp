@@ -30,7 +30,8 @@ namespace py = pybind11;
 
 namespace
 {
-// Python 侧传 snake_case dict，这里统一取默认值，缺键不影响启动。
+// The Python side passes a snake_case dict; defaults are applied uniformly here, and missing keys do not
+// affect startup.
 std::string DictString(const py::dict& config, const char* key)
 {
     return config.contains(key) && !config[key].is_none() ? config[key].cast<std::string>() : std::string();
@@ -46,34 +47,35 @@ bool DictBool(const py::dict& config, const char* key, bool fallback)
     return config.contains(key) && !config[key].is_none() ? config[key].cast<bool>() : fallback;
 }
 
-// 供 msmonitor CLI 的 collector 进程使用的 IPC 服务端，与 PTA 侧 IpcClient 同协议
+// IPC server used by the collector process of the msmonitor CLI, same protocol as IpcClient on the PTA side
 std::unique_ptr<dynolog_npu::ipc_monitor::NpuIpcServer> g_ipcServer;
 }  // namespace
 
 PYBIND11_MODULE(msmonitor_cli_C, m)
 {
-    // ---- IPC 服务端：msmonitor CLI 的 collector 通过它和 PTA 监控进程交互 ----
+    // ---- IPC server: the msmonitor CLI collector interacts with the PTA monitor process through it ----
     m.def(
         "serve_start",
         [](const std::string& name) -> bool
         {
             try
             {
-                // 先释放旧实例，保证同一 socket 路径同一时刻只由一个实例持有。
+                // Release the old instance first, ensuring only one instance holds the same socket path at a time.
                 g_ipcServer.reset();
                 g_ipcServer = std::make_unique<dynolog_npu::ipc_monitor::NpuIpcServer>(name);
                 return true;
             }
             catch (const std::exception& e)
             {
-                // 具体失败原因（占用、unlink/bind 失败等）只在这里能拿到，必须落日志。
+                // The specific failure reason (in use, unlink/bind failure, etc.) is only available here and
+                // must be logged.
                 LOG(ERROR) << "failed to start ipc server: " << e.what();
                 g_ipcServer.reset();
                 return false;
             }
         },
         py::arg("name") = "dynolog");
-    // 返回 (type, payload, src)；无消息返回 None
+    // Returns (type, payload, src); returns None when there is no message
     m.def("serve_poll",
           []() -> py::object
           {
@@ -97,7 +99,7 @@ PYBIND11_MODULE(msmonitor_cli_C, m)
     m.def("serve_stop", []() -> void { g_ipcServer.reset(); });
     m.def("serve_name", []() -> std::string { return g_ipcServer ? g_ipcServer->Name() : std::string(); });
 
-    // ---- 数据处理：Python 子进程调用，C++ 内按 rank 起线程并调用 Processor ----
+    // ---- Data processing: invoked by the Python subprocess; C++ starts a thread per rank and calls Processor ----
     m.def(
         "process_start",
         [](const py::dict& config) -> bool

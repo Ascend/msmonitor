@@ -8,26 +8,31 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""msmonitor 采集控制进程（collector）。
+"""msmonitor collection control process (collector).
 
-在 ``$HOME/dynolog[_<uid>].sock`` 上应答训练侧 PTA 监控进程：
+Serves the training-side PTA monitor process on ``$HOME/dynolog[_<uid>].sock``:
 
-* 收到 ``ctxt`` / ``req``       → 按 UUID 登记客户端。注册不回包，状态上报只刷新已知客户端
-* 收到 ``req``                → 回内存里的 KEY=VALUE 文本，同一客户端只回一次；
-                                尚未下发配置或不在本次下发范围内时回空串
-* 收到 ``ctrl``               → 由 ``msmonitor collect start/stop`` 直连本 socket 下发，
-                                更新内存配置并回 ack
+* ``ctxt`` / ``req``           -> register the client by UUID. Registration sends no reply;
+                                 status reports only refresh known clients
+* ``req``                      -> reply with the in-memory KEY=VALUE text, once per client;
+                                 reply with an empty string when no config has been delivered
+                                 or the client is not in the current delivery scope
+* ``ctrl``                     -> sent directly to this socket by ``msmonitor collect start/stop``;
+                                 updates the in-memory config and replies with an ack
 
-按 PID 和进程启动时间识别客户端。无法确认进程身份时，按最近消息时间和
-``KNOWN_CLIENT_TTL_S`` 判断是否过期。
+Clients are identified by PID and process start time. When the process identity cannot be
+confirmed, expiry is determined by the last message time and ``KNOWN_CLIENT_TTL_S``.
 
-配置只存在于本进程内存。训练前或训练过程中均可下发配置，客户端在下一次轮询时获取。
-训练前下发时，首个客户端在发送成功前退出不影响后续客户端。
-本轮仍有活跃客户端时允许迟到的客户端加入。全部退出后，新一轮训练需重新下发。
+The configuration lives only in this process's memory. It can be delivered before or during
+training, and clients pick it up on their next poll. When delivered before training, the
+first client exiting before a successful send does not affect later clients. Late clients
+may join while there are still active clients in the current round. After all clients exit,
+a new training round needs a new config delivery.
 
-``stop`` 只切配置、不杀进程：PTA 只有收到 ``NPU_MONITOR_STOP=true`` 才会停
-MSPTI 采集，所以本进程收到 ``enabled=false`` 后继续常驻应答，保证任意轮询
-间隔的 rank 都能拿到停止配置。回收进程只能由 ``msmonitor stop`` 触发。
+``stop`` only switches the config and does not kill the process: PTA stops MSPTI collection
+only after receiving ``NPU_MONITOR_STOP=true``, so this process keeps replying after it
+receives ``enabled=false`` and every rank gets the stop config regardless of its poll
+interval. Only ``msmonitor stop`` reclaims the process.
 """
 
 from __future__ import annotations
@@ -52,14 +57,16 @@ from .config import (
 from .render import harden_output
 
 STATE_DIR = Path(os.path.expanduser(DEFAULT_STATE_DIR))
-# 空队列时的等待间隔。消息本身由训练进程按需请求，50ms 延迟无感，
-# 相比 1ms 忙轮询把空闲系统调用降到 1/50。
+# Wait interval when the queue is empty. Messages are requested on demand by training
+# processes, so a 50 ms delay is unnoticeable; compared with 1 ms busy polling, idle
+# syscalls drop to 1/50.
 POLL_INTERVAL_S = 0.05
-# 客户端存活判定的兜底时长：pid 不可判定（解析不出 pid、非 Linux）时，超过该
-# 时长没有消息即视为已退出，不再计入 collect start 快照。
-# 活客户端最大消息间隔约 50s（torch_npu dynamic profiling 的监控进程独立于
-# 训练 step 轮询，间隔钳位在 [1, 50]s，dynamic_profile.py _max_poll_interval=50），
-# 300s 留 6 倍余量。
+# Fallback lifetime for client liveness: when the pid cannot be determined (pid not
+# parseable, non-Linux), a client with no message for longer than this is treated as
+# exited and excluded from the collect start snapshot.
+# The maximum message interval of a live client is about 50s (the torch_npu dynamic
+# profiling monitor process polls independently of training steps, with the interval
+# clamped to [1, 50]s, dynamic_profile.py _max_poll_interval=50); 300s leaves 6x margin.
 KNOWN_CLIENT_TTL_S = 300
 
 
@@ -68,18 +75,19 @@ MSG_REQ = "req"
 MSG_CTXT = "ctxt"
 MSG_MONITOR_STATUS = "npuMonitorStatus"
 
-# payload 是 C++ 结构体原样透传，各消息里发送者 pid 的固定偏移：
+# The payload is a C++ struct passed through verbatim; the fixed offset of the sender pid
+# in each message is:
 #   ctxt -> NpuContext{int32 npu, pid_t pid, int64 jobId}
-#   req  -> NpuRequest{int32 type, int32 pidSize, int64 jobId, int32 pids[]}，
-#           pids[0] 是发送者自身（GetPids 从当前进程开始）
-#   其他 -> NpuStatus{... int32 pid ...}
+#   req  -> NpuRequest{int32 type, int32 pidSize, int64 jobId, int32 pids[]},
+#           pids[0] is the sender itself (GetPids starts from the current process)
+#   other -> NpuStatus{... int32 pid ...}
 _PID_OFFSET_CTXT = 4
 _PID_OFFSET_DEFAULT = 16
 _EXITED = -1
 
 
 def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
-    """从 payload 里取出客户端 pid；解析不了返回 None（退回 TTL 判定）。"""
+    """Extract the client pid from the payload; return None if it cannot be parsed (falls back to TTL)."""
     offset = _PID_OFFSET_CTXT if msg_type == MSG_CTXT else _PID_OFFSET_DEFAULT
     if not isinstance(payload, (bytes, bytearray)) or len(payload) < offset + 4:
         return None
@@ -88,11 +96,11 @@ def _parse_client_pid(msg_type: str, payload: bytes) -> Optional[int]:
 
 
 def _pid_start_time(pid: Optional[int]) -> Optional[int]:
-    """返回进程启动时刻。已退出返回 _EXITED，无法判定时返回 None。"""
+    """Return the process start time. Return _EXITED if exited, or None if it cannot be determined."""
     if not pid:
         return None
     try:
-        # comm 可能包含空格和括号。最后一个 ')' 后从字段 3 开始，starttime 是字段 22。
+        # comm may contain spaces and parentheses. After the last ')', fields start at 3; starttime is field 22.
         fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
         return _EXITED if fields[0] == b"Z" else int(fields[19])
     except FileNotFoundError:
@@ -107,7 +115,7 @@ def _pid_alive(pid: Optional[int], started: Optional[int]) -> bool:
 
 
 def _observe_client(state: Dict[str, Optional[object]], src: str, pid: Optional[int]) -> None:
-    """首次获取 PID 时记录进程启动时间，常规轮询只更新时间戳。"""
+    """Record the process start time on first sight of a PID; regular polls only refresh the timestamp."""
     known = state["known"]
     _, prev_pid, started = known.get(src, (None, None, None))
     if pid and not prev_pid:
@@ -115,7 +123,7 @@ def _observe_client(state: Dict[str, Optional[object]], src: str, pid: Optional[
         if started == _EXITED:
             return
     if state.get("enabled") and src not in known:
-        # 训练前启动时，首次成功下发前允许替换已退出的客户端。
+        # When started before training, an exited client may be replaced until the first successful delivery.
         waiting = state["early_start"] and not state["delivered"]
         armed = state["armed"]
         if waiting or not armed.isdisjoint(_active_clients(state)):
@@ -124,7 +132,7 @@ def _observe_client(state: Dict[str, Optional[object]], src: str, pid: Optional[
 
 
 def _active_clients(state: Dict[str, Optional[object]]) -> Set[str]:
-    """剔除已退出、PID 被复用或超过消息时限的客户端。"""
+    """Remove clients that exited, whose PID was reused, or that exceeded the message TTL."""
     known = state.setdefault("known", {})
     deadline = time.monotonic() - KNOWN_CLIENT_TTL_S
     active = {src for src, (seen, pid, started) in known.items() if seen >= deadline and _pid_alive(pid, started)}
@@ -199,7 +207,7 @@ class _Collection:
 
 
 def _ctrl_ack(doc: Dict[str, Optional[object]], state: Dict[str, Optional[object]]) -> str:
-    """启动应答区分等待注册和已有活跃客户端。"""
+    """Start ack distinguishes waiting for registration from having active clients."""
     if "stop_status" in doc or "stop_id" in doc:
         collection = state.get("collection")
         pending = collection.pending(state["delivered"]) if collection else set()
@@ -221,7 +229,7 @@ def _ctrl_ack(doc: Dict[str, Optional[object]], state: Dict[str, Optional[object
 
 
 def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
-    """把 CLI 下发的控制消息应用到内存状态；返回是否已生效。"""
+    """Apply a control message from the CLI to the in-memory state; return whether it took effect."""
     if not isinstance(doc, dict):
         return False
     if "stop_status" in doc:
@@ -266,24 +274,24 @@ def apply_ctrl(state: Dict[str, Optional[object]], doc) -> bool:
         state["armed"] = _active_clients(state)
         state["early_start"] = not state["armed"]
     else:
-        # stop：沿用 start 时下发的 stop_reply，保证 rank 收到的是完整停止配置；
-        # 停止配置对任何客户端都下发，晚到的 rank 也能停。没有 stop_reply 时必须
-        # 无条件置空 reply 并清空 armed，否则残留的 start 配置会在 stop 后被
-        # 再次下发（enabled=False 跳过 armed 判定），等于把采集重新拉起来
+        # stop: keep the stop_reply delivered at start so ranks receive the complete stop config.
+        # The stop config is delivered to every client, including late ranks. Without a stop_reply,
+        # reply must be cleared unconditionally and armed emptied; otherwise the stale start config
+        # would be delivered again after stop (enabled=False skips the armed check), restarting collection.
         state["reply"] = state.get("stop_reply")
         state["armed"] = set()
     state["group_reply"] = ""
     state["group_delivered"] = set()
     state["enabled"] = bool(doc.get("enabled"))
-    # 配置切换后，所有 rank 需要重新取一次
+    # After a config switch, all ranks must fetch it again
     state.setdefault("delivered", set()).clear()
     return True
 
 
 def _pending_reply(state: Dict[str, Optional[object]], src: str) -> Tuple[str, Optional[Set[str]]]:
-    """该客户端本次轮询的应答；文本为空表示不回，集合为 None 表示不标记去重。
+    """The reply for this client's current poll; empty text means no reply, and a None set means no dedup marking.
 
-    采集启用时只投递给本轮训练的客户端。
+    When collection is enabled, only clients in the current training round receive it.
     """
     if state.get("enabled") and src not in state.get("armed", set()):
         return "", None
@@ -302,8 +310,9 @@ def _pending_reply(state: Dict[str, Optional[object]], src: str) -> Tuple[str, O
 def main() -> int:
     import pwd
 
-    # 日志文件编码装不下中文时用转义代替抛异常，避免日志行里的路径让子进程直接退出
-    # 两入口的日志初始化样板有意保持一致，屏蔽 duplicate-code
+    # Use escaping instead of raising when the log file encoding cannot hold Chinese, so paths in
+    # log lines do not make the child process exit. The two entry points intentionally keep the
+    # same logging initialization boilerplate; suppress duplicate-code.
     # pylint: disable=duplicate-code
     harden_output(sys.stdout, sys.stderr)
     logging.basicConfig(
@@ -361,8 +370,9 @@ def main() -> int:
                 ipc.serve_reply(src, MSG_CTRL, ack)
                 if not isinstance(doc, dict) or "stop_status" in doc:
                     continue
-                # 把收到的命令压成一行写入日志，排查"命令有没有到、内容是什么"只看这里；
-                # enabled 转成可读命令名，reply 原样保留并套双引号，便于和前后字段区分
+                # Log the received command on one line so troubleshooting "did the command arrive and
+                # what does it contain" only needs this line; map enabled to a readable command name
+                # and keep reply quoted so it is distinguishable from surrounding fields.
                 command = (
                     "group_request"
                     if "group_request" in doc
@@ -381,7 +391,7 @@ def main() -> int:
             if msg_type == MSG_MONITOR_STATUS and "collection" in state:
                 stopped = set() if state.get("enabled") else state["delivered"]
                 state["collection"].monitor_status(src, pid, payload, stopped)
-            # 只有注册和配置轮询可以加入本轮采集，状态上报只刷新已知客户端。
+            # Only registration and config polls can join this round; status reports only refresh known clients.
             if msg_type not in (MSG_CTXT, MSG_REQ) and src not in state["known"]:
                 continue
             _observe_client(state, src, pid)

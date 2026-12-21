@@ -45,9 +45,9 @@ from .config import (
 )
 from .version import print_version
 
-# 帮助正文的折行宽度：示例命令保持单行，仅描述按此宽度折行
+# Wrap width for help text: example commands stay on one line; only descriptions wrap at this width
 _HELP_WIDTH = 100
-# 默认值只来自 MonitorConfig，避免 help 文案与实现各写一份
+# Defaults come only from MonitorConfig, so help text and implementation do not duplicate them
 _DEFAULTS = MonitorConfig()
 
 
@@ -122,7 +122,7 @@ class UnifiedHelpParser(argparse.ArgumentParser):
         self.output_lines: Sequence[str] = kwargs.pop("output_lines", ())
         self.hint: str = kwargs.pop("hint", "")
         super().__init__(*args, **kwargs)
-        # -h/--help 照常可用，但不在帮助正文里列出
+        # -h/--help still works, but is not listed in the help text
         for action in self._actions:
             if action.dest == "help":
                 action.hidden_in_help = True
@@ -554,7 +554,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         return args.handler(args)
     except ConfigError as exc:
-        # 失败同样输出 LOGO + 表格，只留一行原因
+        # On failure, also print the LOGO + table, leaving a single-line reason
         render.print_result([("Error", str(exc))], level="error", stream=sys.stderr)
         return EXIT_CONFIG
     except KeyboardInterrupt:

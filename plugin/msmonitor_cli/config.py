@@ -10,8 +10,9 @@
 
 """Configuration model and shared runtime paths for the msmonitor CLI.
 
-配置来自命令行参数和可选的共享接入目录。状态目录下的运行时
-文件名常量与路径工具也放在这里，供 CLI 与 collector/processor 子进程共用。
+Configuration comes from command-line arguments and the optional shared enrollment
+directory. Runtime file name constants and path helpers for the state directory also live
+here, shared by the CLI and the collector/processor child processes.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Sequence
 from urllib.parse import quote, urlsplit
 
-# 采集数据只导出 Jsonl，仅支持这些类型。
+# Collected data is exported only as Jsonl; only these types are supported.
 JSONL_EXPORTABLE_KINDS = (
     "Marker",
     "Kernel",
@@ -39,17 +40,17 @@ JSONL_EXPORTABLE_KINDS = (
     "NodeAPI",
     "RuntimeAPI",
 )
-# Trace 本地导出，Metric 可选远程上报或本地导出。
+# Trace is exported locally; Metric can be reported remotely or exported locally.
 MONITOR_TARGETS = ("trace", "metric")
 ROTATE_LINES_MIN = 100
 ROTATE_LINES_MAX = 500000
 ROTATE_FILES_MIN = 2
 JSONL_ROTATE_LOG_LINES_DEFAULT = 100000
 JSONL_ROTATE_LOG_FILES_DEFAULT = 10
-# 与 dyno npu-monitor 的 validate_string_max_len 保持一致
+# Keep consistent with validate_string_max_len in dyno npu-monitor
 STRING_MAX_LEN = 1024
 
-# 状态目录及其运行时文件，CLI 与 collector/processor 共用同一份定义
+# State directory and its runtime files, shared by the CLI and collector/processor
 DEFAULT_STATE_DIR = "~/.msmonitor"
 READY_FILE = ".ready"
 SOCKET_FILE = ".socket"
@@ -84,7 +85,7 @@ def install_stop_signals() -> threading.Event:
     """Set up SIGTERM/SIGINT handlers and return the event they set."""
     stop = threading.Event()
 
-    def _on_signal(signum, frame):  # noqa: ARG001 - signal 签名固定
+    def _on_signal(signum, frame):  # noqa: ARG001 - signal signature is fixed
         stop.set()
 
     signal.signal(signal.SIGTERM, _on_signal)
@@ -105,7 +106,7 @@ def split_csv(value: Any) -> List[str]:
 
 
 def normalize_monitor_target(value: Any) -> List[str]:
-    """把 trace/metric 归一化成小写并去重，拒绝未知去向。"""
+    """Normalize trace/metric to lowercase and deduplicate; reject unknown targets."""
     targets = []
     for item in split_csv(value):
         target = item.lower()
@@ -128,8 +129,8 @@ class MonitorConfig:
     output_dir: str = ""
 
     activity_kind: List[str] = field(default_factory=lambda: ["Marker", "Communication", "Kernel"])
-    # 上报周期固定 60 秒，与 dyno 的默认值一致；CLI 不再提供 --report-interval-s，
-    # 训练侧把它当必填键接收，固定值由 build_reply 下发。
+    # Report interval is fixed at 60 seconds, matching the dyno default; the CLI no longer
+    # exposes --report-interval-s, and the training side requires this key, so build_reply sends the fixed value.
     report_interval_s: int = 60
     duration_s: float = 0.0
     json_rotate_log_lines: int = JSONL_ROTATE_LOG_LINES_DEFAULT
@@ -141,7 +142,7 @@ class MonitorConfig:
     metric_step_per_file: int = 10
     compress: str = "on"
 
-    # 默认同时输出 trace 与 metric；只写其中一个表示只输出该项。
+    # By default both trace and metric are output; specifying only one outputs only that target.
     monitor_target: List[str] = field(default_factory=lambda: ["trace", "metric"])
     remote_write_url: str = ""
     token_file: str = ""
@@ -211,7 +212,7 @@ def resolve(cli_values: Dict[str, Any]) -> MonitorConfig:
 
 
 def validate_output(cfg: MonitorConfig) -> None:
-    """校验采集和导出目录，确保子进程使用绝对路径。"""
+    """Validate collection and export directories to ensure child processes use absolute paths."""
     if not cfg.output_dir:
         raise ConfigError("missing required argument: --output-dir")
 
@@ -220,7 +221,7 @@ def validate_output(cfg: MonitorConfig) -> None:
     if state_path in (output_path, output_path / cfg.job_dir.name):
         raise ConfigError("output directory must not be the msmonitor state directory")
 
-    # reply 是逐行 KEY=VALUE，值里出现 '=' 或换行会把整条配置解析坏
+    # reply is line-by-line KEY=VALUE; a '=' or newline in a value would break parsing of the whole config
     if any(ch in str(output_path) for ch in "=\n\r"):
         raise ConfigError("--output-dir must not contain '=' or line breaks")
     cfg.output_dir = str(output_path)
@@ -236,7 +237,9 @@ def validate_output(cfg: MonitorConfig) -> None:
 
 
 def _require_readable_file(option: str, value: str) -> None:
-    """校验凭证/证书参数指向可读且非空的文件，避免拉起进程后才在原生侧失败。"""
+    """Validate that credential/certificate options point to readable non-empty files,
+    avoiding native-side failures after startup.
+    """
     path = Path(value).expanduser()
     try:
         if not path.is_file():
@@ -250,7 +253,7 @@ def _require_readable_file(option: str, value: str) -> None:
 
 
 def validate_collector(cfg: MonitorConfig) -> None:
-    """校验 collector 侧参数。"""
+    """Validate collector-side parameters."""
     if cfg.metric_dir and cfg.remote_write_url:
         raise ConfigError("--metric-dir cannot be used with --remote-write-url")
     if not cfg.remote_write_url and (cfg.token_file or cfg.ca_file):
@@ -344,14 +347,14 @@ def apply_shared_enrollment(cfg: MonitorConfig) -> None:
 
 
 def validate_collect(cfg: MonitorConfig) -> None:
-    """校验采集侧参数。"""
+    """Validate collection-side parameters."""
     if not cfg.activity_kind:
         raise ConfigError("--mspti-activity-kind must not be empty")
 
     if not math.isfinite(cfg.duration_s) or cfg.duration_s < 0:
         raise ConfigError("--duration must be finite and non-negative")
 
-    # 采集导出固定为 Jsonl，只支持可导出文本流的类型
+    # Collection export is fixed to Jsonl; only types that can be exported as text streams are supported
     unsupported = [kind for kind in cfg.activity_kind if kind not in JSONL_EXPORTABLE_KINDS]
     if unsupported:
         raise ConfigError("unsupported activity type(s): {}".format(", ".join(unsupported)))

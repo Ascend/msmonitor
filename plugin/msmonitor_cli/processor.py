@@ -8,18 +8,20 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""数据处理子进程入口。
+"""Data processing child process entry point.
 
-``msmonitor start`` 以 ``sys.executable -m msmonitor_cli.processor`` 拉起本进程，
-把作业目录和上报配置转交给编译进 ``msmonitor_cli_C`` 扩展的数据处理组件；
-``msmonitor stop`` 通过 SIGTERM 通知本进程调用 ``process_stop`` 排空退出。
+``msmonitor start`` launches this process with ``sys.executable -m msmonitor_cli.processor``,
+passing the job directory and reporting config to the data processing component compiled into
+the ``msmonitor_cli_C`` extension; ``msmonitor stop`` sends SIGTERM to tell this process to call
+``process_stop`` and drain before exiting.
 
-扩展侧约定（非阻塞）：
+Extension-side contract (non-blocking):
 
-* ``process_start(config: dict)``  按 rank 起处理线程后立即返回；
-* ``process_stop()``               置停止位并等待各 rank 线程退出。
+* ``process_start(config: dict)``  start one processing thread per rank and return immediately;
+* ``process_stop()``               set the stop flag and wait for all rank threads to exit.
 
-input_dir 为作业的原始 JSONL 目录，trace_dir 和 metric_dir 为各自启用的本地输出目录。
+input_dir is the job's original JSONL directory; trace_dir and metric_dir are the local output
+directories enabled for each target.
 """
 
 from __future__ import annotations
@@ -94,8 +96,9 @@ def _configure_output(config):
 
 
 def main(argv: list[str] | None = None) -> int:
-    # 日志文件编码装不下中文时用转义代替抛异常，避免启动信息里的作业名让子进程直接退出
-    # 两入口的日志初始化样板有意保持一致，屏蔽 duplicate-code
+    # Use escaping instead of raising when the log file encoding cannot hold Chinese, so the job
+    # name in startup messages does not make the child process exit. The two entry points
+    # intentionally keep the same logging initialization boilerplate; suppress duplicate-code.
     # pylint: disable=duplicate-code
     harden_output(sys.stdout, sys.stderr)
     logging.basicConfig(
@@ -124,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         if not start(config):
             logging.error("failed to start data processing component: already running")
             return 1
-    except Exception as exc:  # 参数不兼容或组件内部失败时给出明确日志
+    except Exception as exc:  # Log a clear error for incompatible arguments or internal component failure
         logging.error("process_start failed: %s", exc)
         return 1
 
@@ -145,8 +148,9 @@ def _publish_flush_result(folders, result):
 
 
 def _serve(ipc, config, stop_signal):
-    # 把 start 传入的进程级参数一次性打进日志：排查"当时用的是哪套配置"只看这一行；
-    # remote_write_url 可能带查询串，只记录是否配置。
+    # Log the process-level parameters passed by start in one line: troubleshooting "which config
+    # was in use at the time" only needs this line; remote_write_url may contain a query string,
+    # so only record whether it is configured.
     logging.info(
         "=== msmonitor processor start pid=%s input_dir=%s job_id=%s "
         "trace_steps_per_file=%s trace_keep_files=%s monitor_target=%s remote_write=%s ===",
@@ -185,7 +189,7 @@ def _serve(ipc, config, stop_signal):
             path = _socket_path(control)
             ok, reason = _send_ctrl(path, {"group_request": True}) if path else (False, "collector unavailable")
             logging.info("group request: %s", "sent" if ok else reason)
-        # 信号处理在主线程执行，用短 sleep 保证及时响应 SIGTERM
+        # Signal handling runs on the main thread; use a short sleep to respond to SIGTERM promptly
         time.sleep(POLL_INTERVAL_S)
 
 
