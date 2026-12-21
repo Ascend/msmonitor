@@ -13,12 +13,20 @@
 
 #include <glog/logging.h>
 
+#include <cstring>
+
 #include "utils.h"
 
 namespace dynolog_npu
 {
 namespace ipc_monitor
 {
+namespace
+{
+// Bound on registration replies consumed by one poll.
+constexpr int kMaxContextRepliesPerPoll = 8;
+}  // namespace
+
 std::string IpcClient::GetDynoIpcName(const std::string &suffix)
 {
     auto hostUid = GetHostUid();
@@ -26,7 +34,12 @@ std::string IpcClient::GetDynoIpcName(const std::string &suffix)
     return ipcName;
 }
 
-IpcClient::IpcClient() { ipcName_ = GetDynoIpcName(); }
+IpcClient::IpcClient()
+{
+    // GetDynoIpcName() logs, so initialize glog before constructing the name.
+    InitMsMonitorLog();
+    ipcName_ = GetDynoIpcName();
+}
 
 bool IpcClient::Init()
 {
@@ -112,13 +125,57 @@ std::string IpcClient::IpcClientNpuConfig()
     free(req);
     req = nullptr;
     message = PollRecvMessage(MAX_IPC_RETRIES, MAX_SLEEP_US);
-    if (!message)
+    // Consume registration replies so they are not returned as config.
+    for (int i = 0; message && i < kMaxContextRepliesPerPoll && IsContextReply(*message); ++i)
+    {
+        HandleContextReply(*message);
+        message = PollRecvMessage(MAX_IPC_RETRIES, MAX_SLEEP_US);
+    }
+    if (!message || IsContextReply(*message))
     {
         LOG(WARNING) << "Failed to receive on-demand config";
         return "";
     }
+    if (message->metadata.size == 0)
+    {
+        return "";
+    }
+    if (registrationRejected_)
+    {
+        // Non-empty payload: dynolog no longer treats us as rejected.
+        LOG(WARNING) << "Received on-demand config while local registration is marked rejected; accepting it";
+    }
     std::string res = std::string(ReinterpretConvert<char *>(message->buf.get()), message->metadata.size);
     return res;
+}
+
+bool IpcClient::IsContextReply(const Message &message)
+{
+    return std::strncmp(message.metadata.type, MSG_TYPE_CONTEXT.c_str(), sizeof(message.metadata.type)) == 0;
+}
+
+bool IpcClient::HandleContextReply(const Message &message)
+{
+    int32_t registered = 0;
+    if (!message.buf || message.metadata.size != sizeof(registered))
+    {
+        LOG(ERROR) << "Malformed libkineto context reply from dynolog, size=" << message.metadata.size;
+        return false;
+    }
+    if (memcpy_s(&registered, sizeof(registered), message.buf.get(), sizeof(registered)) != EOK)
+    {
+        LOG(ERROR) << "Failed to read libkineto context reply from dynolog";
+        return false;
+    }
+    if (registered < 0)
+    {
+        registrationRejected_ = true;
+        LOG(ERROR) << "Dynolog rejected libkineto context registration: the register quota is full";
+        return false;
+    }
+    registrationRejected_ = false;
+    LOG(INFO) << "Registered libkineto context with dynolog, " << registered << " process(es) on this device";
+    return true;
 }
 
 std::unique_ptr<Message> IpcClient::ReceiveMessage()

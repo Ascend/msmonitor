@@ -222,7 +222,8 @@ bool DBProcessManager::SaveConstantData()
     flag = InsertDataToDB(API_LEVEL_MAP, TABLE_API_TYPE, msMonitorDB_) && flag;
     flag = InsertDataToDB(META_DATA, TABLE_META_DATA, msMonitorDB_) && flag;
 
-    std::vector<std::tuple<std::string, std::string>> hostInfoData{{GetHostUid(), GetHostName()}};
+    // Keep HOST_INFO on the legacy MAC id for comparability with history.
+    std::vector<std::tuple<std::string, std::string>> hostInfoData{{GetMacHostUid(), GetHostName()}};
     flag = InsertDataToDB(hostInfoData, TABLE_HOST_INFO, msMonitorDB_) && flag;
 
     std::vector<std::tuple<uint64_t, uint64_t>> sessionTimeInfoData{{sessionStartTime_, getCurrentTimestamp64()}};

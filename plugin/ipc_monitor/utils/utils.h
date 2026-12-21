@@ -120,7 +120,10 @@ inline std::string SafeCstrToString(const char* cstr) { return cstr != nullptr ?
 int GetRankId();
 uint64_t CalcHashId(const std::string& data);
 std::string GetHostName();
+// IPC socket identity: machine-id, falling back to GetMacHostUid().
 std::string GetHostUid();
+// Legacy MAC id for HOST_INFO; not for socket names.
+std::string GetMacHostUid();
 bool CreateMsmonitorLogPath(std::string& path);
 std::string GetCurrentUserHomePath();
 void InitMsMonitorLog();

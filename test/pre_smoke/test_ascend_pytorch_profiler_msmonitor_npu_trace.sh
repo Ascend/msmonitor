@@ -39,9 +39,9 @@ main(){
     # 2. 拉起训练
     cd ${cur_dir}/src/
     rm -rf /dev/shm/DynamicProfileNpuShm*
-    python ${cur_dir}/src/dynamic_model_train.py > ${testcase_result_dir}/plog.txt 2>&1 &
+    setsid torchrun --nproc_per_node=2 --master_port=55234 ${cur_dir}/src/dynamic_model_train.py > ${testcase_result_dir}/plog.txt 2>&1 &
     train_pid=$!
-    sleep 15
+    sleep 20
     # 3. 发送dyno消息
     cd ${cur_dir}/../../third_party/dynolog/build/bin/
     if [ ! -f ./dyno ]; then
@@ -56,16 +56,18 @@ main(){
     cd ${cur_dir}/src/
     timeout 600 tail -f ${testcase_result_dir}/plog.txt | while read line; do
         if [[ "$line" == *"model train over..."* ]]; then
-            (kill -9 "$train_pid" 2>&1) >> "${testcase_result_dir}/plog.txt" 2>&1
+            (kill -9 -"$train_pid" 2>&1) >> "${testcase_result_dir}/plog.txt" 2>&1
             (kill -9 "$dynolog_pid" 2>&1) >> "${testcase_result_dir}/plog.txt" 2>&1
             break
         fi
     done
+    cat ${testcase_result_dir}/plog.txt
+    cat ${testcase_result_dir}/dynolog.txt
     # 检查timeout的退出状态
     timeout_exit_code=$?
     if [ $timeout_exit_code -eq 124 ]; then
         echo "${file_name} fail ${duration_time}"
-        (kill -9 "$train_pid" 2>&1) >> "${testcase_result_dir}/plog.txt" 2>&1
+        (kill -9 -"$train_pid" 2>&1) >> "${testcase_result_dir}/plog.txt" 2>&1
         (kill -9 "$dynolog_pid" 2>&1) >> "${testcase_result_dir}/plog.txt" 2>&1
         exit 1
     fi

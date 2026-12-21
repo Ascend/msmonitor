@@ -115,11 +115,25 @@ ErrCode DynoLogNpuMonitor::DealMonitorReq(MsptiMonitorCfg& cmd)
 std::string DynoLogNpuMonitor::Poll()
 {
     std::string res = ipcClient_.IpcClientNpuConfig();
-    if (res.size() == 4)  // res为4，表示dynolog注册进程成功
+    if (IsRegistrationRejected())
     {
-        LOG(INFO) << "Regist to dynolog daemon successfully";
-        return "";
+        if (!rejectionReported_)
+        {
+            LOG(WARNING) << "dynolog rejected libkineto context registration: register quota full";
+            rejectionReported_ = true;
+        }
+        if (res.empty())
+        {
+            return "";
+        }
+        // dynolog sent a real config, so apply it instead of dropping it.
+        LOG(WARNING) << "Applying on-demand config despite stale rejected registration state";
     }
+    else
+    {
+        rejectionReported_ = false;
+    }
+    // Registration replies are already consumed by IpcClient.
     if (res.empty())
     {
         return "";

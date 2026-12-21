@@ -77,8 +77,7 @@ TEST(CheckJsonDepthTest, RejectsDuplicateKeyWithDifferentValueTypes)
 
 TEST(CheckJsonDepthTest, RejectsDuplicateKeyWrittenWithEscape)
 {
-    // Both keys decode to "a", so they are duplicates even though the raw
-    // message spells them differently.
+    // Both keys decode to "a", so they are duplicates.
     EXPECT_FALSE(CheckJsonDepth(R"({"a":1,"\u0061":2})"));
 }
 
@@ -175,8 +174,7 @@ TEST_F(PathUtilsTest, IsFileDistinguishesFilesAndDirectories)
     EXPECT_FALSE(PathUtils::IsFile((dir_ / "missing").string()));
     EXPECT_FALSE(PathUtils::IsFile(""));
 
-    // A Unix domain socket is not a regular file. This guards against the
-    // regression where `st_mode & S_IFREG` also matched S_IFSOCK.
+    // Sockets are not regular files (S_IFREG must not match S_IFSOCK).
     const std::string socket_path = (dir_ / "sock").string();
     struct sockaddr_un addr
     {
@@ -293,6 +291,25 @@ TEST(DynologSystemUtilsTest, GetHostUidReturnsStableDecimalString)
     }
     EXPECT_TRUE(std::all_of(uid.begin(), uid.end(), [](unsigned char c) { return std::isdigit(c) != 0; }));
     EXPECT_LE(uid.size(), 20U);
+}
+
+TEST(DynologSystemUtilsTest, GetHostUidDerivedFromMachineId)
+{
+    std::ifstream file("/etc/machine-id");
+    if (!file)
+    {
+        return;  // No machine-id: MAC fallback.
+    }
+    std::string machine_id;
+    std::getline(file, machine_id);
+    const size_t begin = machine_id.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos || machine_id.find_first_not_of('0') == std::string::npos)
+    {
+        return;  // Empty or placeholder: MAC fallback.
+    }
+    const size_t end = machine_id.find_last_not_of(" \t\r\n");
+    machine_id = machine_id.substr(begin, end - begin + 1);
+    EXPECT_EQ(GetHostUid(), std::to_string(CalcHashId("machine-id:" + machine_id)));
 }
 
 }  // namespace
