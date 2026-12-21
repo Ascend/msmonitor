@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -129,8 +130,8 @@ class LocalOutputTest(unittest.TestCase):
         self.assertEqual((step / f"msmonitor_trace_42_{NEXT_STAMP}_0.json").read_bytes(), b"new")
         self.assertEqual(len(list(step.iterdir())), 4)
 
-    def test_publication_retries_if_trace_prunes_the_shared_step_before_staging(self):
-        create = tempfile.NamedTemporaryFile
+    def test_publication_retries_if_trace_prunes_the_shared_step_before_open(self):
+        create = open
         for metric in (False, True):
             root = self.root / str(metric)
             writers = self.outputs(root, root, keep=1)
@@ -139,13 +140,13 @@ class LocalOutputTest(unittest.TestCase):
             writers.trace_write(0, 1, 1, lambda write: write(b"first"))
             shared = root / "step_1"
 
-            def prune_before_open(shared=shared, writers=writers, **kwargs):
-                if kwargs["dir"] == shared and any(shared.glob("msmonitor_trace_*")):
+            def prune_before_open(path, mode, shared=shared, writers=writers, **kwargs):
+                if path.parent == shared and any(shared.glob("msmonitor_trace_*")):
                     writers.trace_write(0, 2, 2, lambda write: write(b"second"))
                     self.assertFalse(shared.exists())
-                return create(**kwargs)
+                return create(path, mode, **kwargs)
 
-            with mock.patch.object(tempfile, "NamedTemporaryFile", prune_before_open):
+            with mock.patch("builtins.open", prune_before_open):
                 if metric:
                     writers.metric_write(0, 1, 1, b"1\n")
                 else:
@@ -177,38 +178,84 @@ class LocalOutputTest(unittest.TestCase):
             writers.trace_write(0, 1, 1, lambda write: write(b"1"))
         self.assertEqual(list(target.iterdir()), [])
 
-    def test_metric_performs_one_write_before_publication(self):
-        writers = self.outputs(metrics=self.root)
-        writers.prepare(0, 42)
-        path = self.root / f"step_1_2/msmonitor_metric_42_{STAMP}_0.jsonl"
-        with (
-            tempfile.NamedTemporaryFile(dir=self.root, delete=False) as staging,
-            mock.patch.object(tempfile, "NamedTemporaryFile", return_value=staging),
-        ):
-            write = staging.write
+    def test_each_window_writes_once_to_its_final_path(self):
+        create = open
+        opened = []
 
-            def inspect(batch):
-                self.assertFalse(path.exists())
-                return write(batch)
+        @contextmanager
+        def observe(path, mode, **kwargs):
+            self.assertEqual(mode, "xb")
+            with create(path, mode, **kwargs) as stream:
+                stream.write = mock.Mock(wraps=stream.write)
+                opened.append(stream)
+                yield stream
 
-            staging.write = mock.Mock(side_effect=inspect)
-            writers.metric_write(0, 1, 2, b"1\n2\n")
-        staging.write.assert_called_once_with(b"1\n2\n")
-        self.assertEqual(path.read_bytes(), b"1\n2\n")
+        for compress in (False, True):
+            directory = self.root / str(compress)
+            writers = self.outputs(directory, directory, compress=compress)
+            writers.prepare(0, 42)
+            step = directory / "step_1_2"
+            metric = step / f"msmonitor_metric_42_{STAMP}_0.jsonl"
+            trace = step / f"msmonitor_trace_42_{STAMP}_0.json{'.gz' if compress else ''}"
 
-    def test_short_metric_write_never_publishes_partial_batch(self):
-        writers = self.outputs(metrics=self.root)
-        writers.prepare(0, 42)
-        with (
-            tempfile.NamedTemporaryFile(dir=self.root, delete=False) as staging,
-            mock.patch.object(tempfile, "NamedTemporaryFile", return_value=staging),
-        ):
-            write = staging.write
-            staging.write = lambda data: write(data[:1])
-            with self.assertRaisesRegex(OSError, "short metric write"):
+            def render(write, target=trace):
+                write(b"first")
+                self.assertFalse(target.exists())
+                write(b"last")
+
+            opened.clear()
+            with (
+                mock.patch("builtins.open", observe),
+                mock.patch("os.link", side_effect=AssertionError),
+                mock.patch("os.rename", side_effect=AssertionError),
+                mock.patch("os.replace", side_effect=AssertionError),
+                mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=AssertionError),
+            ):
                 writers.metric_write(0, 1, 2, b"1\n2\n")
-        self.assertFalse(Path(staging.name).exists())
-        self.assertEqual(list(self.root.glob("step_*")), [])
+                writers.trace_write(0, 1, 2, render)
+            self.assertEqual([Path(stream.name) for stream in opened], [metric, trace])
+            for stream in opened:
+                stream.write.assert_called_once()
+                self.assertTrue(stream.closed)
+            self.assertEqual(metric.read_bytes(), b"1\n2\n")
+            self.assertEqual(gzip.decompress(trace.read_bytes()) if compress else trace.read_bytes(), b"firstlast")
+
+    def test_short_write_removes_only_the_failed_file(self):
+        writers = self.outputs(self.root, self.root)
+        writers.prepare(0, 42)
+        writers.metric_write(0, 1, 2, b"1\n2\n")
+        create = open
+
+        @contextmanager
+        def short_write(*args, **kwargs):
+            with create(*args, **kwargs) as stream:
+                write = stream.write
+                stream.write = lambda data: write(data[:1])
+                yield stream
+
+        with mock.patch("builtins.open", short_write):
+            with self.assertRaisesRegex(OSError, "short write"):
+                writers.metric_write(0, 3, 4, b"3\n4\n")
+            with self.assertRaisesRegex(OSError, "short write"):
+                writers.trace_write(0, 1, 2, lambda write: write(b"trace"))
+        self.assertFalse((self.root / "step_3_4").exists())
+        (metric,) = (self.root / "step_1_2").iterdir()
+        self.assertEqual(metric.read_bytes(), b"1\n2\n")
+
+    def test_close_error_removes_file_and_propagates(self):
+        writers = self.outputs(metrics=self.root)
+        writers.prepare(0, 42)
+        create = open
+
+        @contextmanager
+        def fail_close(*args, **kwargs):
+            with create(*args, **kwargs) as stream:
+                yield stream
+            raise OSError("close failed")
+
+        with mock.patch("builtins.open", fail_close), self.assertRaisesRegex(OSError, "close failed"):
+            writers.metric_write(0, 1, 2, b"1\n2\n")
+        self.assertFalse((self.root / "step_1_2").exists())
 
     def test_pid_change_uses_source_pid_in_both_roots(self):
         metric, trace = self.root / "metrics", self.root / "traces"
@@ -339,8 +386,8 @@ class LocalOutputTest(unittest.TestCase):
             self.assertFalse(directory.exists())
             writers.trace_write(0, 1, 10, lambda write: write(b"original"))
             with (
-                mock.patch("msmonitor_cli.output.os.link", side_effect=PermissionError("cannot link")),
-                self.assertRaisesRegex(PermissionError, "cannot link"),
+                mock.patch("builtins.open", side_effect=PermissionError("cannot create")),
+                self.assertRaisesRegex(PermissionError, "cannot create"),
             ):
                 writers.trace_write(0, 1, 10, lambda write: write(b"duplicate"))
             (path,) = directory.iterdir()

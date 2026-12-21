@@ -13,12 +13,12 @@
 from __future__ import annotations
 
 import gzip
+import io
 import logging
 import os
-import tempfile
 import time
 from collections import deque
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -60,22 +60,20 @@ class RankOutputs:
         return True
 
     def metric_write(self, rank: int, first: int, last: int, payload: bytes):
-        def write(staging):
-            if staging.write(payload) != len(payload):
-                raise OSError(f"short metric write: {staging.name}")
-
-        self._metrics[rank].publish(first, last, write)
+        self._metrics[rank].publish(first, last, payload)
 
     def trace_write(self, rank: int, first: int, last: int, render):
-        def write(staging):
+        writer, recent = self._traces[rank]
+        # Finish rendering (including the gzip trailer) before creating the final file.
+        with io.BytesIO() as buffer:
             if self._compress:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=staging, compresslevel=1, mtime=0) as stream:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, compresslevel=1, mtime=0) as stream:
                     render(stream.write)
             else:
-                render(staging.write)
+                render(buffer.write)
+            with buffer.getbuffer() as payload:
+                path = writer.publish(first, last, payload)
 
-        writer, recent = self._traces[rank]
-        path = writer.publish(first, last, write)
         if self._keep:
             recent.append(path)
             while len(recent) > self._keep:
@@ -95,50 +93,43 @@ class _Writer:
         self._suffix = f"_{rank}{suffix}"
         self._last_ms = 0
 
-    def publish(self, first, last, write):
+    def publish(self, first, last, payload):
         directory = self._root / (f"step_{first}" if first == last else f"step_{first}_{last}")
-        staging = _stage(directory)
+        path, output = self._create(directory)
         try:
-            with ExitStack() as cleanup:
-                cleanup.callback(Path(staging.name).unlink, missing_ok=True)
-                with staging:
-                    write(staging)
-                path = self._link(staging.name, directory)
+            with output as stream:
+                if stream.write(payload) != len(payload):
+                    raise OSError(f"short write: {path}")
         except Exception:
+            with suppress(OSError):
+                path.unlink()
             _prune_directory(directory)
             raise
         logging.info("Process output file written, steps: %s-%s, path: %s", first, last, path)
         return path
 
-    def _link(self, staging, directory):
-        # Retry name collisions without re-rendering or overwriting another run's file.
+    def _create(self, directory):
+        retries = 2
         self._last_ms = max(time.time_ns() // 1_000_000, self._last_ms + 1)
         while True:
             seconds, ms = divmod(self._last_ms, 1000)
             stamp = time.strftime("%Y%m%d%H%M%S", time.localtime(seconds))
             path = directory / f"{self._prefix}{stamp}{ms:03d}{self._suffix}"
             try:
-                os.link(staging, path)
-                return path
+                directory.mkdir(mode=0o750, exist_ok=True)
+                if directory.is_symlink():
+                    raise OSError(f"unexpected symbolic link: {directory}")
+                return path, open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
             except FileExistsError:
+                # Retry a collision without overwriting another run's file.
                 if not os.path.lexists(path):
                     raise
                 self._last_ms += 1
-
-
-def _stage(directory: Path):
-    # Retention can remove an empty step between mkdir and creation of the staging file.
-    retries = 2
-    while True:
-        try:
-            directory.mkdir(mode=0o750, exist_ok=True)
-            if directory.is_symlink():
-                raise OSError(f"unexpected symbolic link: {directory}")
-            return tempfile.NamedTemporaryFile(dir=directory, prefix=".msmonitor-", delete=False)
-        except FileNotFoundError:
-            if not retries:
-                raise
-            retries -= 1
+            except FileNotFoundError:
+                # Retention can prune an empty step between mkdir and open.
+                if not retries:
+                    raise
+                retries -= 1
 
 
 def _prune_directory(directory: Path):
