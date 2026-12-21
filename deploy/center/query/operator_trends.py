@@ -12,10 +12,13 @@
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from itertools import groupby
+from operator import itemgetter
 from re import escape
 
-from l2 import ResultCache, add_stat, cache_ttl, numeric_ranks, rank_match, selection_plan
-from prometheus import HOUR, PREFIX, selector
+from .execution import ResultCache, cache_ttl
+from .l2 import add_stat, merge_stats, numeric_ranks, rank_match, selection_plan
+from .prometheus import HOUR, PREFIX, selector
 
 OP_STEP = PREFIX + "operator_step_id"
 OP_TOTAL = PREFIX + "operator_duration_total_seconds"
@@ -32,17 +35,26 @@ def step_id(value):
 
 
 def aligned_operator_durations(rows):
-    steps = {
-        (frozenset(labels.items()), stamp): step
-        for metric, labels, stamp, value in rows
-        if metric == OP_STEP and (step := step_id(float(value))) is not None
-    }
-    for metric, labels, stamp, value in rows:
-        if metric != OP_TOTAL or value < 0 or rank_id(labels) is None:
+    # rows() emits consecutive samples with the same labels. Hash the full
+    # stream identity once per series, retaining the exact timestamp join.
+    steps = defaultdict(dict)
+    for (metric, labels), points in groupby(rows, itemgetter(0, 1)):
+        if metric == OP_STEP:
+            index = steps[frozenset(labels.items())]
+            for _, _, stamp, value in points:
+                step = step_id(float(value))
+                if step is not None:
+                    index[stamp] = step
+    for (metric, labels), points in groupby(rows, itemgetter(0, 1)):
+        if metric != OP_TOTAL or rank_id(labels) is None:
             continue
-        step = steps.get((frozenset(labels.items()), stamp))
-        if step is not None:
-            yield step, labels, stamp, value * 1000
+        identity = frozenset(labels.items())
+        index = steps.get(identity)
+        if index:
+            for _, _, stamp, value in points:
+                step = index.get(stamp)
+                if step is not None and value >= 0:
+                    yield step, labels, stamp, value * 1000, identity
 
 
 def newer(mapping, key, stamp, value):
@@ -70,14 +82,15 @@ def trend_filters(scope, kind, operators):
 
 def operator_batches(ranks, start, end, series_count=1):
     # Keep the cross-window retry index local to a bounded batch of ranks.
-    size = max(1, min(256, 64 * HOUR // ((end - start + 1) * series_count)))
+    size = max(1, min(1024, 64 * HOUR // ((end - start + 1) * series_count)))
     for offset in range(0, len(ranks), size):
         yield ranks[offset : offset + size]
 
 
 class DomainOperatorTrends:
-    def __init__(self, prom):
+    def __init__(self, prom, workers):
         self.prom = prom
+        self.workers = workers
         self.cache = ResultCache(48)
 
     def query(self, scope, start, end, selections, history, kind="", operators=()):
@@ -131,23 +144,23 @@ class DomainOperatorTrends:
 
     def trends(self, scope, start, end, defaults, changes, candidates, view_count, kind, operators):
         filters = trend_filters(scope, kind, operators)
-        result = {}
-        # Size each read for the hourly slice; keep retries across slices in the same rank batch.
         window_end = min(end, start + HOUR - 1)
-        for batch in operator_batches(candidates, start, window_end, len(operators) * view_count):
-            active = {rank: (*defaults, *changes.get(rank, ())) for rank in batch}
-            matchers = {**filters, **rank_match(batch)}
-            windows = self.prom.windows([OP_STEP, OP_TOTAL], matchers, start, end, width=HOUR)
-            for rank_values in self.rank_totals(windows, active):
-                for (step, idx, name), total in rank_values.items():
-                    if step not in result:
-                        result[step] = [{} for _ in range(view_count)]
-                    add_stat(result[step][idx], name, total, 1)
+
+        def batches():
+            for batch in operator_batches(candidates, start, window_end, len(operators) * view_count):
+                active = {rank: (*defaults, *changes.get(rank, ())) for rank in batch}
+                yield {**filters, **rank_match(batch)}, start, end, active
+
+        parts = self.workers.map(trend_partition, batches(), parallel=len(candidates) > 1024)
+        result = defaultdict(dict)
+        for part in parts:
+            merge_stats(result, part)
         rows = []
-        for step, series in sorted(result.items()):
-            for view in series:
-                for stat in view.values():
-                    stat["value"] /= stat["ranks"]
+        for step, stats in sorted(result.items()):
+            series = [{} for _ in range(view_count)]
+            for (idx, name), stat in stats.items():
+                stat["value"] /= stat["ranks"]
+                series[idx][name] = stat
             rows.append({"step": step, "series": series})
         return {"unit": "ms", "rows": rows}
 
@@ -157,9 +170,9 @@ class DomainOperatorTrends:
         # sample. Align the step first, then keep the latest logical stream per view.
         streams = defaultdict(dict)
         for window in windows:
-            for step, labels, stamp, duration in aligned_operator_durations(window):
+            for step, labels, stamp, duration, key in aligned_operator_durations(window):
                 rank = rank_id(labels)
-                identity = rank, labels["operator_type"], frozenset(labels.items())
+                identity = rank, labels["operator_type"], key
                 samples = streams[identity]
                 for idx, _, times in active.get(rank, ()):
                     if times is not None and bisect_right(times, stamp) % 2 == 0:
@@ -170,3 +183,13 @@ class DomainOperatorTrends:
             for (step, idx), (_, duration) in samples.items():
                 totals[rank][step, idx, name] += duration
         return totals.values()
+
+
+def trend_partition(prom, filters, start, end, active):
+    # Keep all windows of a rank together for retries. Return only reduced statistics.
+    windows = prom.windows([OP_STEP, OP_TOTAL], filters, start, end, width=HOUR)
+    result = defaultdict(dict)
+    for rank_values in DomainOperatorTrends.rank_totals(windows, active):
+        for (step, idx, name), total in rank_values.items():
+            add_stat(result[step], (idx, name), total, 1)
+    return result

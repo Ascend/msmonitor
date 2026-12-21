@@ -19,8 +19,7 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
       const [job, window, level = "l1", hold = "0"] = spec.split("/");
       const q = Number(window);
       const item = jobs.find((x) => x.job === job);
-      const end = item.end + (item.period ? 1000 + Number(process.env.PAGE_RUN || 0)
-                                         : 5000 + Math.floor(Math.random() * 500));
+      const end = item.end + (item.period ? 1000 : 5000) + Number(process.env.PAGE_RUN || 0);
       const range = q
         ? "from=" + (item.period ? item.end - q * item.period : end - q * 12292) + "&to=" + end
         : "from=now-" + (window === "5m" ? "5m" : "30m") + "&to=now";
@@ -33,7 +32,7 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
         "&" +
         range +
         (item.period ? "&refresh=off" : "") +
-        (level === "l3" ? "&var-step=59" : "");
+        (level === "l3" ? "&var-step=" + (item.last ?? 59) : "");
       const page = await ctx.newPage();
       await page.addInitScript(() => {
         window.paints = [];
@@ -65,6 +64,8 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
         try {
           const data = await resp.json();
           row.done = Date.now() - start;
+          if (data.total !== undefined) row.total = data.total;
+          if (u.searchParams.has("kind")) row.kind = u.searchParams.get("kind");
           if (data.rows?.length)
             Object.assign(row, {
               n: data.rows.length,
@@ -121,7 +122,7 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
               !has(".msm-muted[role=status]")
             );
           return !!(
-            has(".msm-chart canvas") &&
+            document.querySelectorAll(".msm-chart canvas").length >= 2 &&
             has(".msm-rank-plot") &&
             document.querySelectorAll(".msm-kde").length >= 2
           );

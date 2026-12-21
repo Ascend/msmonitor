@@ -703,5 +703,36 @@ class CenterDeploymentTest(unittest.TestCase):
         self.assertEqual(Path(actual_applies[0][-1]).name, "migration")
 
 
+class QueryRuntimeTest(unittest.TestCase):
+    def test_headless_query_and_legacy_tenant(self):
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center/control"), *sys.path]):
+            import center
+            import query_runtime
+
+        config = {"tenants": {"10": {}, "20": {"read_token": "reader"}}}
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(center.query_enabled())
+            os.environ["MSMONITOR_QUERY"] = "1"
+            self.assertTrue(center.query_enabled())
+            self.assertFalse(center.visualization_enabled())
+            with self.assertRaises(ValueError):
+                query_runtime.query_tenant(config)
+            os.environ["MSMONITOR_QUERY_TENANT"] = "20"
+            tenant = query_runtime.query_tenant(config)
+            proxy = query_runtime.query_proxy(config, "127.0.0.1:8427", tenant)
+            self.assertIn("bind 127.0.0.1:19104", proxy)
+            self.assertIn("/select/20/prometheus", proxy)
+            self.assertIn("Bearer reader", proxy)
+            self.assertNotIn("/insert/", proxy)
+            os.environ["MSMONITOR_GRAFANA_TENANT"] = "10"
+            with self.assertRaises(ValueError):
+                query_runtime.query_tenant(config)
+            del os.environ["MSMONITOR_QUERY_TENANT"]
+            del os.environ["MSMONITOR_QUERY"]
+            os.environ["MSMONITOR_VISUALIZATION"] = "1"
+            self.assertTrue(center.query_enabled())
+            self.assertEqual(query_runtime.query_tenant(config), "10")
+
+
 if __name__ == "__main__":
     unittest.main()

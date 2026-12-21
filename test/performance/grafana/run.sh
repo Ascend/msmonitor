@@ -57,15 +57,17 @@ fi
 if [[ $mode == performance && $pages != 0 ]]; then
     node -e 'const c=require("playwright-core").chromium; c.launch().then(b=>b.close())' || exit 1
 fi
-mount=()
-case $backend in
-    current) mount=(-v "$(realpath ../../../deploy/center/grafana/backend):/opt/msmonitor-visualization/backend:ro") ;;
-    image) ;;
-    *) exit 2 ;;
-esac
+[[ $backend == current || $backend == image ]] || exit 2
 mkdir -p runs
 out=$(mktemp -d "runs/$backend-XXXXXXXX")
 echo "Output $out"
+mount=()
+if [[ $backend == current ]]; then
+    # Older reference images still launch the dashboard backend as a script.
+    printf 'from query.server import main\nif __name__ == "__main__":\n    main()\n' > "$out/server.py"
+    mount=(-v "$(realpath ../../../deploy/center/query):/app/query:ro" -e PYTHONPATH=/app
+           -v "$(realpath "$out/server.py"):/opt/msmonitor-visualization/backend/server.py:ro")
+fi
 host=http://127.0.0.1:$GRAFANA_PORT
 cpus=$(nproc)
 if ((cpus > 12)); then cpus=12; fi
@@ -73,7 +75,10 @@ cid=$(docker run -d --rm --cpus "${BENCH_CPUS:-$cpus}" --memory "${BENCH_MEMORY:
     -e "MSMONITOR_GRAFANA_PUBLIC_ORIGIN=$host" "${mount[@]}" "$image" --remote-write-url http://127.0.0.1:28443)
 trap 'docker stop "$cid" >/dev/null' EXIT
 docker inspect "$cid" --format '{{.Image}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' > "$out/environment.txt"
-docker exec "$cid" sha256sum /opt/msmonitor-visualization/backend/{summary,l2}.py >> "$out/environment.txt"
+docker exec "$cid" sh -ec '
+    cd /app/query 2>/dev/null || cd /opt/msmonitor-visualization/backend
+    sha256sum summary.py l2.py
+' >> "$out/environment.txt"
 docker cp generate.py "$cid:/tmp/generate.py"
 for i in {1..90}; do
     if curl -fs "$host/api/health" > "$out/health.json"; then break; fi

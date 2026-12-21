@@ -30,7 +30,7 @@ def selector(metrics, labels):
         matchers["__name__=~"] = "|".join(metrics)
     parts = []
     for name, value in matchers.items():
-        if not name.endswith(("=~", "!=")):
+        if not name.endswith(("=~", "!=", "!~")):
             name += "="
         parts.append(f"{name}{json.dumps(value, ensure_ascii=False)}")
     return "{" + ",".join(parts) + "}"
@@ -41,14 +41,14 @@ class PrometheusError(Exception):
 
 
 class Prometheus:
-    def __init__(self):
-        self.url = os.environ.get("MSMONITOR_PROMETHEUS_URL", "http://127.0.0.1:19094")
+    def __init__(self, url=None):
+        self.url = url or os.environ.get("MSMONITOR_PROMETHEUS_URL", "http://127.0.0.1:19104")
         self.opener = build_opener(ProxyHandler({}))
 
     def request(self, path, params):
         data = urlencode(params, doseq=True).encode()
         url = self.url.rstrip("/") + "/api/v1/" + path
-        req = Request(url, data=data) if path == "query" else Request(url + "?" + data.decode())
+        req = Request(url, data=data) if path in ("query", "query_range") else Request(url + "?" + data.decode())
         try:
             with self.opener.open(req, timeout=25) as response:
                 return json.load(response)["data"]
@@ -62,10 +62,11 @@ class Prometheus:
             raise PrometheusError("无法连接 Prometheus") from error
 
     def labels(self, metric, name, labels, start, end):
+        metrics = [metric] if isinstance(metric, str) else metric
         return self.request(
             f"label/{quote(name)}/values",
             {
-                "match[]": selector([metric], labels),
+                "match[]": selector(metrics, labels),
                 "start": start / 1000,
                 "end": end / 1000,
             },

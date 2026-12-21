@@ -64,7 +64,7 @@ from pathlib import Path
 target = os.fsencode(sys.argv[1])
 for path in Path("/proc").glob("[0-9]*/cmdline"):
     try:
-        arguments = path.read_bytes().split(b"\\0")[:2]
+        arguments = path.read_bytes().split(b"\\0")[:3]
     except FileNotFoundError:
         continue
     if target in arguments:
@@ -80,7 +80,7 @@ else:
 def verify_visualization_isolation(container, opener, origin, tokens):
     components = (
         ("Grafana", "/usr/share/grafana/bin/grafana", "http://127.0.0.1:3000/api/health"),
-        ("summary service", "/opt/msmonitor-visualization/backend/server.py", "http://127.0.0.1:19103/health"),
+        ("summary service", "query.server", "http://127.0.0.1:19103/health"),
     )
     for name, executable, url in components:
         wait_for_visualization(container, url)
@@ -246,7 +246,7 @@ def exercise(image, root, *, with_visualization=False):
         docker("volume", "rm", volume)
 
 
-def exercise_dedicated(image):
+def exercise_dedicated(image, query_only=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
@@ -257,22 +257,45 @@ def exercise_dedicated(image):
         "-d",
         "-p",
         f"127.0.0.1:{host_port}:8443",
-        "-p",
-        "127.0.0.1::3000",
+        *(("-e", "MSMONITOR_VISUALIZATION=0", "-e", "MSMONITOR_QUERY=1") if query_only else ("-p", "127.0.0.1::3000")),
         image,
         "--remote-write-url",
         origin,
     )
     try:
-        wait_for_visualization(container, "http://127.0.0.1:3000/api/health")
+        ready = "http://127.0.0.1:19103/health" if query_only else "http://127.0.0.1:3000/api/health"
+        wait_for_visualization(container, ready)
         if not any(line.endswith(f"--remote-write-url {origin}") for line in docker("logs", container).splitlines()):
             raise RuntimeError("Center startup did not advertise the expected write URL")
         opener = build_opener(NoRedirect())
         run_id = secrets.token_hex(8)
         verify_control(opener, origin, None, run_id)
         verify_write(opener, origin, 10, None, run_id)
-        for path in ("/select/20/prometheus/api/v1/query?query=vector(1)", "/api/v1/commands"):
+        for path in ("/select/20/prometheus/api/v1/query?query=vector(1)", "/api/v1/commands", "/summary/jobs"):
             request(opener, origin, path, expected=400 if path.startswith("/select/") else 404)
+        if query_only:
+            docker("exec", container, "python", "/app/center.py", "query-healthcheck")
+            docker(
+                "exec",
+                container,
+                "python",
+                "-c",
+                """
+import json
+import time
+from urllib.request import urlopen
+
+from query import QueryService
+
+end = int(time.time() * 1000)
+start = end - 60_000
+with QueryService() as service:
+    with urlopen(f"http://127.0.0.1:19103/summary/jobs?from={start}&to={end}", timeout=5) as response:
+        assert json.load(response) == service.jobs(start, end) == {"jobs": []}
+""",
+            )
+            print("PASS: loopback HTTP and Python queries without Grafana")
+            return
         credentials = b"admin:admin"
         grafana = "http://" + docker("port", container, "3000/tcp")
         route = "/api/datasources/proxy/uid/msmonitor-prometheus/api/v1/query?"
@@ -306,10 +329,11 @@ if __name__ == "__main__":
         "--with-visualization", action="store_true", help="Verify recovery from Grafana process failures"
     )
     parser.add_argument("--dedicated", action="store_true", help="Verify the default standalone HTTP mode")
+    parser.add_argument("--query-only", action="store_true", help="Verify dedicated center queries without Grafana")
     options = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir=Path.home(), prefix=".msmonitor-standalone-") as folder:
-        if options.dedicated:
-            exercise_dedicated(options.image)
+        if options.dedicated or options.query_only:
+            exercise_dedicated(options.image, query_only=options.query_only)
         else:
             exercise(options.image, Path(folder), with_visualization=options.with_visualization)

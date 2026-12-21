@@ -1,0 +1,113 @@
+"""Check L2/L3 on a static, fully reported job inside a disposable Center."""
+
+import argparse
+import json
+import math
+from contextlib import nullcontext
+from time import perf_counter
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, build_opener
+
+LOCAL_HTTP = build_opener(ProxyHandler({}))
+
+
+def http_query(job, start, end, path, options):
+    params = {"job": job, "from": start, "to": end}
+    for key, value in options.items():
+        params[key] = json.dumps(value) if isinstance(value, (list, dict)) else value
+    url = f"http://127.0.0.1:19103/summary/{path}?{urlencode(params)}"
+    with LOCAL_HTTP.open(url, timeout=180) as response:
+        return json.load(response)
+
+
+def equivalent(a, b):
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(equivalent(v, b[k]) for k, v in a.items())
+    if isinstance(a, list):
+        return len(a) == len(b) and all(equivalent(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-9)
+    return a == b
+
+
+def cases(args):
+    operators = {"Kernel": [args.kernel], "Communication": [args.communication]}
+    yield "ranges", {}
+    yield "coverage-duration", {}
+    yield "coverage-ranks", {"step": args.last}
+    yield "operator-rank-options", {"step": args.last}
+    yield "operator-ranks", {"step": args.last, "operators": operators}
+    for kind, names in operators.items():
+        yield "operator-trends", {"operators": names, "kind": kind}
+
+
+def valid(args, path, options, result):
+    if path == "operator-rank-options":
+        types = result["operators"]
+        return args.kernel in types["Kernel"] and args.communication in types["Communication"]
+    if path.endswith("-ranks"):
+        size = 64 if path == "coverage-ranks" else 32
+        return (
+            result["step"] == args.last
+            and result["total"] == args.ranks
+            and result.get("reported", args.ranks) == args.ranks
+            and len(result["rows"]) == min(size, args.ranks)
+        )
+    steps = range(args.last - args.steps + 1, args.last + 1)
+    if [row["step"] for row in result["rows"]] != list(steps):
+        return False
+    for row in result["rows"]:
+        values = row["series"][0]
+        if not values or (path == "operator-trends" and options["operators"][0] not in values):
+            return False
+        if not all(stat["ranks"] == args.ranks for stat in values.values()):
+            return False
+    return True
+
+
+def measure(args, service):
+    window = args.job, args.start, args.end
+    for path, options in cases(args):
+        record = {"path": path, "kind": options.get("kind")}
+        expected = None
+        for mode in ("http", "python") if service else ("http",):
+            times = []
+            for _ in range(2):
+                start = perf_counter()
+                if mode == "http":
+                    result = http_query(*window, path, options)
+                else:
+                    result = getattr(service, path.replace("-", "_"))(*window, **options)
+                times.append(round(perf_counter() - start, 4))
+                if not valid(args, path, options, result) or (
+                    expected is not None and not equivalent(expected, result)
+                ):
+                    raise ValueError(f"Incomplete or inconsistent {mode} result for {path} {options}")
+                expected = result
+            record[mode] = times
+        print(json.dumps(record), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", required=True)
+    for field in ("start", "end", "ranks", "steps", "last"):
+        parser.add_argument("--" + field, required=True, type=int)
+    parser.add_argument("--kernel", required=True)
+    parser.add_argument("--communication", required=True)
+    parser.add_argument("--native", action="store_true", help="also compare with the in-process Python API")
+    args = parser.parse_args()
+    if args.ranks < 1 or args.steps < 1 or args.start > args.end:
+        parser.error("Expected a nonempty job and time range")
+    if args.native:
+        from query import QueryService
+
+        context = QueryService()
+    else:
+        context = nullcontext()
+    with context as service:
+        measure(args, service)
+
+
+if __name__ == "__main__":
+    main()

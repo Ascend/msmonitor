@@ -2,6 +2,8 @@
 
 Grafana 随监控中心部署。首次使用请按[中心安装指南](../../../docs/zh/install_guide/msmonitor_center.md)启动容器。多租户部署需在启动时用 `MSMONITOR_GRAFANA_TENANT` 指定看板要查看的租户 ID。
 
+三个看板的聚合查询由[中心公共查询服务](../query/README.md)提供。分析程序可直接调用 Python 接口，也可通过中心容器内的 HTTP 接口复用看板的聚合缓存和工作进程。
+
 ## 登录和查看训练作业
 
 1. 在中心服务器上打开 [L1 Step 耗时](http://localhost:3000/d/msmonitor-l1)。从个人电脑访问时，先在电脑上运行以下命令并保持终端打开。若中心映射了其他宿主机端口，请替换命令中最右侧的 `3000`。
