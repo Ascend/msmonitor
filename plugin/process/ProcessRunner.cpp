@@ -57,14 +57,17 @@ class DisabledTrace final : public process::TraceExporter
     void WriteStep(process::StepDataPtr) override {}
 };
 
-// 目录遍历明显变慢时放宽扫描间隔，避免持续压满 NFS；本地盘上不会生效。
+// Widen the scan interval when directory traversal slows down noticeably, to avoid saturating NFS;
+// has no effect on local disks.
 constexpr std::chrono::milliseconds MAX_SCAN_INTERVAL{60000};
 
-// 运行中目录消失时保留 worker 的宽限期，覆盖 NFS 卸载/重挂等瞬时抖动。
-// 超过宽限期仍未恢复才按目录为空回收 worker。
+// Grace period for keeping workers when the directory disappears during a run; covers transient glitches
+// such as NFS unmount/remount. Only reclaim workers as if the directory were empty after the grace period
+// expires.
 constexpr std::chrono::seconds MISSING_INPUT_DIR_GRACE{60};
 
-// 每个 rank 一条流水线一个线程：任务长驻且数量固定，进程内不再二次池化。
+// One pipeline and one thread per rank: tasks are long-lived with a fixed count, so there is no
+// second-level pooling within the process.
 class RankWorker
 {
    public:
@@ -224,7 +227,7 @@ class RankWorker
     std::uint64_t requestedFlush_{0};
     bool traceUnavailable_{false};
     std::map<std::string, std::string> knownGroups_;
-    // stage 必须先于 processor_ 声明：Processor 只持有它们的引用。
+    // stage must be declared before processor_: Processor only holds references to them.
     std::unique_ptr<process::StepDataAnalyser> analyser_;
     std::unique_ptr<process::MetricExporter> metricExporter_;
     std::unique_ptr<process::TraceExporter> traceExporter_;
@@ -287,7 +290,7 @@ class RankSupervisor
         {
             return;
         }
-        // 唤醒等待中的扫描线程，避免最长等一个扫描周期才能退出
+        // Wake the waiting scan thread to avoid waiting up to a full scan period to exit
         waitCv_.notify_all();
         if (supervisor_.joinable())
         {
@@ -312,7 +315,8 @@ class RankSupervisor
             }
             catch (const std::exception &e)
             {
-                // 单个 rank 建流水线失败不能把 supervisor 线程带崩（否则 std::terminate）
+                // A single rank failing to build its pipeline must not crash the supervisor thread
+                // (otherwise std::terminate)
                 LOG(ERROR) << "reconcile failed: " << e.what();
             }
             catch (...)
@@ -332,15 +336,17 @@ class RankSupervisor
             }
             VLOG(1) << "scan cost=" << cost.count() << "ms, ranks=" << workers_.size();
 
-            // 扫描耗时增长时按十倍耗时放宽间隔，把遍历占用压在 10% 左右，上限见 MAX_SCAN_INTERVAL。
+            // When scan time grows, widen the interval to 10x the cost, keeping traversal overhead around 10%;
+            // see MAX_SCAN_INTERVAL for the cap.
             interval = std::clamp(std::max(config_.scanInterval, cost * 10), config_.scanInterval, MAX_SCAN_INTERVAL);
             std::unique_lock<std::mutex> lock(waitMutex_);
             waitCv_.wait_for(lock, interval, [this] { return stopped_.load() || flushGeneration_ != scannedFlush_; });
         }
     }
 
-    // 目录可能尚不存在：开跑前只提示一次并继续等待训练侧落盘。
-    // 返回 false 表示本轮遍历不完整，调用方应跳过增删，避免误判 rank 消失。
+    // The directory may not exist yet: warn only once before startup and keep waiting for the training side
+    // to write. Returning false means this scan pass is incomplete; the caller should skip additions/removals
+    // to avoid misjudging a rank as gone.
     bool Scan(std::map<std::int64_t, RankFile> &latestFiles)
     {
         latestFiles.clear();
@@ -348,7 +354,8 @@ class RankSupervisor
         const bool dirExists = std::filesystem::exists(config_.inputDir, ec);
         if (ec)
         {
-            // 权限、NFS 抖动等错误不能当成"目录为空"，否则会回收全部 worker
+            // Errors such as permission issues or NFS glitches must not be treated as "directory empty",
+            // or all workers would be reclaimed
             LOG(WARNING) << "scan failed: " << ec.message();
             return false;
         }
@@ -359,13 +366,15 @@ class RankSupervisor
                 LOG(WARNING) << "input_dir not found: " << config_.inputDir.string();
                 warnedMissingInputDir_ = true;
             }
-            // 开跑前目录还没建好：此时没有 worker 可回收，保持空结果
+            // Before startup the directory is not created yet: there are no workers to reclaim, so keep
+            // an empty result
             if (!inputDirSeen_)
             {
                 return true;
             }
-            // 运行中目录消失多为 NFS 抖动/卸载：宽限期内按"遍历不完整"处理，保留 worker，
-            // 避免恢复后重建流水线从 offset 0 重读历史行造成指标重复。
+            // The directory disappearing during a run is usually an NFS glitch/unmount: within the grace
+            // period treat it as "incomplete traversal" and keep workers, to avoid rebuilding the pipeline
+            // after recovery and re-reading history from offset 0, which would duplicate metrics.
             const auto now = std::chrono::steady_clock::now();
             if (!inputDirMissing_)
             {
@@ -378,7 +387,8 @@ class RankSupervisor
             {
                 return false;
             }
-            // 超过宽限期视为产物目录已被清理：回收一次 worker，回到等待目录出现的状态
+            // Beyond the grace period, treat the artifact directory as cleaned up: reclaim workers once
+            // and return to waiting for the directory to appear
             LOG(WARNING) << "input_dir missing beyond grace period, release workers";
             inputDirMissing_ = false;
             inputDirSeen_ = false;
@@ -392,8 +402,9 @@ class RankSupervisor
         inputDirSeen_ = true;
         warnedMissingInputDir_ = false;
 
-        // 落盘文件平铺在 input_dir 下，不递归。遍历只读目录项并解析文件名，
-        // 不访问元数据；历史文件增多只增加字符串解析开销，不增加系统调用。
+        // Dumped files are flat under input_dir, not recursive. Traversal only reads directory entries and
+        // parses filenames, without accessing metadata; more historical files only add string-parsing
+        // overhead, not system calls.
         std::filesystem::directory_iterator it(config_.inputDir, ec);
         const std::filesystem::directory_iterator end;
         if (ec)
@@ -427,7 +438,7 @@ class RankSupervisor
             return false;
         }
 
-        // 每个 rank 只对胜出的文件做一次类型校验，其余条目不再访问文件系统。
+        // Only the winning file per rank is type-checked once; other entries no longer access the filesystem.
         for (auto it = latestFiles.begin(); it != latestFiles.end();)
         {
             std::error_code fileEc;
@@ -447,7 +458,7 @@ class RankSupervisor
         return true;
     }
 
-    // 新 rank 建 worker，pid 变化重建，文件消失回收。
+    // Create a worker for a new rank, rebuild when pid changes, reclaim when the file disappears.
     void Reconcile()
     {
         // Include ranks whose JSONL was already on disk when collect stop was requested.
@@ -456,7 +467,7 @@ class RankSupervisor
         std::map<std::int64_t, RankFile> latestFiles;
         if (!Scan(latestFiles))
         {
-            // 遍历不完整时保留现有 worker，等下一轮扫描结果
+            // When traversal is incomplete, keep existing workers and wait for the next scan result
             return;
         }
         TrackObservedRanks(latestFiles);
@@ -576,11 +587,12 @@ class RankSupervisor
     std::unique_ptr<ProcessHeartbeat> heartbeat_;
     std::atomic<bool> stopped_{false};
     bool warnedMissingInputDir_{false};
-    // 目录一旦出现过，运行中消失先按抖动处理，宽限期后才回收 worker
+    // Once the directory has appeared, disappearance during a run is treated as a glitch first; workers are
+    // reclaimed only after the grace period
     bool inputDirSeen_{false};
     bool inputDirMissing_{false};
     std::chrono::steady_clock::time_point inputDirMissingSince_{};
-    // 等待扫描间隔用条件变量，Stop 时立即唤醒，不轮询空转
+    // Wait for the scan interval using a condition variable; Stop wakes it immediately, with no busy polling
     std::mutex waitMutex_;
     std::condition_variable waitCv_;
     std::thread supervisor_;

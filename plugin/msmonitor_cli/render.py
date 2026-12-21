@@ -8,10 +8,11 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""终端渲染：msmonitor 大 LOGO、命令结果表格与实时日志行。
+"""Terminal rendering: the msmonitor large LOGO, command result tables and live log lines.
 
-每条命令执行后统一输出「LOGO + 字段表格」：字段两列对齐，长值按显示宽度折行且
-不截断。终端不支持 UTF-8 时退回 ASCII 边框；非交互输出（管道、文件）不加颜色。
+After each command, output is a LOGO plus a field table: two aligned columns, with long values
+wrapped by display width and never truncated. When the terminal does not support UTF-8, fall
+back to ASCII borders; non-interactive output (pipes, files) has no color.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import sys
 import unicodedata
 from typing import Dict, List, Optional, Sequence, TextIO, Tuple
 
-# figlet "big" 字体的 MSMONITOR，每行 66 列
+# MSMONITOR in the figlet "big" font, 66 columns per line
 LOGO_LINES = (
     r"  __  __   ____    __  __   ___   _   _  ___  _____   ___   ____  ",
     r" |  \/  | / ___|  |  \/  | / _ \ | \ | ||_ _||_   _| / _ \ |  _ \ ",
@@ -40,17 +41,17 @@ _YELLOW = "\033[33m"
 _RED = "\033[31m"
 _MAGENTA = "\033[35m"
 
-# 结果等级到状态字段颜色的映射
+# Mapping from result level to status field color
 LEVEL_COLORS = {"ok": _GREEN, "warn": _YELLOW, "error": _RED}
-# 实时日志各来源的固定前缀颜色
+# Fixed prefix colors for each live log source
 SOURCE_COLORS = {"collector": _CYAN, "processor": _MAGENTA}
 
-# 表格总宽上限；终端更宽时也不拉满，避免字段被隔得太远
+# Maximum table width; do not stretch even on wider terminals, to avoid fields being too far apart
 MAX_TABLE_WIDTH = 120
 MIN_VALUE_WIDTH = 24
-# 折行优先在这些字符之后断开（空白、路径分隔符、列表分隔符）
+# Prefer breaking after these characters (whitespace, path separators, list separators)
 _BREAK_AFTER = " /,;"
-# 没有上述断点时退而求其次，避免把一个长文件名从中间劈开
+# Fall back when none of the above exist, to avoid splitting a long file name in the middle
 _BREAK_SOFT = ".-_"
 
 Row = Tuple[str, str]
@@ -78,7 +79,7 @@ def _paint(text: str, color: str, enabled: bool) -> str:
 
 
 def display_width(text: str) -> int:
-    """终端显示宽度：全角字符占 2 列，组合字符不占列。"""
+    """Terminal display width: full-width characters take 2 columns, combining characters take 0."""
     width = 0
     for char in text:
         if unicodedata.combining(char):
@@ -94,7 +95,7 @@ def _char_width(char: str) -> int:
 
 
 def _fit_index(text: str, width: int) -> int:
-    """返回显示宽度不超过 ``width`` 的最大字符下标。"""
+    """Return the largest character index whose display width does not exceed ``width``."""
     used = 0
     for index, char in enumerate(text):
         if used + _char_width(char) > width:
@@ -104,7 +105,9 @@ def _fit_index(text: str, width: int) -> int:
 
 
 def _break_index(text: str, fit: int) -> int:
-    """在 ``fit`` 之前的可选断点里取最后一个：先空白与分隔符，再标点，最后才硬折。"""
+    """Take the last optional break before ``fit``: whitespace and separators first,
+    then punctuation, then hard break.
+    """
     for chars, floor in ((_BREAK_AFTER, fit // 4), (_BREAK_SOFT, fit // 2)):
         for index in range(fit, floor, -1):
             if text[index - 1] in chars:
@@ -118,7 +121,7 @@ def _wrap_line(text: str, width: int) -> List[str]:
     lines: List[str] = []
     rest = text
     while display_width(rest) > width:
-        # 至少前进一个字符，保证任何宽度下都能收敛
+        # Advance at least one character so any width converges
         fit = max(1, _fit_index(rest, width))
         cut = _break_index(rest, fit)
         lines.append(rest[:cut].rstrip())
@@ -129,7 +132,7 @@ def _wrap_line(text: str, width: int) -> List[str]:
 
 
 def wrap_value(text: str, width: int) -> List[str]:
-    """按显示宽度折行，保留原始换行；任何内容都不会被截断。"""
+    """Wrap by display width, preserving original newlines; no content is ever truncated."""
     lines: List[str] = []
     for paragraph in str(text).split("\n"):
         lines.extend(_wrap_line(paragraph, width))
@@ -152,9 +155,10 @@ def format_table(
     unicode: bool = True,
     total_width: Optional[int] = None,
 ) -> str:
-    """渲染两列表格：左列为字段名，右列为取值；没有表头行。
+    """Render a two-column table: field names on the left, values on the right; no header row.
 
-    ``highlight`` 给出字段名到 ANSI 颜色的映射，仅用于给取值上色；宽度按纯文本计算。
+    ``highlight`` maps field names to ANSI colors, used only to color values; widths are
+    computed from plain text.
     """
     highlight = highlight or {}
     label_width = max(display_width(row[0]) for row in rows)
@@ -189,18 +193,19 @@ def format_table(
 
 
 def build_banner(color: bool = False) -> str:
-    """大 LOGO；版本与构建信息只在 ``msmonitor -V`` 里给出。"""
+    """Large LOGO; version and build info are shown only by ``msmonitor -V``."""
     lines = [_paint(line, _CYAN, color) for line in LOGO_LINES]
     lines.append("")
     return "\n".join(lines) + "\n"
 
 
 def harden_output(*streams: TextIO) -> None:
-    """让输出流在编码装不下非 ASCII 字符时用转义代替抛异常。
+    """Make output streams escape instead of raising when the encoding cannot hold non-ASCII characters.
 
-    终端、管道或日志文件的编码不是 UTF-8 时（例如显式的 latin-1 locale、
-    PYTHONIOENCODING=ascii），路径、作业名或日志里的中文会触发 UnicodeEncodeError，
-    进程会带着 traceback 中途退出。CLI 与两个子进程都要调用。
+    When the terminal, pipe or log file encoding is not UTF-8 (for example an explicit latin-1
+    locale or PYTHONIOENCODING=ascii), Chinese in paths, job names or logs would trigger
+    UnicodeEncodeError and the process would exit mid-way with a traceback. The CLI and both
+    child processes must call this.
     """
     for stream in streams:
         reconfigure = getattr(stream, "reconfigure", None)
@@ -218,7 +223,7 @@ def print_result(
     level: str = "ok",
     stream: Optional[TextIO] = None,
 ) -> None:
-    """输出 LOGO 与结果表格；失败时由调用方传 ``level="error"`` 并写到 stderr。"""
+    """Output the LOGO and result table; on failure, the caller passes ``level="error"`` and writes to stderr."""
     stream = stream if stream is not None else sys.stdout
     color = supports_color(stream)
     highlight = {"Error": LEVEL_COLORS["error"]} if level == "error" else {}
@@ -234,7 +239,7 @@ def print_result(
 
 
 def follow_header(color: bool = False, unicode: bool = True) -> str:
-    """实时日志区之前的分隔提示。"""
+    """Separator hint before the live log area."""
     rule = ("─" if unicode else "-") * 3
     text = "{rule} live logs | Ctrl+C stops msmonitor, 'msmonitor stop' in another terminal also stops {rule}".format(
         rule=rule
@@ -243,6 +248,6 @@ def follow_header(color: bool = False, unicode: bool = True) -> str:
 
 
 def format_log_line(source: str, line: str, color: bool = False) -> str:
-    """给子进程日志行加来源前缀；空行只保留前缀，避免行尾空白。"""
+    """Add a source prefix to child process log lines; empty lines keep only the prefix to avoid trailing whitespace."""
     prefix = _paint("[{}]".format(source), SOURCE_COLORS.get(source, ""), color)
     return "{} {}\n".format(prefix, line) if line else prefix + "\n"
