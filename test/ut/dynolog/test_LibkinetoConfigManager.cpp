@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <set>
@@ -363,6 +364,152 @@ TEST(LibkinetoConfigManagerTest, StatusCarriesTraceAndQueueDepth)
     EXPECT_EQ(3, got.queueDepth);
     EXPECT_EQ(2, got.rejected);
     EXPECT_EQ(1, got.extended);
+}
+
+// Private instance keeps quota assertions off the shared singleton.
+class GcTestableManager : public LibkinetoConfigManager
+{
+   public:
+    // runGc() requires mutex_.
+    void runGcAt(std::chrono::system_clock::time_point now)
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        runGc(now);
+    }
+};
+
+using Clock = std::chrono::system_clock;
+
+TEST(LibkinetoConfigManagerTest, RepeatedRegistrationCountsOnce)
+{
+    GcTestableManager mgr;
+    for (int i = 0; i < 50; ++i)
+    {
+        EXPECT_EQ(1, mgr.registerLibkinetoContext("ut-idem", 21001, 7));
+        EXPECT_EQ(1u, mgr.registeredContextCount());
+    }
+    // 49 more unique pids fit next to the one counted registration.
+    for (int i = 0; i < 49; ++i)
+    {
+        EXPECT_EQ(i + 2, mgr.registerLibkinetoContext("ut-idem", 22000 + i, 7));
+    }
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+    EXPECT_EQ(-1, mgr.registerLibkinetoContext("ut-idem", 23000, 7));
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+    // Known pids are keep-alives and are accepted at the cap.
+    EXPECT_EQ(50, mgr.registerLibkinetoContext("ut-idem", 21001, 7));
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+}
+
+TEST(LibkinetoConfigManagerTest, PollOnlyEntriesDoNotUnderflow)
+{
+    GcTestableManager mgr;
+    // Poll-only processes never call registerLibkinetoContext().
+    for (int i = 0; i < 50; ++i)
+    {
+        mgr.obtainOnDemandBatch("ut-poll-only", {24000 + i}, kActivities);
+    }
+    mgr.runGcAt(Clock::now() + std::chrono::seconds(120));
+    EXPECT_EQ(0u, mgr.registeredContextCount());
+    // The cap still holds after reclaiming poll-only entries.
+    for (int i = 0; i < 50; ++i)
+    {
+        EXPECT_EQ(i + 1, mgr.registerLibkinetoContext("ut-poll-only", 24100 + i, 0));
+    }
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+    EXPECT_EQ(-1, mgr.registerLibkinetoContext("ut-poll-only", 24200, 0));
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+}
+
+TEST(LibkinetoConfigManagerTest, ContextOnlyRegistrationsAreReclaimed)
+{
+    GcTestableManager mgr;
+    for (int i = 0; i < 50; ++i)
+    {
+        EXPECT_EQ(i + 1, mgr.registerLibkinetoContext("ut-ctxt-only", 25000 + i, 0));
+    }
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+    EXPECT_EQ(-1, mgr.registerLibkinetoContext("ut-ctxt-only", 25100, 0));
+
+    // Polling refreshes the keep-alive.
+    mgr.obtainOnDemandBatch("ut-ctxt-only", {25000}, kActivities);
+    mgr.runGcAt(Clock::now() + std::chrono::seconds(30));
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+
+    // Stale entries are reclaimed and the cap applies again.
+    mgr.runGcAt(Clock::now() + std::chrono::seconds(120));
+    EXPECT_EQ(0u, mgr.registeredContextCount());
+    for (int i = 0; i < 50; ++i)
+    {
+        EXPECT_EQ(i + 1, mgr.registerLibkinetoContext("ut-ctxt-only", 25200 + i, 0));
+    }
+    EXPECT_EQ(50u, mgr.registeredContextCount());
+    EXPECT_EQ(-1, mgr.registerLibkinetoContext("ut-ctxt-only", 25300, 0));
+}
+
+TEST(LibkinetoConfigManagerTest, RejectedContextBlocksOnDemandConfig)
+{
+    GcTestableManager mgr;
+    EXPECT_FALSE(mgr.shouldRejectOnDemandRequest("ut-reject", 26000));
+
+    for (int i = 0; i < 50; ++i)
+    {
+        EXPECT_EQ(i + 1, mgr.registerLibkinetoContext("ut-reject", 26000 + i, 0));
+    }
+    const int32_t rejectedPid = 26050;
+    EXPECT_EQ(-1, mgr.registerLibkinetoContext("ut-reject", rejectedPid, 0));
+    EXPECT_TRUE(mgr.shouldRejectOnDemandRequest("ut-reject", rejectedPid));
+    // A registered process is not blocked.
+    EXPECT_FALSE(mgr.shouldRejectOnDemandRequest("ut-reject", 26000));
+
+    // A freed slot allows re-registration.
+    mgr.runGcAt(Clock::now() + std::chrono::seconds(120));
+    EXPECT_EQ(1, mgr.registerLibkinetoContext("ut-reject", rejectedPid, 0));
+    EXPECT_FALSE(mgr.shouldRejectOnDemandRequest("ut-reject", rejectedPid));
+}
+
+TEST(LibkinetoConfigManagerTest, RejectionExpiresEvenWhilePolling)
+{
+    GcTestableManager mgr;
+    for (int i = 0; i < 50; ++i)
+    {
+        ASSERT_EQ(i + 1, mgr.registerLibkinetoContext("ut-reject-expire", 27000 + i, 0));
+    }
+    const int32_t rejectedPid = 27050;
+    ASSERT_EQ(-1, mgr.registerLibkinetoContext("ut-reject-expire", rejectedPid, 0));
+
+    // Polling must not extend the rejection.
+    for (int i = 0; i < 10; ++i)
+    {
+        EXPECT_TRUE(mgr.shouldRejectOnDemandRequest("ut-reject-expire", rejectedPid));
+    }
+    mgr.runGcAt(Clock::now() + std::chrono::seconds(61));
+    EXPECT_FALSE(mgr.shouldRejectOnDemandRequest("ut-reject-expire", rejectedPid));
+    // Re-registration succeeds after expiry.
+    EXPECT_EQ(1, mgr.registerLibkinetoContext("ut-reject-expire", rejectedPid, 0));
+}
+
+TEST(LibkinetoConfigManagerTest, RejectedContextIsStillTrackedForDiagnostics)
+{
+    GcTestableManager mgr;
+    for (int i = 0; i < 50; ++i)
+    {
+        ASSERT_EQ(i + 1, mgr.registerLibkinetoContext("ut-reject-track", 28000 + i, 0));
+    }
+    const int32_t rejectedPid = 28050;
+    ASSERT_EQ(-1, mgr.registerLibkinetoContext("ut-reject-track", rejectedPid, 0));
+    ASSERT_TRUE(mgr.shouldRejectOnDemandRequest("ut-reject-track", rejectedPid));
+
+    // Rejected contexts still appear as polled processes.
+    EXPECT_EQ(0, mgr.processCount("ut-reject-track"));
+    (void)mgr.obtainOnDemandBatch("ut-reject-track", {rejectedPid}, kActivities);
+    EXPECT_EQ(1, mgr.processCount("ut-reject-track"));
+
+    // Configs stay pending until the rejection clears.
+    (void)mgr.setOnDemandConfig("ut-reject-track", {}, MakeConfig("2"), kActivities, 1);
+    const OnDemandBatch batch = mgr.obtainOnDemandBatch("ut-reject-track", {rejectedPid}, kActivities);
+    EXPECT_FALSE(batch.payload.empty());
+    EXPECT_TRUE(mgr.shouldRejectOnDemandRequest("ut-reject-track", rejectedPid));
 }
 
 TEST(NpuStatusMessageTest, DecodesLegacyAndFullStatus)

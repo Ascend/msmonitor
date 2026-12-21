@@ -160,7 +160,7 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 
 **注意事项**
 
-1. collector 在 Linux 账户主目录下监听 `dynolog_<hostUid>.sock`。训练进程需能通过相同的绝对路径访问该 socket。容器部署时，可将 collector 放在训练容器内，或让两个容器在相同路径共享 socket 所在目录。同一账户下不要同时启动占用该 socket 的 dynolog daemon。
+1. collector 在 Linux 账户主目录下监听 `dynolog_<hostUid>.sock`。`hostUid` 取自 machine-id（`/etc/machine-id`，缺失时回退 `/var/lib/dbus/machine-id`，再缺失才用网卡 MAC），网卡增删、重命名或 bond 调整不影响 socket 名；collector 与训练进程需读到同一份 machine-id。训练进程需能通过相同的绝对路径访问该 socket。容器部署时，可将 collector 放在训练容器内，或让两个容器在相同路径共享 socket 所在目录。同一账户下不要同时启动占用该 socket 的 dynolog daemon。
 2. `msmonitor start` 只负责拉起进程，不会开始采集；必须再执行 `msmonitor collect start` 才会向训练进程下发采集配置。
 3. 状态目录固定为 `~/.msmonitor`。
 

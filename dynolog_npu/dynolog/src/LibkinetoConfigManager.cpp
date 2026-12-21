@@ -242,12 +242,13 @@ void LibkinetoConfigManager::start()
     {
         refreshBaseConfig();
         std::unique_lock<std::mutex> lock(mutex_);
-        managerCondVar_.wait_for(lock, kKeepAliveTimeSecs);
+        // Predicate: a stop request arriving before the wait must not be lost.
+        managerCondVar_.wait_for(lock, kKeepAliveTimeSecs, [this] { return stopFlag_.load(); });
         if (stopFlag_)
         {
             break;
         }
-        runGc();
+        runGc(std::chrono::system_clock::now());
     }
 }
 
@@ -282,9 +283,34 @@ void LibkinetoConfigManager::refreshBaseConfig()
     }
 }
 
-void LibkinetoConfigManager::runGc()
+void LibkinetoConfigManager::runGc(std::chrono::system_clock::time_point t)
 {
-    auto t = std::chrono::system_clock::now();
+    for (auto it = rejected_.begin(); it != rejected_.end();)
+    {
+        if ((t - it->second) > kKeepAliveTimeSecs)
+        {
+            it = rejected_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    for (auto it = tracked_.begin(); it != tracked_.end();)
+    {
+        if ((t - it->second) > kKeepAliveTimeSecs)
+        {
+            LOG(INFO) << fmt::format("Stopped tracking registered process ({}) from job {}", std::get<2>(it->first),
+                                     std::get<0>(it->first));
+            it = tracked_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
     int job_count = jobs_.size();
     for (auto job_it = jobs_.begin(); job_it != jobs_.end();)
     {
@@ -298,7 +324,6 @@ void LibkinetoConfigManager::runGc()
                                          job_it->first);
                 onProcessCleanup(proc_it->first);
                 proc_it = procs.erase(proc_it);
-                registerCount_--;
             }
             else
             {
@@ -308,7 +333,6 @@ void LibkinetoConfigManager::runGc()
         if (procs.empty())
         {
             LOG(INFO) << "Stopped tracking job " << job_it->first;
-            jobInstancesPerGpu_.erase(job_it->first);
             job_it = jobs_.erase(job_it);
         }
         else
@@ -325,16 +349,66 @@ void LibkinetoConfigManager::runGc()
 int32_t LibkinetoConfigManager::registerLibkinetoContext(const std::string& jobId, int32_t pid, int32_t gpu)
 {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (registerCount_ >= kMaxRegisterCount)
+    const RegisteredContextMap::key_type key{jobId, gpu, pid};
+    const std::pair<std::string, int32_t> rejectedKey{jobId, pid};
+    const auto now = std::chrono::system_clock::now();
+    auto ctx_it = tracked_.find(key);
+    if (ctx_it == tracked_.end())
     {
-        LOG(ERROR) << "Max register count reached, can not register more libkineto contexts.";
-        return -1;
+        if (tracked_.size() >= static_cast<size_t>(kMaxRegisterCount))
+        {
+            LOG(ERROR) << fmt::format("Max register count reached ({}/{}), can not register more libkineto contexts.",
+                                      tracked_.size(), kMaxRegisterCount);
+            bool registeredElsewhere = false;
+            for (const auto& entry : tracked_)
+            {
+                if (std::get<0>(entry.first) == jobId && std::get<2>(entry.first) == pid)
+                {
+                    registeredElsewhere = true;
+                    break;
+                }
+            }
+            if (!registeredElsewhere)
+            {
+                // Remember the rejection so this process cannot poll configs.
+                rejected_[rejectedKey] = now;
+                LOG(WARNING) << "Rejecting libkineto context for job " << jobId << ", pid " << pid << ", gpu " << gpu
+                             << "; registered contexts " << tracked_.size() << "/" << kMaxRegisterCount;
+            }
+            return -1;
+        }
+        tracked_.emplace(key, now);
+        rejected_.erase(rejectedKey);
+        LOG(INFO) << fmt::format("Registered process ({}) for job {}.", pid, jobId);
     }
-    auto& instances = jobInstancesPerGpu_[jobId][gpu];
-    instances.insert(pid);
-    LOG(INFO) << fmt::format("Registered process ({}) for job {}.", pid, jobId);
-    registerCount_++;
-    return instances.size();
+    else
+    {
+        // Duplicate registration only refreshes the keep-alive.
+        ctx_it->second = now;
+        rejected_.erase(rejectedKey);
+    }
+    int32_t instances = 0;
+    for (const auto& entry : tracked_)
+    {
+        if (std::get<0>(entry.first) == jobId && std::get<1>(entry.first) == gpu)
+        {
+            instances++;
+        }
+    }
+    return instances;
+}
+
+size_t LibkinetoConfigManager::registeredContextCount() const
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    return tracked_.size();
+}
+
+bool LibkinetoConfigManager::shouldRejectOnDemandRequest(const std::string& jobId, int32_t pid)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    // Polling does not extend the rejection; runGc() expires it.
+    return rejected_.find(std::make_pair(jobId, pid)) != rejected_.end();
 }
 
 // Called by libkineto instances periodically.
@@ -350,6 +424,16 @@ OnDemandBatch LibkinetoConfigManager::obtainOnDemandBatch(const std::string& job
     OnDemandBatch batch;
     std::set<int32_t> pids_set(pids.begin(), pids.end());
     std::lock_guard<std::mutex> guard(mutex_);
+
+    // Polling refreshes the matching ctxt registrations.
+    const auto now = std::chrono::system_clock::now();
+    for (auto& entry : tracked_)
+    {
+        if (std::get<0>(entry.first) == jobId && pids_set.count(std::get<2>(entry.first)) != 0)
+        {
+            entry.second = now;
+        }
+    }
 
     auto _emplace_result = jobs_[jobId].emplace(pids_set, LibkinetoProcess{});
     const auto& it = _emplace_result.first;

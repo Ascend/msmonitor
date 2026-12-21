@@ -35,11 +35,14 @@ class DynoLogNpuMonitor : public MonitorBase, public Singleton<DynoLogNpuMonitor
     void Finalize() const;
     void UpdateNpuStatus(const NpuStatus& status, const std::string& msgType);
     void SetNpuId(int id) override { npuId_ = id; }
+    // Whether dynolog rejected the latest libkineto context registration.
+    bool IsRegistrationRejected() const { return ipcClient_.IsRegistrationRejected(); }
 
     IpcClient* GetIpcClient() { return &ipcClient_; }
 
    private:
     bool isInitialized_ = false;
+    bool rejectionReported_ = false;
     int32_t npuId_ = 0;
     IpcClient ipcClient_;
 };

@@ -15,7 +15,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <fstream>
 #include <mockcpp/mockcpp.hpp>
 #include <stdexcept>
 #include <string>
@@ -67,6 +70,40 @@ TEST_F(NpuIpcClientTest, GetHostNameAndUid_Basic)
         for (char c : uid) EXPECT_TRUE(isdigit(c) || c == '-');
     }
     (void)hn;
+}
+
+// 2.1 socket 名以 machine-id 为准，避免网卡变化导致漂移
+TEST_F(NpuIpcClientTest, GetHostUidDerivedFromMachineId)
+{
+    std::ifstream file("/etc/machine-id");
+    if (!file)
+    {
+        return;  // 无 machine-id 时走 MAC 回退
+    }
+    std::string machineId;
+    std::getline(file, machineId);
+    const size_t begin = machineId.find_first_not_of(" \t\r\n");
+    const size_t end = machineId.find_last_not_of(" \t\r\n");
+    machineId = begin == std::string::npos ? std::string() : machineId.substr(begin, end - begin + 1);
+    // Match IsUsableMachineId(); placeholders fall back to MAC.
+    if (machineId.empty() || machineId == "uninitialized" || machineId.find_first_not_of('0') == std::string::npos)
+    {
+        return;
+    }
+    EXPECT_EQ(GetHostUid(), std::to_string(CalcHashId("machine-id:" + machineId)));
+}
+
+// 2.2 HOST_INFO 沿用旧 MAC 口径
+TEST_F(NpuIpcClientTest, GetMacHostUidStaysMacDerived)
+{
+    const std::string macUid = GetMacHostUid();
+    EXPECT_EQ(macUid, GetMacHostUid());
+    if (macUid.empty())
+    {
+        return;  // 本机无可用网卡
+    }
+    EXPECT_TRUE(std::all_of(macUid.begin(), macUid.end(), [](unsigned char c) { return std::isdigit(c) != 0; }));
+    EXPECT_LE(macUid.size(), 20U);
 }
 
 // 3. IpcClient::GetDynoIpcName
@@ -383,23 +420,40 @@ TEST_F(NpuIpcClientTest, RealSocketRegisterStatusAndConfigRoundTrip)
     ASSERT_GT(recvMessage(buf, clientAddr), 0);
     EXPECT_STREQ(registerMeta->type, "npuMonitorStatus");
 
-    // 按 Message 布局预投递配置回复：[Metadata][payload]，发往客户端抽象地址
-    const std::string reply = "ok_config";
-    Metadata replyMeta{};
-    replyMeta.size = reply.size();
-    memcpy(replyMeta.type, MSG_TYPE_DATA.c_str(), MSG_TYPE_DATA.size() + 1);
-    struct iovec replyIov[2] = {{&replyMeta, sizeof(Metadata)}, {const_cast<char *>(reply.data()), reply.size()}};
-    struct msghdr replyMh
+    // 按 Message 布局预投回复：[Metadata][payload]，发往客户端抽象地址
+    auto sendReply = [&](const std::string &type, const std::string &payload)
     {
+        Metadata meta{};
+        meta.size = payload.size();
+        memcpy(meta.type, type.c_str(), type.size() + 1);
+        struct iovec iov[2] = {{&meta, sizeof(Metadata)}, {const_cast<char *>(payload.data()), payload.size()}};
+        struct msghdr mh
+        {
+        };
+        mh.msg_name = &clientAddr;
+        mh.msg_namelen = sizeof(sa_family_t) + std::string(clientAddr.sun_path + 1).size() + 2;
+        mh.msg_iov = iov;
+        mh.msg_iovlen = 2;
+        return sendmsg(serverFd, &mh, 0);
     };
-    replyMh.msg_name = &clientAddr;
-    replyMh.msg_namelen = sizeof(sa_family_t) + std::string(clientAddr.sun_path + 1).size() + 2;
-    replyMh.msg_iov = replyIov;
-    replyMh.msg_iovlen = 2;
-    ASSERT_EQ(sendmsg(serverFd, &replyMh, 0), static_cast<ssize_t>(sizeof(Metadata) + reply.size()));
+    auto contextReply = [](int32_t value)
+    { return std::string(reinterpret_cast<const char *>(&value), sizeof(value)); };
 
-    // 发送请求后立即从队列取到预投回复：覆盖 Recv/TryPeek/TryRcv/GetName 成功链路
+    // 注册回复须在返回配置前被消费。
+    const std::string reply = "ok_config";
+    ASSERT_EQ(sendReply(MSG_TYPE_CONTEXT, contextReply(2)), static_cast<ssize_t>(sizeof(Metadata) + sizeof(int32_t)));
+    ASSERT_EQ(sendReply(MSG_TYPE_CONTEXT, contextReply(-1)), static_cast<ssize_t>(sizeof(Metadata) + sizeof(int32_t)));
+    ASSERT_EQ(sendReply(MSG_TYPE_DATA, reply), static_cast<ssize_t>(sizeof(Metadata) + reply.size()));
+
+    // Stale local rejection: accept the config, keep the flag until re-registration.
     EXPECT_EQ(client.IpcClientNpuConfig(), reply);
+    EXPECT_TRUE(client.IsRegistrationRejected());
+
+    // 注册被接受后清除拒绝状态。
+    ASSERT_EQ(sendReply(MSG_TYPE_CONTEXT, contextReply(3)), static_cast<ssize_t>(sizeof(Metadata) + sizeof(int32_t)));
+    ASSERT_EQ(sendReply(MSG_TYPE_DATA, reply), static_cast<ssize_t>(sizeof(Metadata) + reply.size()));
+    EXPECT_EQ(client.IpcClientNpuConfig(), reply);
+    EXPECT_FALSE(client.IsRegistrationRejected());
 
     close(serverFd);
     unlink(sockPath.c_str());

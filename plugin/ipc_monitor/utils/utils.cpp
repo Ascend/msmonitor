@@ -580,7 +580,78 @@ std::string GetHostName()
     return std::string(hostName);
 }
 
+namespace
+{
+// Keep in sync with dynolog_npu/dynolog/src/utils.cpp.
+constexpr const char *kMachineIdFiles[] = {"/etc/machine-id", "/var/lib/dbus/machine-id"};
+
+std::string ReadMachineIdLine(const char *path)
+{
+    std::ifstream file(path);
+    if (!file)
+    {
+        return "";
+    }
+    std::string line;
+    std::getline(file, line);
+    const size_t begin = line.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos)
+    {
+        return "";
+    }
+    const size_t end = line.find_last_not_of(" \t\r\n");
+    return line.substr(begin, end - begin + 1);
+}
+
+// Placeholder ids would map unrelated hosts to one socket name.
+bool IsUsableMachineId(const std::string &id)
+{
+    if (id.empty() || id == "uninitialized")
+    {
+        return false;
+    }
+    return id.find_first_not_of('0') != std::string::npos;
+}
+
+std::string GetStableMachineId()
+{
+    for (const char *path : kMachineIdFiles)
+    {
+        const std::string id = ReadMachineIdLine(path);
+        if (IsUsableMachineId(id))
+        {
+            return id;
+        }
+    }
+    return "";
+}
+}  // namespace
+
 std::string GetHostUid()
+{
+    static const std::string uid = []()
+    {
+        // machine-id survives NIC changes; the MAC fallback does not.
+        const std::string machineId = GetStableMachineId();
+        if (!machineId.empty())
+        {
+            const std::string id = std::to_string(CalcHashId("machine-id:" + machineId));
+            LOG(INFO) << "hostUid " << id << " derived from machine-id";
+            return id;
+        }
+        const std::string macId = GetMacHostUid();
+        if (macId.empty())
+        {
+            LOG(WARNING) << "hostUid unavailable: no machine-id or MAC address";
+            return std::string();
+        }
+        LOG(INFO) << "hostUid " << macId << " derived from MAC";
+        return macId;
+    }();
+    return uid;
+}
+
+std::string GetMacHostUid()
 {
     static const uint8_t SECOND_LEAST_BIT = 1 << 1;
     struct ifaddrs *ifaddr = nullptr;

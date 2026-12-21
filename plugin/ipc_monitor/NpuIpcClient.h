@@ -185,6 +185,8 @@ class IpcClient
     bool SyncSendMessage(const Message &message, const std::string &destName, int numRetry = 10,
                          int seepTimeUs = 10000);
     static std::string GetDynoIpcName(const std::string &suffix = "");
+    // Whether dynolog rejected the last context registration.
+    bool IsRegistrationRejected() const { return registrationRejected_; }
 
    private:
     std::string ipcName_;
@@ -195,6 +197,10 @@ class IpcClient
     std::unique_ptr<Message> ReceiveMessage();
     bool Recv();
     std::unique_ptr<Message> PollRecvMessage(int maxRetry, int sleeTimeUs);
+    // Registration replies share the config socket.
+    static bool IsContextReply(const Message &message);
+    bool HandleContextReply(const Message &message);
+    bool registrationRejected_ = false;
 };
 }  // namespace ipc_monitor
 }  // namespace dynolog_npu

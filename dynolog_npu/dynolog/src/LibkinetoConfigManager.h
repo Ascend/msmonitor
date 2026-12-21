@@ -15,6 +15,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "dynolog/src/LibkinetoTypes.h"
@@ -80,6 +82,12 @@ class LibkinetoConfigManager
     // with the given Chronos / Tangram Job Id
     int processCount(const std::string& jobId) const;
 
+    // Live registrations created by registerLibkinetoContext().
+    size_t registeredContextCount() const;
+
+    // Rejected contexts get no config; the rejection expires in runGc().
+    bool shouldRejectOnDemandRequest(const std::string& jobId, int32_t pid);
+
    protected:
     struct LibkinetoProcess
     {
@@ -103,11 +111,17 @@ class LibkinetoConfigManager
     using ProcessMap = std::map<std::set<int32_t>, LibkinetoProcess>;
     std::map<std::string, ProcessMap> jobs_;
 
-    // Map of gpu id -> pids
-    using InstancesPerGpuMap = std::map<int32_t, std::set<int32_t>>;
-    // Job id -> InstancesPerGpu
-    std::map<std::string, InstancesPerGpuMap> jobInstancesPerGpu_;
+    // Registration quota: (job id, gpu id, pid) -> lastSeen.
+    using RegisteredContextMap =
+        std::map<std::tuple<std::string, int32_t, int32_t>, std::chrono::system_clock::time_point>;
+    RegisteredContextMap tracked_;
+    // (job id, pid) -> last rejection time; blocks configs for rejected contexts.
+    using RejectedContextMap = std::map<std::pair<std::string, int32_t>, std::chrono::system_clock::time_point>;
+    RejectedContextMap rejected_;
     mutable std::mutex mutex_;
+
+    // Requires mutex_; `now` is injectable for tests.
+    void runGc(std::chrono::system_clock::time_point now);
 
     void setOnDemandConfigForProcess(GpuProfilerResult& res, LibkinetoProcess& process, const std::string& config,
                                      int32_t configType, int32_t limit);
@@ -116,7 +130,6 @@ class LibkinetoConfigManager
     // Garbage collection and config refresh - periodically clean up
     // data from terminated processes.
     void start();
-    void runGc();
     void refreshBaseConfig();
 
     std::string baseConfig_;
@@ -125,7 +138,6 @@ class LibkinetoConfigManager
     std::condition_variable managerCondVar_;
     NpuStatus npuTraceStatus_;
     NpuStatus npuMonitorStatus_;
-    int32_t registerCount_ = 0;
 };
 
 }  // namespace dynolog

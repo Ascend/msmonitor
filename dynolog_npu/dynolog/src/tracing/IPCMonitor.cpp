@@ -236,6 +236,27 @@ void IPCMonitor::getLibkinetoOnDemandRequest(std::unique_ptr<ipcfabric::Message>
     }
     std::vector<int32_t> pids(req->pids, req->pids + pid_num);
     const std::string job_id = std::to_string(req->jobid);
+    const int32_t request_pid = pids.front();
+    // Rejected contexts are still tracked, but their configs are withheld.
+    const bool rejected = LibkinetoConfigManager::getInstance()->shouldRejectOnDemandRequest(job_id, request_pid);
+    if (rejected)
+    {
+        // Rate limit the warning; the count shows quota pressure.
+        const auto now = std::chrono::steady_clock::now();
+        constexpr auto kRejectedLogInterval = std::chrono::seconds(30);
+        if (lastRejectedLogTime_ == std::chrono::steady_clock::time_point{} ||
+            now - lastRejectedLogTime_ >= kRejectedLogInterval)
+        {
+            lastRejectedLogTime_ = now;
+            LOG(WARNING) << "Withholding on-demand config from rejected libkineto context, job " << job_id << ", pid "
+                         << request_pid << "; registered contexts "
+                         << LibkinetoConfigManager::getInstance()->registeredContextCount();
+        }
+        else
+        {
+            VLOG(2) << "Ignoring on-demand request from rejected context " << request_pid << " for job " << job_id;
+        }
+    }
     dynolog::OnDemandBatch batch;
     try
     {
@@ -245,8 +266,10 @@ void IPCMonitor::getLibkinetoOnDemandRequest(std::unique_ptr<ipcfabric::Message>
     {
         LOG(ERROR) << "Kineto config manager exception : " << ex.what();
     }
+    // Empty payload while rejected; the queued config is not acked.
+    const std::string payload = rejected ? std::string() : batch.payload;
     std::unique_ptr<ipcfabric::Message> ret =
-        ipcfabric::Message::constructMessage<decltype(batch.payload)>(batch.payload, kLibkinetoRequest);
+        ipcfabric::Message::constructMessage<decltype(batch.payload)>(payload, kLibkinetoRequest);
     if (!ret)
     {
         LOG(ERROR) << "Failed to construct message for config: IPC sync_send fail";
@@ -257,8 +280,8 @@ void IPCMonitor::getLibkinetoOnDemandRequest(std::unique_ptr<ipcfabric::Message>
         LOG(ERROR) << "Failed to return config to libkineto: IPC sync_send fail";
         return;
     }
-    // Ack only after a successful send; otherwise the configs are retried.
-    if (!batch.payload.empty() &&
+    // Ack real payloads only; otherwise the configs are retried.
+    if (!rejected && !batch.payload.empty() &&
         !LibkinetoConfigManager::getInstance()->ackOnDemandBatch(job_id, pids, req->type, batch))
     {
         LOG(WARNING) << "On-demand config batch ack failed, it will be offered again";
@@ -291,9 +314,9 @@ void IPCMonitor::registerLibkinetoContext(std::unique_ptr<ipcfabric::Message> ms
     }
     if (size < 0)
     {
-        LOG(ERROR) << "Failed to register libkineto context for job " << ctxt->jobid << ", pid " << ctxt->pid
-                   << ", gpu " << ctxt->gpu;
-        return;
+        // Reply with the negative value so the sender can tell rejection from a lost reply.
+        LOG(WARNING) << "Rejecting libkineto context for job " << ctxt->jobid << ", pid " << ctxt->pid << ", gpu "
+                     << ctxt->gpu;
     }
     std::unique_ptr<ipcfabric::Message> ret =
         ipcfabric::Message::constructMessage<decltype(size)>(size, kLibkinetoContext);

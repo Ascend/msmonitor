@@ -17,6 +17,7 @@
 #ifndef DYNOLOG_UTIL_H
 #define DYNOLOG_UTIL_H
 
+#include <cstdint>
 #include <string>
 
 namespace dynolog
@@ -37,6 +38,7 @@ bool IsRoot();
 // Validates JSON nesting depth and rejects objects containing duplicate keys.
 bool CheckJsonDepth(const std::string &json_str);
 std::string GetCurrentUserHomePath();
+uint64_t CalcHashId(const std::string &data);
 std::string GetHostUid();
 }  // namespace dynolog
 #endif
