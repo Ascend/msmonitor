@@ -8,15 +8,18 @@ msMonitor 支持在生产训练中持续监控作业。训练节点按 Rank 和 
 
 训练节点负责采集、逐 Step 分析和文件导出。需要集中查看指标时，可部署监控中心，通过 VictoriaMetrics 存储指标，由 Grafana 提供作业级查询和可视化。
 
-![集群作业级监控架构图](../figures/msmonitor_job_monitoring.png)
+![集群作业级监控架构及从指标定位到时间线分析的流程](../figures/msmonitor_job_monitoring.png)
 
-<p align="center"><em>图 1　集群作业级监控架构。实线表示数据链路，虚线表示控制链路。</em></p>
+<p align="center"><em>图 1　集群作业级监控架构与快慢卡分析流程</em></p>
 
 图中各组件按以下流程协作：
 
-1. **配置与采集**：`msmonitor` CLI 启动 collector 和 processor。collector 向训练进程提供采集配置，MSPTI 按 rank 将事件写入本地 JSONL。
-2. **节点内处理**：processor 增量读取 JSONL，按各 rank 的 step 区间归集事件，默认将逐 Step 指标和 Chrome Trace 写入作业目录。
-3. **中心查询**：启用指标上报时，processor 通过 Prometheus Remote Write 将指标写入中心的 VictoriaMetrics，由 Grafana 查询并展示。
+1. **配置与采集**：`msmonitor` CLI 启动 collector 和 processor。collector 向训练进程提供采集配置，MSPTI 按 Rank 将事件写入本地 JSONL。
+2. **节点内处理**：processor 增量读取原始 JSONL，按 Rank 和 Step 汇总事件，默认将 Metric JSONL 和 Chrome Trace 写入本地作业目录。
+3. **指标上报（可选）**：指定 `--remote-write-url` 后，processor 通过 Prometheus Remote Write 将指标上报到 VictoriaMetrics，不再生成本地指标文件。
+4. **快慢卡分析**：从 Grafana 看板或[本地指标文件](msmonitor_output.md#5-本地指标文件)中找出可疑的 Rank 和 Step，再对比同一通信域内各 Rank 的[时间线](#22-事件时间线trace)，查看算子下发节奏、设备空闲时长和通信耗时的差异。
+
+图中的共享存储是一种部署示例。可将 `--metric-dir` 和 `--trace-dir` 分别指向已挂载的共享目录。如需将文件同步到 OBS 或使用 Agent 分析数据，请另行配置相应工具。
 
 每个节点的 processor 读到任一 rank 的首个完整 step 后，向本节点的训练进程广播一次通信域采集请求。训练进程在后续 step 处理请求并写入当时的通信域信息；停止采集时仍会按原流程落盘最新的通信域信息。
 
