@@ -248,7 +248,7 @@ def _send_ctrl(path: Path, doc: Dict[str, Any], timeout: float = CTRL_TIMEOUT_S)
         raise ConfigError("control message exceeds {} bytes".format(MAX_IPC_MESSAGE_SIZE))
     frame = struct.pack(METADATA_FMT, len(payload), b"ctrl") + payload
 
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)  # pylint: disable=no-member
     try:
         # The collector replies through C++ SetSocketAdress, whose addrlen for abstract
         # addresses is 4 + strlen(name), one '\0' more than the POSIX convention. Python
@@ -317,6 +317,19 @@ def _validate(cfg: MonitorConfig) -> None:
     validate(cfg)
 
 
+def _validate_start_options(args, cfg: MonitorConfig) -> None:
+    """Reject trace-only options that would otherwise be silently ignored."""
+    if "trace" in cfg.monitor_target:
+        return
+    for attr, option in (
+        ("compress", "--compress"),
+        ("trace_steps_per_file", "--trace-steps-per-file"),
+        ("trace_keep_files", "--trace-keep-files"),
+    ):
+        if getattr(args, attr, None) is not None:
+            raise ConfigError("{} requires --monitor-target to include trace".format(option))
+
+
 def _user_name() -> str:
     getuid = getattr(os, "getuid", None)
     if getuid is None:
@@ -324,9 +337,9 @@ def _user_name() -> str:
     try:
         import pwd
 
-        return pwd.getpwuid(getuid()).pw_name
+        return pwd.getpwuid(getuid()).pw_name  # pylint: disable=not-callable
     except (ImportError, KeyError):
-        return str(getuid())
+        return str(getuid())  # pylint: disable=not-callable
 
 
 def _log_dir(cfg: MonitorConfig) -> Path:
@@ -773,6 +786,7 @@ def cmd_start(args) -> int:
     follow = bool(getattr(args, "follow", False))
     cfg = load_config(args)
     validate_output(cfg)
+    _validate_start_options(args, cfg)
 
     if _running_pid(cfg):
         # start only starts processes once: when an instance already exists, print one line and do

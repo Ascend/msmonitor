@@ -20,6 +20,8 @@
 运行：python -m unittest discover -s test/ut/python -p "test_msmonitor_cli*.py"
 """
 
+# pylint: disable=too-many-lines
+
 import io
 import json
 import os
@@ -203,10 +205,21 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(cfg.local_targets, ["metric"])
         self.assertEqual(cfg.export_dir("metric"), cfg.job_dir / "metric")
 
+    def test_trace_only_rejects_metric_only_options(self):
+        for kwargs, expected in (
+            ({"remote_write_url": "https://c/w"}, "--remote-write-url"),
+            ({"token_file": "/t"}, "--token-file"),
+            ({"ca_file": "/ca"}, "--ca-file"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ConfigError, expected):
+                self._validate(monitor_target="trace", **kwargs)
+
     def test_local_metric_rejects_remote_credentials_and_conflicting_destinations(self):
         for key in ("token_file", "ca_file"):
             with self.subTest(key=key), self.assertRaisesRegex(ConfigError, "--remote-write-url"):
                 self._validate(monitor_target="metric", **{key: "/secret"})
+            with self.subTest(key=key, metric_dir=True), self.assertRaisesRegex(ConfigError, "--metric-dir"):
+                self._validate(monitor_target="metric", metric_dir="/metrics", **{key: "/secret"})
         with self.assertRaisesRegex(ConfigError, "--metric-dir"):
             self._validate(monitor_target="metric", metric_dir="/metrics", remote_write_url="https://c/w")
 
@@ -237,7 +250,7 @@ class ValidateTest(unittest.TestCase):
 
     def test_validate_should_reject_missing_token_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ConfigError, "--token-file must point to a readable file"):
+            with self.assertRaisesRegex(ConfigError, "--token-file: expected a file, got no file"):
                 self._validate(
                     monitor_target="metric",
                     remote_write_url="https://center/api/write",
@@ -246,7 +259,7 @@ class ValidateTest(unittest.TestCase):
 
     def test_validate_should_reject_directory_as_token_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ConfigError, "--token-file must point to a readable file"):
+            with self.assertRaisesRegex(ConfigError, "--token-file: expected a file, got a directory"):
                 self._validate(
                     monitor_target="metric",
                     remote_write_url="https://center/api/write",
@@ -257,7 +270,7 @@ class ValidateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             token_file = Path(tmp) / "empty.token"
             token_file.write_text("", encoding="utf-8")
-            with self.assertRaisesRegex(ConfigError, "--token-file must not point to an empty file"):
+            with self.assertRaisesRegex(ConfigError, "--token-file: expected a non-empty file, got an empty file"):
                 self._validate(
                     monitor_target="metric",
                     remote_write_url="https://center/api/write",
@@ -267,7 +280,7 @@ class ValidateTest(unittest.TestCase):
     def test_validate_should_reject_missing_ca_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             token_file, _ = self._credential_files(tmp)
-            with self.assertRaisesRegex(ConfigError, "--ca-file must point to a readable file"):
+            with self.assertRaisesRegex(ConfigError, "--ca-file: expected a file, got no file"):
                 self._validate(
                     monitor_target="metric",
                     remote_write_url="https://center/api/write",
@@ -308,9 +321,10 @@ class ParserTest(unittest.TestCase):
         self.assertIs(parser.parse_args(["collect", "stop"]).handler, commands.cmd_collect_stop)
 
     def test_removed_token_option_cannot_abbreviate_token_file(self):
+        token_file = str(Path(__file__).resolve())
         for parser, prefix in ((main.build_parser(), ["start"]), (processor._build_parser(), [])):
             argv = [*prefix, "--output-dir", "/data", "--job-id", "job"]
-            self.assertEqual(parser.parse_args([*argv, "--token-file", "/t"]).token_file, "/t")
+            self.assertEqual(parser.parse_args([*argv, "--token-file", token_file]).token_file, token_file)
             for option in (["--token", "value"], ["--token=value"]):
                 with self.subTest(prefix=prefix, option=option), mock.patch("sys.stderr", new=io.StringIO()):
                     with self.assertRaises(SystemExit) as error:
@@ -527,10 +541,17 @@ class ParserTest(unittest.TestCase):
         print_result.assert_not_called()
         self.assertEqual(out.getvalue(), "msmonitor is already running\n")
 
-    def test_config_error_should_render_failure_table(self):
+    def test_running_start_still_rejects_trace_options_for_metric_target(self):
+        with mock.patch.object(commands, "_running_pid", return_value=4321):
+            with self.assertRaisesRegex(ConfigError, "--compress requires --monitor-target to include trace"):
+                commands.cmd_start(_args(output_dir=tempfile.gettempdir(), monitor_target="metric", compress="off"))
+
+    def test_config_error_should_print_single_line_without_banner(self):
         stream = io.StringIO()
+        out = io.StringIO()
         with (
             mock.patch("sys.stderr", new=stream),
+            mock.patch("sys.stdout", new=out),
             mock.patch.object(commands, "_running_pid", return_value=None),
         ):
             code = main.main(
@@ -546,11 +567,129 @@ class ParserTest(unittest.TestCase):
             )
         self.assertEqual(code, commands.EXIT_CONFIG)
         output = stream.getvalue()
-        self.assertIn(render.LOGO_LINES[0], output)
-        self.assertIn("Error", output)
-        self.assertIn("--remote-write-url", output)
-        self.assertNotIn("Command", output)
-        self.assertNotIn("Status", output)
+        self.assertIn("Error: --remote-write-url", output)
+        self.assertNotIn(render.LOGO_LINES[0], output)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_argparse_error_should_print_single_line_without_banner(self):
+        stream = io.StringIO()
+        out = io.StringIO()
+        with mock.patch("sys.stderr", new=stream), mock.patch("sys.stdout", new=out):
+            with self.assertRaises(SystemExit) as error:
+                main.main(
+                    [
+                        "start",
+                        "--output-dir",
+                        tempfile.gettempdir(),
+                        "--job-id",
+                        "job-42",
+                        "--trace-steps-per-file",
+                        "-1",
+                    ]
+                )
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(stream.getvalue(), "Error: argument --trace-steps-per-file: must not be negative\n")
+        self.assertNotIn(render.LOGO_LINES[0], stream.getvalue())
+        self.assertEqual(out.getvalue(), "")
+
+    def test_metric_only_rejects_explicit_trace_options(self):
+        for attr, value, expected in (
+            ("compress", "off", "--compress"),
+            ("trace_steps_per_file", 5, "--trace-steps-per-file"),
+            ("trace_keep_files", 5, "--trace-keep-files"),
+        ):
+            cfg = commands.load_config(_args(monitor_target="metric"))
+            args = _args(monitor_target="metric", **{attr: value})
+            with self.subTest(attr=attr), self.assertRaisesRegex(ConfigError, expected):
+                commands._validate_start_options(args, cfg)
+
+    def test_trace_target_accepts_trace_options(self):
+        cfg = commands.load_config(_args(monitor_target="trace"))
+        args = _args(monitor_target="trace", compress="off", trace_steps_per_file=5, trace_keep_files=5)
+        commands._validate_start_options(args, cfg)
+
+    def test_collect_start_rejects_invalid_options(self):
+        for argv, expected in (
+            (["--mspti-activity-kind", "Memory"], "unsupported activity type(s): Memory"),
+            (["--mspti-activity-kind", ""], "must not be empty"),
+            (["--json-rotate-log-lines", "99"], "must be within [100, 500000]"),
+            (["--json-rotate-log-lines", "500001"], "must be within [100, 500000]"),
+            (["--json-rotate-log-lines", "abc"], "expected an integer"),
+            (["--json-rotate-log-files", "1"], "must be -1 (no cleanup) or at least 2"),
+            (["--json-rotate-log-files", "-2"], "must be -1 (no cleanup) or at least 2"),
+            (["--json-rotate-log-files", "abc"], "expected an integer"),
+        ):
+            with self.subTest(argv=argv), mock.patch("sys.stderr", new=io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as error:
+                    main.main(["collect", "start", *argv])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("Error: argument", err.getvalue())
+            self.assertIn(expected, err.getvalue())
+
+    def test_collect_stop_rejects_non_positive_timeout(self):
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as error:
+                main.main(["collect", "stop", "--timeout", "0"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("Error: argument --timeout: must be positive", err.getvalue())
+
+    def test_argparse_rejects_invalid_credential_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "absent")
+            for option in ("--token-file", "--ca-file"):
+                with self.subTest(option=option), mock.patch("sys.stderr", new=io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as error:
+                        main.build_parser().parse_args(
+                            [
+                                "start",
+                                "--output-dir",
+                                tmp,
+                                "--job-id",
+                                "1",
+                                "--monitor-target",
+                                "metric",
+                                "--remote-write-url",
+                                "https://center/api/write",
+                                option,
+                                missing,
+                            ]
+                        )
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("Error: argument {}: expected a file, got no file".format(option), err.getvalue())
+
+    def test_path_expansion_error_should_be_reported_as_argument_error(self):
+        original = Path.expanduser
+
+        def fake(self):
+            if str(self).startswith("~"):
+                raise RuntimeError("Could not determine home directory")
+            return original(self)
+
+        with mock.patch.object(Path, "expanduser", fake):
+            for option, expected in (
+                ("--trace-dir", "expected a directory, got an invalid path"),
+                ("--token-file", "expected a file, got an invalid path"),
+            ):
+                argv = ["start", "--output-dir", tempfile.gettempdir(), "--job-id", "1", option, "~nouser/path"]
+                with self.subTest(option=option), mock.patch("sys.stderr", new=io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as error:
+                        main.build_parser().parse_args(argv)
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(expected, err.getvalue())
+
+    def test_directory_options_reject_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file_path = Path(tmp) / "not-a-dir"
+            file_path.write_text("x", encoding="utf-8")
+            for option in ("--output-dir", "--trace-dir", "--metric-dir"):
+                argv = ["start", "--output-dir", str(file_path), "--job-id", "1"]
+                if option != "--output-dir":
+                    argv = ["start", "--output-dir", tmp, "--job-id", "1", option, str(file_path)]
+                with self.subTest(option=option), mock.patch("sys.stderr", new=io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as error:
+                        main.build_parser().parse_args(argv)
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("expected a directory, got a file", err.getvalue())
 
     def _collect_start_rows(self, ack="ok", expected=commands.EXIT_OK, **kwargs):
         with (
@@ -810,6 +949,22 @@ class ProcessorTest(unittest.TestCase):
         ):
             self.assertEqual(commands._ensure_collector(cfg), (2468, None))
         spawn.assert_not_called()
+
+    def test_collector_start_failure_should_report_log_path(self):
+        cfg = self._cfg()
+        process = mock.Mock(pid=2468, returncode=1)
+        process.poll.return_value = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg.state_dir = tmp
+            log_path = Path(tmp) / "collector.log"
+            with (
+                mock.patch.object(commands, "_running_pid", return_value=None),
+                mock.patch.object(commands, "_collector_log_path", return_value=log_path),
+                mock.patch.object(commands, "_prune_logs"),
+                mock.patch.object(commands, "_spawn_detached", return_value=process),
+            ):
+                with self.assertRaisesRegex(ConfigError, "failed to start collector, see log:"):
+                    commands._ensure_collector(cfg)
 
     def test_processor_should_receive_output_log_directory(self):
         cfg = self._cfg()
