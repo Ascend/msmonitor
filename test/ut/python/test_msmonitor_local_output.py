@@ -130,6 +130,32 @@ class LocalOutputTest(unittest.TestCase):
         self.assertEqual((step / f"msmonitor_trace_42_{NEXT_STAMP}_0.json").read_bytes(), b"new")
         self.assertEqual(len(list(step.iterdir())), 4)
 
+    def test_name_collision_survives_concurrent_removal(self):
+        writers = self.outputs(metrics=self.root)
+        writers.prepare(0, 42)
+        create = open
+
+        def collide(path, *args, **kwargs):
+            if path.name == f"msmonitor_metric_42_{STAMP}_0.jsonl":
+                # Another worker removed the colliding file before we could inspect it.
+                raise FileExistsError(path)
+            return create(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", collide):
+            writers.metric_write(0, 1, 1, b"1\n")
+        (path,) = (self.root / "step_1").iterdir()
+        self.assertEqual(path.name, f"msmonitor_metric_42_{NEXT_STAMP}_0.jsonl")
+        self.assertEqual(path.read_bytes(), b"1\n")
+
+    def test_step_path_occupied_by_file_is_not_a_name_collision(self):
+        writers = self.outputs(metrics=self.root)
+        writers.prepare(0, 42)
+        step = self.root / "step_1"
+        step.write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            writers.metric_write(0, 1, 1, b"1\n")
+        self.assertEqual(step.read_bytes(), b"existing")
+
     def test_publication_retries_if_trace_prunes_the_shared_step_before_open(self):
         create = open
         for metric in (False, True):
@@ -157,6 +183,17 @@ class LocalOutputTest(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"1\n")
             else:
                 self.assertEqual(gzip.decompress(path.read_bytes()), b"1")
+
+    def test_export_root_symlink_rejected_before_writing(self):
+        root = self.root / "linked"
+        root.mkdir()
+        writers = self.outputs(metrics=root)
+        with (
+            mock.patch.object(Path, "is_symlink", lambda path: path == root),
+            self.assertRaisesRegex(OSError, "symbolic link"),
+        ):
+            writers.prepare(0, 42)
+        self.assertEqual(list(root.iterdir()), [])
 
     def test_step_symlink_rejected_for_both_outputs(self):
         target = self.root / "target"

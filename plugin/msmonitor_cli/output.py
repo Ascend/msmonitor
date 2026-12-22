@@ -19,7 +19,13 @@ import os
 import time
 from collections import deque
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
+
+_CREATE_RETRIES = 2
+_GZIP_LEVEL = 1
+_open_private = partial(os.open, mode=0o600)
+_logger = logging.getLogger(__name__)
 
 
 class RankOutputs:
@@ -55,7 +61,7 @@ class RankOutputs:
         except OSError as error:
             if not self._metric_enabled:
                 raise
-            logging.error("rank=%s Trace disabled, metrics continue: %s", rank, error)
+            _logger.error("rank=%s Trace disabled, metrics continue: %s", rank, error)
             return False
         return True
 
@@ -67,7 +73,7 @@ class RankOutputs:
         # Finish rendering (including the gzip trailer) before creating the final file.
         with io.BytesIO() as buffer:
             if self._compress:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, compresslevel=1, mtime=0) as stream:
+                with gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=_GZIP_LEVEL, mtime=0) as stream:
                     render(stream.write)
             else:
                 render(buffer.write)
@@ -87,13 +93,13 @@ class _Writer:
     """One writer per rank and output type. Only its owning worker updates the clock."""
 
     def __init__(self, root, kind, pid, rank, suffix):
-        root.mkdir(mode=0o750, parents=True, exist_ok=True)
+        _ensure_directory(root, parents=True)
         self._root = root
         self._prefix = f"msmonitor_{kind}_{pid}_"
         self._suffix = f"_{rank}{suffix}"
         self._last_ms = 0
 
-    def publish(self, first, last, payload):
+    def publish(self, first: int, last: int, payload: bytes | memoryview) -> Path:
         directory = self._root / (f"step_{first}" if first == last else f"step_{first}_{last}")
         path, output = self._create(directory)
         try:
@@ -105,31 +111,34 @@ class _Writer:
                 path.unlink()
             _prune_directory(directory)
             raise
-        logging.info("Process output file written, steps: %s-%s, path: %s", first, last, path)
+        _logger.info("Process output file written, steps: %s-%s, path: %s", first, last, path)
         return path
 
-    def _create(self, directory):
-        retries = 2
+    def _create(self, directory: Path):
+        retries = _CREATE_RETRIES
         self._last_ms = max(time.time_ns() // 1_000_000, self._last_ms + 1)
         while True:
+            _ensure_directory(directory)
             seconds, ms = divmod(self._last_ms, 1000)
             stamp = time.strftime("%Y%m%d%H%M%S", time.localtime(seconds))
             path = directory / f"{self._prefix}{stamp}{ms:03d}{self._suffix}"
             try:
-                directory.mkdir(mode=0o750, exist_ok=True)
-                if directory.is_symlink():
-                    raise OSError(f"unexpected symbolic link: {directory}")
-                return path, open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
-            except FileExistsError:
-                # Retry a collision without overwriting another run's file.
-                if not os.path.lexists(path):
-                    raise
-                self._last_ms += 1
-            except FileNotFoundError:
-                # Retention can prune an empty step between mkdir and open.
+                return path, open(path, "xb", opener=_open_private)
+            except (FileExistsError, FileNotFoundError) as error:
+                if isinstance(error, FileExistsError):
+                    self._last_ms += 1
+                    if os.path.lexists(path):
+                        continue
+                # Retention may remove the colliding file or its empty step directory.
                 if not retries:
                     raise
                 retries -= 1
+
+
+def _ensure_directory(directory: Path, *, parents: bool = False):
+    directory.mkdir(mode=0o750, parents=parents, exist_ok=True)
+    if directory.is_symlink():
+        raise OSError(f"unexpected symbolic link: {directory}")
 
 
 def _prune_directory(directory: Path):

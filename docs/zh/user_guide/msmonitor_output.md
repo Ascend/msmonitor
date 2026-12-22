@@ -287,14 +287,12 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 
 **文件名与重复运行**　Trace 和本地 Metric 文件名中的 `<pid>` 是原始 JSONL 文件名中的训练进程 PID，`<timestamp>` 是该文件导出时的本地时间，格式为 `YYYYMMDDHHMMSSmmm`（17 位，精确到毫秒），`<rank>` 是全局 Rank 编号。重启后若同一 Rank 再次导出相同步号的文件，可按 PID 和导出时间区分。遇到同名文件时，processor 不会覆盖已有文件。
 
-**写入与读取**　processor 在内存中准备好每批 Trace 和本地 Metric 后，分别创建正式文件，整批写入并关闭。导出目录中无需临时文件、硬链接或重命名。写入期间文件名可能已可见。请在 processor 日志出现对应路径的 `Process output file written` 后，或 `msmonitor collect stop` 成功返回后读取。使用自动同步时，还需等待目标端同步完成。
-
 <details>
 <summary>Trace 分文件与保留规则</summary>
 
 每个 Rank 独立写出 Trace，无需等待其他 Rank。默认每份最多包含 10 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，如 `step_1/msmonitor_trace_<pid>_<timestamp>_0.json.gz`。
 
-默认使用 gzip 级别 1，在内存中分块压缩并缓存一份压缩后的 Trace。设置 `--compress off` 时会缓存整份未压缩的 Trace。内存紧张时，可减小 `--trace-steps-per-file`。
+导出 Trace 时，若内存紧张，建议保留默认的 gzip 压缩并减小 `--trace-steps-per-file`。
 
 同时导出 Trace 和 Metric 时，如果某个 Rank 的 Trace 导出失败，processor 会记录错误并停用该 Rank 的 Trace，尚未写出的 Trace 会被丢弃。只要 Metric 输出正常，该 Rank 仍会继续写入或上报指标。重建该 Rank 的处理线程时会重新尝试导出 Trace。
 
@@ -302,7 +300,7 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 
 保留份数相同时，按单步分文件会缩短可回溯的步数范围。本地 Trace 清理后，Grafana 中仍可能查到对应的历史指标。
 
-执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可复制或上传本地交付件。若命令超时，请按[停止采集](msmonitor_instruct.md#停止采集)中的说明重试。
+执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可读取、复制或上传本地文件。使用自动同步时，请等同步完成后再读取目标端文件。若命令超时，请按[停止采集](msmonitor_instruct.md#停止采集)中的说明重试。
 
 确认训练端停写后，processor 会解析末尾缺少换行符的完整 JSON。若尾行残缺，processor 会记录文件名和行号，导出已经读到的有效数据，并将尚未确认完成的 Step 标记为 `complete=false`。命令会报告出错的 Rank。
 
@@ -353,7 +351,7 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 默认将指标保存到 `<output-dir>/<job-id>/metric`。指定 `--metric-dir` 后，保存到 `<metric-dir>/<job-id>`。指定 `--remote-write-url` 时只上报指标，不生成本地指标文件。
 
-每个全局 Rank 独立在内存中缓存指标，每个 Step 对应一行 JSONL。达到 `--metric-step-per-file` 指定的步数或停止采集时，一次写出整批记录，关闭后不再追加。设为 `1` 可逐步导出。指标始终不压缩，`--compress` 仅控制 Trace。
+每个全局 Rank 独立导出指标，每个 Step 对应一行 JSONL。达到 `--metric-step-per-file` 指定的步数或停止采集时，生成一份文件。设为 `1` 可逐步导出。指标始终不压缩，`--compress` 仅控制 Trace。
 
 目录名取实际首尾步号，只有一步时写作 `step_1`。以作业 `job_1` 的 Rank 0 按默认配置每 10 步一份、采集 23 步后停止为例。
 
@@ -365,7 +363,7 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 要查看上例中 Rank 0 的 Step 22，请在 `step_21_23` 中查找 `msmonitor_metric_*_0.jsonl`，再读取 `step` 为 `22` 的记录。Metric 和 Trace 独立分批导出，步号范围和导出时间可能不同。
 
-本地指标沿用 Trace 的[文件命名、写入与读取规则](#41-文件组织与查看方式)。
+本地指标沿用 Trace 的[文件命名和重启规则](#41-文件组织与查看方式)。
 
 `msmonitor collect stop` 成功返回后即可读取各 Rank 的最后一批指标。各 Rank 实际采集的首末步不同，目录范围也会不同。直接关闭服务时，未确认完成的 Step 标记为 `complete=false`。若 processor 异常退出，内存中尚未写出的指标可能丢失。
 
