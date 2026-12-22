@@ -1,32 +1,20 @@
 # Grafana 查询性能测试
 
-工具支持纯 Python 造数、L1 演示、静态卡数扩展及新旧后端对照。已有完整算子数据时可执行 [L2 和 L3 查询对照](#l2-和-l3-查询对照)。在本目录执行命令。
-
-## 离线生成
-
-仅需 Python 3 标准库。默认 16 卡、每节点 8 卡、100 步、3 轮心跳。每步从共同起点开始，各 Rank 提前 0～5% 完成并等待下一步，结束时间精度为毫秒。相同参数和固定结束时间可复现。每个 Rank 的每项指标按最多 500 步一行生成。
-
-```bash
-python3 generate.py --ranks 10240 --steps 100 --dry-run
-python3 generate.py --job example --end 1797337440000 --output /tmp/l1.jsonl
-python3 generate.py --help
-python3 -m unittest test_synthetic
-```
-
-默认将数据写入标准输出，清单写入标准错误。只有显式传入 `--import-local` 才向所在环境的本机 vminsert 租户 10 导入，限隔离测试容器内使用。
+在本目录执行命令。`run.sh` 支持演示、独立接口计时、Chromium 首屏测试和新旧后端对照。每次运行会创建一个隔离的 Center 容器，自动生成并导入数据，无需训练作业或已有数据卷。默认后端为工作区的 `deploy/center/query`，修改查询代码后可以复用已有镜像。
 
 ## 一键运行
 
-需要 Linux、Bash、Python 3、curl、Docker 和带 Grafana 的 Center 镜像。容器仅绑定回环地址，使用测试镜像的默认 admin 账号和密码。默认加载工作区查询后端。演示和仅接口测试不需要 Node.js。
+需要 Linux、Bash、Python 3、curl、Docker 和带相应 Grafana 看板的 Center 镜像。容器仅绑定回环地址，使用测试镜像的默认 admin 账号和密码。演示和仅接口测试不需要 Node.js。
 
 ```bash
 export CENTER_IMAGE=msmonitor-center:master-c22938a69d73
 
-# 16 卡历史数据及持续心跳，打开打印的链接，Ctrl+C 停止并清理
-bash run.sh --mode demo
+# 16 卡历史数据及持续心跳，打开打印的三个链接，Ctrl+C 停止并清理
+bash run.sh --mode demo --level all --ranks 16 --steps 100
 
-# 仅接口，默认 7 档卡数，每档 100 步、3 轮
-bash run.sh --pages 0
+# 只测独立接口，每组默认 3 轮
+bash run.sh --level l2 --ranks 10240 --steps 100 --pages 0
+bash run.sh --level l3 --ranks 10240 --steps 100 --pages 0
 
 # 浏览器测试额外依赖，已配置 Playwright 时可跳过安装
 D=$(mktemp -d)
@@ -34,24 +22,56 @@ export NODE_PATH="$D/node_modules" PLAYWRIGHT_BROWSERS_PATH="$D/browsers"
 npm install --prefix "$D" --ignore-scripts playwright-core@1.55.0
 node "$NODE_PATH/playwright-core/cli.js" install chromium --only-shell
 
-# 默认测试三轮单独 overview 和一轮首屏，页面同时测四个接口
-bash run.sh --mode performance --scenario scale --level l1
-bash run.sh --ranks 10240 --steps 100 --runs 1 --pages 3
+# 同一作业依次测三个看板，每档 1 轮独立接口，每个看板 1 轮首屏
+bash run.sh --mode performance --level all --ranks '16 10240' --steps 100 --runs 1 --pages 1
 ```
 
-默认端口 28300，可用 `--port` 修改。默认 CPU 配额取本机可用核数和 12 的较小值，内存上限 32 GiB，可通过 `BENCH_CPUS`、`BENCH_MEMORY` 覆盖。用 `--ranks '128 1024 2049'` 指定卡数序列。每档一个作业，共用本轮空容器。脚本退出时停止并删除本轮容器，报告保存在打印的 `runs/<版本>-<随机编号>/report.md`。原始记录包括镜像、后端校验和、参数、回读数量、接口及首屏明细。校验失败返回非零。
+| `--level` | 生成的数据 | 通过 Grafana 代理独立计时的接口 |
+|---|---|---|
+| `l1`（默认） | Step、迭代耗时、有效性和时间边界 | `overview` |
+| `l2` | Step、通信域、Host 和 Device Range、五项活动覆盖率 | `groups`、`ranges`、`coverage-duration`、`coverage-ranks` |
+| `l3` | Step、通信域、两类算子的分流统计和 KDE 分簇 | `groups`、`operator-trend-options`、`operator-rank-options`、`operator-ranks`、两类各自的 `operator-trends`、`kde-options`、`kde` |
+| `all` | 三层共用一份 Step 和通信域数据 | 以上 14 组，公共接口只测一次 |
+
+每个 Rank 属于一个节点内的 TP 组和一个跨节点的 DP 组。L2 生成 dataloader、forward 和 backward。L3 生成 MatMulV2、FlashAttentionScore、hcom_allReduce_ 和 hcom_reduceScatter_，合计 6 个算子与流的组合，每个组合有两个分簇。Rank 表使用最后一步，趋势覆盖所有步骤，KDE 使用最后一步的 Rank 0。合成数据便于复现，不同于下文保留 59 种算子的历史作业回放，两者耗时不可直接对比。
+
+默认端口 28300，可用 `--port` 修改。CPU 配额取本机可用核数和 12 的较小值，内存上限 32 GiB，可通过 `BENCH_CPUS`、`BENCH_MEMORY` 覆盖。性能模式默认依次生成 128、1024、2048、2049、4096、8192、10240 卡作业，每档一个作业，共用本轮空容器。建议先用 `--ranks 16` 试跑。10,240 卡、100 步的 `all` 作业含 1,392,640 条时序和 137,236,480 个样本，导入和回读需要几分钟。
+
+### 如何看结果
+
+脚本在计时前按每批最多 256 个 Rank 导入和回读全部时序，最多使用 4 个并行进程，核对每个标签组合的样本数。浏览器导航前单独补三轮心跳，计时期间停止写入。每档默认 3 轮独立接口和每个所选看板 1 轮首屏。`--pages 0` 跳过浏览器。首屏计时从导航开始，到所需面板渲染完成，页面内各接口并发执行。
+
+- L1 检查 Step 趋势、单 Rank 趋势、最近上报及节点在线数。
+- L2 等待两张图、Rank 表和渐进查询完成。渐进查询从首次请求计至最终完整响应，检查每步的 Range 名称、覆盖字段和实报 Rank 数。
+- L3 记录 Step 选择器和默认 Rank 的查询耗时，等待两张算子趋势图、Rank 图和两类 KDE 组件，检查计算与通信算子、实报 Rank 数、流、簇数量和调用次数。L2 和 L3 均等待通信域响应完整返回后再结束首屏计时，并校验通信域成员和 Rank 表首页的各项耗时。
+
+输出目录为 `runs/<版本>-<随机编号>/`。查看 `report.md` 中各项的有效轮次和耗时中位数。请求失败、缺失或数据不完整时脚本返回非零，失败样本不计入中位数。`api.jsonl` 和 `pages.jsonl` 保留请求与页面明细，`jobs.jsonl`、`readback.jsonl` 和 `environment.txt` 分别记录造数清单、回读数量及镜像和后端校验和。退出时脚本停止并删除本轮容器。
 
 ## 新旧后端对比
 
 ```bash
 end=$(($(date +%s%3N) - 120000))
-bash run.sh --backend image --end "$end"
-bash run.sh --backend current --end "$end"
+args=(--level all --ranks 1024 --steps 100 --end "$end")
+bash run.sh --backend image "${args[@]}"
+bash run.sh --backend current "${args[@]}"
 # 将两个目录替换为上方命令输出的实际路径
 python3 compare.py runs/image-XXXXXXXX runs/current-XXXXXXXX
 ```
 
-`image` 使用镜像内置后端，`current` 只读挂载工作区后端。两次使用同一个镜像、种子和绝对时间。查询结束点逐轮移动 1 毫秒，避开相同结果缓存。历史窗口距当前至少两分钟，避免触发近实时增量复用。请保持时间在数据库保留期和 recent 查询的近 7 天内。计时前回读全部 Step 序列，导航前单独补三轮心跳，计时期间停止写入。对比脚本要求两组清单和首轮逐步聚合结果一致，并拒绝无效样本。
+`image` 使用镜像内置后端，`current` 只读挂载工作区后端。两次使用同一个镜像、层级、种子和绝对时间。查询结束点逐轮移动 1 毫秒，避开完全相同的结果缓存，历史分片仍可复用。历史窗口距当前至少两分钟，避免触发近实时增量复用。请保持时间在数据库保留期和 recent 查询的近 7 天内。对比脚本要求造数清单、有效轮次和所有独立接口的首轮结果一致，浮点数允许微小误差。
+
+## 离线生成
+
+仅需 Python 3 标准库。默认 16 卡、每节点 8 卡、100 步、3 轮心跳。每步从共同起点开始，各 Rank 提前 0～5% 完成并等待下一步，结束时间精度为毫秒。相同参数和固定结束时间可复现。每个 Rank 的每项指标按最多 500 步一行生成。
+
+```bash
+python3 generate.py --level all --ranks 10240 --steps 100 --beats 0 --dry-run
+python3 generate.py --level l3 --job example --end 1797337440000 --output /tmp/l3.jsonl
+python3 generate.py --help
+python3 -m unittest test_synthetic test_query_bench test_levels
+```
+
+默认将 VictoriaMetrics JSON Lines 数据写入标准输出，清单写入标准错误。只有显式传入 `--import-local` 才向所在环境的本机 vminsert 租户 10 导入，限隔离测试容器内使用。
 
 ## L1 性能目标
 
@@ -71,9 +91,9 @@ python3 compare.py runs/image-XXXXXXXX runs/current-XXXXXXXX
 
 按卡数、查询窗口和写入场景分别记录结果。超时、报错或仅保留旧数据的面板均记为失败。默认三轮测试仅用于快速回归，样本不足以验收 P95。
 
-## L2 和 L3 查询对照
+## 使用已有作业对照 L2 和 L3 查询
 
-`query_bench.py` 只读取隔离测试中心内已有的静态作业。作业需包含连续 Step、Range、覆盖率及两类算子数据，所选算子在每一步都应由全部 Rank 上报。`generate.py` 目前生成 L1 指标，不能直接用于此测试。
+`query_bench.py` 只读取隔离测试中心内已有的静态作业。作业需包含连续 Step、Range、覆盖率及两类算子数据，所选算子在每一步都应由全部 Rank 上报。如需自行造数，可在演示模式中选择 `--level all`，使用清单中的时间窗、作业名和步数。
 
 在本目录运行以下命令。将容器名、作业名、闭区间起止时间（Unix 毫秒）、卡数、步数、最后一个 Step 和实际算子名换成测试数据对应的值。
 
@@ -86,7 +106,9 @@ docker exec -e PYTHONPATH=/app "$container" python /tmp/query_bench.py \
   --kernel MatMulV2 --communication hcom_allReduce_ --native
 ```
 
-每行记录一组查询。数组中两个数依次为本次测试的第一次调用和立即重复调用耗时，单位为秒。首次调用前数据库或服务可能已有缓存。脚本检查 Step、各步 Rank 数、单步表总数、首页长度和算子存在性。启用 `--native` 还会比较 Python 和 HTTP 返回值，浮点数相对容差为 `1e-10`，绝对容差为 `1e-9`。旧版中心不支持 Python 接口，去掉 `--native` 即可只测 HTTP。
+每行记录一组查询。数组中两个数依次为本次测试的第一次调用和立即重复调用耗时，单位为秒。首次调用前数据库或服务可能已有缓存。脚本检查 Step、各步 Rank 数、单步表总数、首页长度和算子存在性。对 Rank 表首页的每一行，L2 检查计算、通信、重叠、未掩盖通信及空闲五项时长，L3 检查指定计算和通信算子的耗时。各项均须为有限的非负数，允许为零。
+
+启用 `--native` 还会比较 Python 和 HTTP 返回值，浮点数相对容差为 `1e-10`，绝对容差为 `1e-9`。旧版中心不支持 Python 接口，去掉 `--native` 即可只测 HTTP。
 
 ### 10,240 Rank 实测记录
 

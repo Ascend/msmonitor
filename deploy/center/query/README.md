@@ -57,12 +57,14 @@ HTTP 使用 GET。将下表中的 Python 方法名的下划线替换为短横线
 | 最近上报和节点 | `recent`、`nodes` | 只传 `job` |
 | L1 | `overview`、`rank_trend` | `job, start, end`，单卡另传 `rank`。Python 的 `all_steps` 对应 HTTP 的 `all` |
 | 成员与筛选 | `groups`、`rank_search`、`group_search` | 搜索支持 `q, limit`。分组搜索另传 `step, mode`，HTTP 用 `list` 表示 `mode` |
-| L2 | `ranges`、`coverage_duration`、`coverage_ranks` | 可指定 `ranks`、`selections`。Rank 表省略 `step` 时使用最近上报的 Step |
+| L2 | `ranges`、`coverage_duration`、`coverage_ranks` | 可指定 `ranks=[0,2]`、`selections`。Rank 表省略 `step` 时使用最近上报的 Step |
 | L3 算子趋势 | `operator_trend_options`、`operator_trends` | 趋势传 `kind` 和算子名列表 `operators` |
-| L3 单步对比 | `operator_rank_options`、`operator_ranks` | 传 `step`，可用 `ranks="0,2-15"`。对比传 `operators={"Kernel":["MatMulV2"]}` |
+| L3 单步对比 | `operator_rank_options`、`operator_ranks` | 传 `step`，可用 `ranks=[0,2]` 或区间 `ranks="0,2-15"`。对比传 `operators={"Kernel":["MatMulV2"]}` |
 | L3 耗时分布 | `kde_options`、`kde` | 传 `step, rank, kind`，分布查询另传 `operator` |
 
 - L2、L3 和成员查询均需 `job, start, end`。通信域筛选可传 `selections=[{"framework":"dp"}]` 或 `[{"group":"分组 ID"}]`。不指定时查全作业。
+- Python 的 `ranks=[0,2]` 对应 HTTP 查询参数 `ranks=%5B0%2C2%5D`。省略 `ranks` 或传空数组表示不限制 Rank。兼容看板使用的逗号分隔格式，如 `ranks=0,2`。
+- 时间戳、Step、Rank、页码、每页条数和搜索数量接受非负整数或相应的十进制整数字符串。浮点数和布尔值会触发参数错误。
 - 两种 Rank 表均支持 `sort, order, page, page_size`，页码从 1 开始。L2 每页默认 64 条、最多 200 条，L3 默认 32 条、最多 64 条。
 - `ranges` 和 `coverage_duration` 默认一次返回全部结果。启用 `progressive=true` 后，若 `partial` 为真，需使用相同参数继续请求，直到获得完整快照。不要拼接多次返回的行。
 - Python 参数校验失败会抛出 `ValueError`，HTTP 返回 400。访问指标存储失败时抛出 `query.prometheus.PrometheusError`，HTTP 返回 502。

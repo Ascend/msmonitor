@@ -64,6 +64,9 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
         try {
           const data = await resp.json();
           row.done = Date.now() - start;
+          // Keep the final synthetic responses for the same checks as standalone API runs.
+          if (item.period && level !== "l1" && !data.partial) row.data = data;
+          if (data.partial) row.partial = true;
           if (data.total !== undefined) row.total = data.total;
           if (u.searchParams.has("kind")) row.kind = u.searchParams.get("kind");
           if (data.rows?.length)
@@ -127,6 +130,17 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
             document.querySelectorAll(".msm-kde").length >= 2
           );
         }, level);
+        // With cached trends the plots can render before the communication
+        // group selector receives its data. Keep the page open through the body.
+        if (level !== "l1" && !(await page.locator(".msm-error").count())) {
+          if (!requests.some((row) => row.path === "groups" && row.job === job)) {
+            await page.waitForResponse((resp) => {
+              const u = new URL(resp.url());
+              return u.pathname.endsWith("/summary/groups") && u.searchParams.get("job") === job;
+            }, { timeout: Math.max(1, 65000 - (Date.now() - start)) });
+          }
+          await Promise.all(pending);
+        }
         await page.evaluate(
           () =>
             new Promise((r) =>

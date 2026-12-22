@@ -49,7 +49,11 @@ def dispatch(service, path, params):
     selections = json.loads(arg("selections")) if arg("selections") else None
     if arg("selections") and selections is None:
         raise ValueError("selections 必须是非空列表")
-    ranks, step = arg("ranks"), arg("step") or None
+    # Grafana sends a text filter. Other HTTP clients can send a JSON array.
+    ranks = arg("ranks")
+    if ranks.lstrip().startswith("["):
+        ranks = json.loads(ranks)
+    step = arg("step") or None
     if path in ("ranges", "coverage-duration"):
         query = service.ranges if path == "ranges" else service.coverage_duration
         return query(*window, ranks=ranks, selections=selections, progressive=arg("progressive") == "true")

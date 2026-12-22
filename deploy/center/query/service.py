@@ -12,11 +12,12 @@
 
 import os
 import re
+from collections.abc import Iterable, Mapping
 from functools import partial
 
 from .l2 import Selection
 from .l2_ranks import FIELDS as COVERAGE_FIELDS
-from .operator_ranks import rank_intervals, selected_operators
+from .operator_ranks import merge_intervals, rank_intervals, selected_operators
 from .operator_trends import OPERATOR_KINDS
 from .prometheus import Prometheus
 from .summary import Summary
@@ -29,22 +30,26 @@ def setting_metric(name):
     return value
 
 
-def milliseconds(text):
-    if text is None:
-        raise ValueError("缺少时间、Step 或 Rank")
-    value = int(text)
-    if value < 0:
-        raise ValueError("时间范围无效")
+def nonnegative_integer(value, field):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        return int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field} 必须为非负整数")
     return value
 
 
-def rank_ids(text):
-    if isinstance(text, str):
-        text = filter(None, re.split(r"[ ,，]+", text.strip()))
-    values = {int(part) for part in text}
-    if any(value < 0 for value in values):
-        raise ValueError("Rank 必须为非负整数")
-    return values
+def rank_ids(ranks):
+    if isinstance(ranks, str):
+        ranks = filter(None, re.split(r"[ ,，]+", ranks.strip()))
+    elif not isinstance(ranks, Iterable) or isinstance(ranks, (Mapping, bytes, bytearray)):
+        raise ValueError("ranks 必须是 Rank 列表或字符串")
+    return {nonnegative_integer(rank, "Rank") for rank in ranks}
+
+
+def operator_rank_filter(ranks):
+    if isinstance(ranks, str):
+        return rank_intervals(ranks)
+    return merge_intervals((rank, rank) for rank in rank_ids(ranks))
 
 
 def domain_selections(items, allow_source=False):
@@ -79,10 +84,11 @@ def one_domain(items):
 def pagination(order, page, size, by_rank, max_size):
     if order is None:
         order = "asc" if by_rank else "desc"
-    size = int(size)
-    if order not in ("asc", "desc") or not 1 <= size <= max_size:
+    page = nonnegative_integer(page, "page")
+    size = nonnegative_integer(size, "page_size")
+    if order not in ("asc", "desc") or page < 1 or not 1 <= size <= max_size:
         raise ValueError("Rank 表的排序或分页参数无效")
-    return order == "desc", int(page), size
+    return order == "desc", page, size
 
 
 def scope_for(job):
@@ -92,7 +98,7 @@ def scope_for(job):
 
 
 def time_range(start, end):
-    start, end = milliseconds(start), milliseconds(end)
+    start, end = nonnegative_integer(start, "start"), nonnegative_integer(end, "end")
     if start > end:
         raise ValueError("时间范围无效")
     return start, end
@@ -160,7 +166,7 @@ class QueryService:
 
     def rank_trend(self, job, start, end, rank, *, all_steps=False):
         window = self._window(job, start, end)
-        return {"rows": self.summary.rank_trend(*window, milliseconds(rank), all_steps)}
+        return {"rows": self.summary.rank_trend(*window, nonnegative_integer(rank, "Rank"), all_steps)}
 
     def groups(self, job, start, end):
         return {"groups": self.summary.group_list(*self._window(job, start, end))}
@@ -202,7 +208,7 @@ class QueryService:
             raise ValueError("Rank 表的排序或分页参数无效")
         return self.summary.coverage_ranks.query(
             *window,
-            milliseconds(step) if step is not None else None,
+            nonnegative_integer(step, "Step") if step is not None else None,
             rank_ids(ranks),
             domain_selections(selections),
             self._history(window),
@@ -211,22 +217,24 @@ class QueryService:
         )
 
     def rank_search(self, job, start, end, *, q="", limit=20):
-        if not 1 <= int(limit) <= 100:
+        limit = nonnegative_integer(limit, "limit")
+        if not 1 <= limit <= 100:
             raise ValueError("Rank 搜索数量必须在 1 到 100 之间")
-        return self.summary.search_ranks(*self._window(job, start, end), q.strip(), int(limit))
+        return self.summary.search_ranks(*self._window(job, start, end), q.strip(), limit)
 
     def group_search(self, job, start, end, step, mode, *, selections=None, framework=None, q="", limit=20):
-        if mode not in ("frameworks", "groups", "ranks") or not 1 <= int(limit) <= 64:
+        limit = nonnegative_integer(limit, "limit")
+        if mode not in ("frameworks", "groups", "ranks") or not 1 <= limit <= 64:
             raise ValueError("分组搜索类型或数量无效")
         window = self._window(job, start, end)
         return self.summary.operator_ranks.search(
             *window,
-            milliseconds(step),
+            nonnegative_integer(step, "Step"),
             mode,
             one_domain(selections),
             framework,
             q.strip(),
-            int(limit),
+            limit,
             self._history(window),
         )
 
@@ -234,9 +242,9 @@ class QueryService:
         window = self._window(job, start, end)
         return self.summary.operator_ranks.options(
             *window,
-            milliseconds(step),
+            nonnegative_integer(step, "Step"),
             one_domain(selections),
-            rank_intervals(ranks),
+            operator_rank_filter(ranks),
             self._history(window),
         )
 
@@ -262,9 +270,9 @@ class QueryService:
             raise ValueError("Rank 算子排序字段无效")
         return self.summary.operator_ranks.query(
             *window,
-            milliseconds(step),
+            nonnegative_integer(step, "Step"),
             one_domain(selections),
-            rank_intervals(ranks),
+            operator_rank_filter(ranks),
             ops,
             field,
             *pagination(order, page, page_size, field is None, 64),
@@ -289,11 +297,15 @@ class QueryService:
 
     def kde_options(self, job, start, end, step, rank, *, kind="Kernel"):
         return self.summary.kde_options(
-            *self._window(job, start, end), milliseconds(step), operator_kind(kind), kde_rank(rank)
+            *self._window(job, start, end), nonnegative_integer(step, "Step"), operator_kind(kind), kde_rank(rank)
         )
 
     def kde(self, job, start, end, step, rank, operator, *, kind="Kernel"):
         profiles = self.summary.kde(
-            *self._window(job, start, end), milliseconds(step), operator_kind(kind), kde_rank(rank), operator
+            *self._window(job, start, end),
+            nonnegative_integer(step, "Step"),
+            operator_kind(kind),
+            kde_rank(rank),
+            operator,
         )
         return {"profiles": profiles}

@@ -3,8 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 image=${CENTER_IMAGE:-}
 ranks=""
+level=l1
 usage() {
     echo "Usage: bash run.sh --image CENTER_IMAGE [--mode demo|performance] [--backend current|image]"
+    echo "       [--level l1|l2|l3|all]  (default l1)"
     echo "       [--port 28300] [--ranks '128 1024 ...'] [--steps 100] [--seed 42] [--end UNIX_MS]"
     echo "       [--runs 3] [--pages 1]  (0 pages for API only)"
 }
@@ -22,7 +24,7 @@ while (($#)); do
     case "$1" in
         --image) image=$2 ;;
         --mode) mode=$2 ;;
-        --level) [[ $2 == l1 ]] || exit 2 ;;
+        --level) level=$2 ;;
         --scenario) [[ $2 == scale ]] || exit 2 ;;
         --ranks) ranks=$2 ;;
         --steps) steps=$2 ;;
@@ -41,7 +43,7 @@ if [[ $mode == demo ]]; then
 else
     ranks=${ranks:-"128 1024 2048 2049 4096 8192 10240"}
 fi
-if [[ -z $image || ! $runs =~ ^[1-9][0-9]*$ || ! $pages =~ ^(0|[1-9][0-9]*)$ ||
+if [[ ! $level =~ ^(l1|l2|l3|all)$ || -z $image || ! $runs =~ ^[1-9][0-9]*$ || ! $pages =~ ^(0|[1-9][0-9]*)$ ||
       ! $GRAFANA_PORT =~ ^[1-9][0-9]*$ || ! $steps =~ ^[1-9][0-9]*$ ||
       ! $end =~ ^[1-9][0-9]*$ || ! $seed =~ ^-?[0-9]+$ ||
       ! $ranks =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ||
@@ -49,6 +51,8 @@ if [[ -z $image || ! $runs =~ ^[1-9][0-9]*$ || ! $pages =~ ^(0|[1-9][0-9]*)$ ||
     usage >&2
     exit 2
 fi
+levels=("$level")
+if [[ $level == all ]]; then levels=(l1 l2 l3); fi
 read -ra sizes <<< "$ranks"
 if [[ $(printf '%s\n' "${sizes[@]}" | sort -u | wc -l) != ${#sizes[@]} ]]; then
     echo "Duplicate Rank count" >&2
@@ -77,8 +81,9 @@ trap 'docker stop "$cid" >/dev/null' EXIT
 docker inspect "$cid" --format '{{.Image}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' > "$out/environment.txt"
 docker exec "$cid" sh -ec '
     cd /app/query 2>/dev/null || cd /opt/msmonitor-visualization/backend
-    sha256sum summary.py l2.py
+    sha256sum ./*.py
 ' >> "$out/environment.txt"
+docker cp workload.py "$cid:/tmp/workload.py"
 docker cp generate.py "$cid:/tmp/generate.py"
 for i in {1..90}; do
     if curl -fs "$host/api/health" > "$out/health.json"; then break; fi
@@ -86,26 +91,36 @@ for i in {1..90}; do
 done
 curl -fsS "$host/api/health" >/dev/null
 generate() {
-    docker exec "$cid" python /tmp/generate.py --import-local --job "s$1" --ranks "$1" --seed "$seed" "${@:2}"
+    docker exec "$cid" python /tmp/generate.py --import-local --level "$level" --job "s$1" --ranks "$1" --seed "$seed" "${@:2}"
 }
 for n in "${sizes[@]}"; do
+    echo "Importing $level, $n ranks, $steps steps"
     generate "$n" --steps "$steps" --end "$end" --beats 0 | tee -a "$out/jobs.jsonl"
 done
+echo "Checking stored series and sample counts"
 docker cp readback.py "$cid:/tmp/readback.py"
 docker exec -i "$cid" python /tmp/readback.py < "$out/jobs.jsonl" | tee "$out/readback.jsonl"
 if [[ $mode == demo ]]; then
     generate "$ranks" --heartbeat-only
     start=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["start"])' < "$out/jobs.jsonl")
-    echo "$host/d/msmonitor-l1?var-job=s$ranks&from=$start&to=$((end+1))"
+    for dashboard in "${levels[@]}"; do
+        url="$host/d/msmonitor-$dashboard?var-job=s$ranks&from=$start&to=$((end+1))&refresh=off"
+        if [[ $dashboard == l3 ]]; then url+="&var-step=$steps"; fi
+        echo "$url"
+    done
     echo "Ctrl+C to stop"
     while sleep 15; do generate "$ranks" --heartbeat-only --beats 1 >/dev/null; done
 fi
+printf '{"runs":%s,"pages":%s}\n' "$runs" "$pages" > "$out/config.json"
 python3 scale.py "$out/jobs.jsonl" "$runs" "$out" | tee "$out/api.jsonl"
 for ((i=0; i<pages; i++)); do
     for n in "${sizes[@]}"; do
         generate "$n" --heartbeat-only --end "$(($(date +%s%3N)-2000))" >> "$out/beats.jsonl"
         sleep 4
-        PAGE_RUN=$i node browser.cjs "$out/jobs.jsonl" "s$n/$steps" | tee -a "$out/pages.jsonl"
+        specs=""
+        for dashboard in "${levels[@]}"; do specs+="s$n/$steps/$dashboard,"; done
+        echo "Browser run $((i+1)) ${specs%,}"
+        PAGE_RUN=$i node browser.cjs "$out/jobs.jsonl" "${specs%,}" >> "$out/pages.jsonl"
     done
 done
 python3 scale_report.py "$out" "$runs" "$pages"

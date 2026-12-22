@@ -10,20 +10,94 @@
 
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center"), *sys.path]):
     from query import QueryService
     from query.l2 import COVERAGE, DURATION, STEP
     from query.operator_trends import OP_STEP, OP_TOTAL
     from query.prometheus import Prometheus
-    from query.server import dispatch as dispatch_request
+    from query.server import Handler, dispatch as dispatch_request
     from query.summary import Summary
 
 
 def batch_ranks(matchers):
     return {int(x) for x in matchers["rank=~"].removeprefix("0*(").removesuffix(")").split("|")}
+
+
+def http_get(service, endpoint, **params):
+    query = urlencode({"job": "train", "from": "0", "to": "100", **params})
+    server = SimpleNamespace(service=service, requests=nullcontext())
+    request = SimpleNamespace(server=server, path=f"/summary/{endpoint}?{query}", respond=Mock())
+    Handler.do_GET(request)
+    return request.respond.call_args.args
+
+
+class QueryParameterTest(unittest.TestCase):
+    def setUp(self):
+        self.summary = Mock()
+        self.service = QueryService(summary=self.summary)
+
+    def test_l2_rank_lists_match_native_and_legacy_requests(self):
+        for endpoint in ("ranges", "coverage-duration", "coverage-ranks"):
+            backend = self.summary.coverage_ranks.query if endpoint == "coverage-ranks" else self.summary.l2
+            backend.side_effect = lambda *args, **kwargs: sorted(args[4])
+            query = getattr(self.service, endpoint.replace("-", "_"))
+            expected = query("train", 0, 100, ranks=[2, 0, 2])
+            self.assertEqual(expected, [0, 2])
+            for ranks in ("[2, 0, 2]", "0,2", "0，2", "0 2"):
+                with self.subTest(endpoint=endpoint, ranks=ranks):
+                    self.assertEqual(http_get(self.service, endpoint, ranks=ranks), (200, expected))
+            self.assertEqual(http_get(self.service, endpoint, ranks="[]"), (200, []))
+
+    def test_operator_rank_lists_preserve_interval_semantics(self):
+        self.summary.operator_ranks.options.side_effect = lambda *args: args[5]
+        self.summary.operator_ranks.query.side_effect = lambda *args: args[5]
+        expected = self.service.operator_rank_options("train", 0, 100, 8, ranks=[0, 2, 3])
+        self.assertEqual(expected, ((0, 0), (2, 3)))
+        for ranks in ("[0, 2, 3]", "0,2-3", "0，2-3"):
+            self.assertEqual(http_get(self.service, "operator-rank-options", step=8, ranks=ranks), (200, expected))
+            response = http_get(self.service, "operator-ranks", step=8, ranks=ranks, operators='{"Kernel":["MatMul"]}')
+            self.assertEqual(response, (200, expected))
+
+    def test_invalid_rank_lists_return_400_before_query(self):
+        for ranks in ("[0,", "[1.9]", "[-0.5]", "[-1]", "[true]", "[null]", "[[2]]", "[{}]", "0,2.9"):
+            for endpoint in ("coverage-ranks", "operator-rank-options"):
+                with self.subTest(endpoint=endpoint, ranks=ranks):
+                    self.assertEqual(http_get(self.service, endpoint, step=8, ranks=ranks)[0], 400)
+        self.assertFalse(self.summary.mock_calls)
+
+    def test_http_integer_arguments_preserve_zero_step_and_reject_invalid_pages(self):
+        self.summary.coverage_ranks.query.side_effect = lambda *args: (args[3], args[-2], args[-1])
+        result = http_get(self.service, "coverage-ranks", step=0, page=1, page_size=2)
+        self.assertEqual(result, (200, (0, 1, 2)))
+        for params in ({"step": "2.9"}, {"page": "0"}, {"page_size": "1.5"}):
+            self.assertEqual(http_get(self.service, "coverage-ranks", **params)[0], 400)
+        self.summary.coverage_ranks.query.assert_called_once()
+
+    def test_native_integer_arguments_reject_coercion(self):
+        service = self.service
+        window = "train", 0, 100
+        for value in (2.9, -0.5, 1.0, True, False, "1.5"):
+            for query, args, options in (
+                (service.overview, ("train", value, 100), {}),
+                (service.overview, ("train", 0, value), {}),
+                (service.rank_trend, window, {"rank": value}),
+                (service.coverage_ranks, window, {"step": value}),
+                (service.ranges, window, {"ranks": [0, value]}),
+                (service.operator_rank_options, window, {"step": 1, "ranks": [value]}),
+                (service.coverage_ranks, window, {"page": value}),
+                (service.coverage_ranks, window, {"page_size": value}),
+                (service.rank_search, window, {"limit": value}),
+                (service.group_search, window, {"mode": "groups", "step": 1, "limit": value}),
+            ):
+                with self.subTest(method=query.__name__, args=args, options=options), self.assertRaises(ValueError):
+                    query(*args, **options)
+        self.assertFalse(self.summary.mock_calls)
 
 
 class QueryServiceTest(unittest.TestCase):

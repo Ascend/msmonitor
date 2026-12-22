@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from urllib.request import ProxyHandler, build_opener
 
 LOCAL_HTTP = build_opener(ProxyHandler({}))
+COVERAGE_FIELDS = ("kernel_active", "communication", "overlap", "uncovered_communication", "observed_free")
 
 
 def http_query(job, start, end, path, options):
@@ -30,28 +31,62 @@ def equivalent(a, b):
     return a == b
 
 
-def cases(args):
-    operators = {"Kernel": [args.kernel], "Communication": [args.communication]}
+def requested_operators(args):
+    return {"Kernel": [args.kernel], "Communication": [args.communication]}
+
+
+def l2_cases(args):
     yield "ranges", {}
     yield "coverage-duration", {}
     yield "coverage-ranks", {"step": args.last}
+
+
+def l3_cases(args):
+    operators = requested_operators(args)
     yield "operator-rank-options", {"step": args.last}
     yield "operator-ranks", {"step": args.last, "operators": operators}
     for kind, names in operators.items():
         yield "operator-trends", {"operators": names, "kind": kind}
 
 
+def cases(args):
+    yield from l2_cases(args)
+    yield from l3_cases(args)
+
+
+def valid_duration(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def valid_rank_row(row, operators):
+    if not isinstance(row, dict):
+        return False
+    values = row.get("values")
+    if not isinstance(values, dict):
+        return False
+    if operators is None:
+        return all(valid_duration(values.get(field)) for field in COVERAGE_FIELDS)
+    for kind, names in operators.items():
+        durations = values.get(kind)
+        if not isinstance(durations, dict) or not all(valid_duration(durations.get(name)) for name in names):
+            return False
+    return True
+
+
 def valid(args, path, options, result):
-    if path == "operator-rank-options":
+    if path in ("operator-rank-options", "operator-trend-options"):
         types = result["operators"]
         return args.kernel in types["Kernel"] and args.communication in types["Communication"]
     if path.endswith("-ranks"):
-        size = 64 if path == "coverage-ranks" else 32
+        coverage = path == "coverage-ranks"
+        size = 64 if coverage else 32
+        operators = None if coverage else requested_operators(args)
         return (
             result["step"] == args.last
             and result["total"] == args.ranks
-            and result.get("reported", args.ranks) == args.ranks
+            and (coverage or result.get("reported") == args.ranks)
             and len(result["rows"]) == min(size, args.ranks)
+            and all(valid_rank_row(row, operators) for row in result["rows"])
         )
     steps = range(args.last - args.steps + 1, args.last + 1)
     if [row["step"] for row in result["rows"]] != list(steps):

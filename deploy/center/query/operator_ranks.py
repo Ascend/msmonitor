@@ -46,6 +46,10 @@ def rank_intervals(text):
         if last < first:
             raise ValueError("Rank 区间结束值必须大于等于起始值")
         intervals.append((first, last))
+    return merge_intervals(intervals)
+
+
+def merge_intervals(intervals):
     merged = []
     for first, last in sorted(intervals):
         if merged and first <= merged[-1][1] + 1:
