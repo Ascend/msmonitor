@@ -236,26 +236,44 @@ def validate_output(cfg: MonitorConfig) -> None:
             raise ConfigError(f"--{target}-dir must not be the msmonitor state directory")
 
 
-def _require_readable_file(option: str, value: str) -> None:
-    """Validate that credential/certificate options point to readable non-empty files,
-    avoiding native-side failures after startup.
-    """
-    path = Path(value).expanduser()
+def _readable_file_problem(value: str) -> str:
+    """Return a user-facing reason when a credential/certificate path is unusable."""
     try:
+        path = Path(value).expanduser()
+    except (OSError, RuntimeError):
+        return "expected a file, got an invalid path: {}".format(value)
+    try:
+        if not path.exists():
+            return "expected a file, got no file: {}".format(value)
+        if path.is_dir():
+            return "expected a file, got a directory: {}".format(value)
         if not path.is_file():
-            raise ConfigError("{} must point to a readable file: {}".format(option, value))
+            return "expected a file, got a non-regular file: {}".format(value)
         if path.stat().st_size == 0:
-            raise ConfigError("{} must not point to an empty file: {}".format(option, value))
+            return "expected a non-empty file, got an empty file: {}".format(value)
         with path.open("rb"):
             pass
-    except OSError as error:
-        raise ConfigError("{} must point to a readable file: {}".format(option, value)) from error
+    except OSError:
+        return "expected a readable file, got an unreadable file: {}".format(value)
+    return ""
+
+
+def _require_readable_file(option: str, value: str) -> None:
+    """Validate that a credential/certificate option points to a readable, non-empty file."""
+    problem = _readable_file_problem(value)
+    if problem:
+        raise ConfigError("argument {}: {}".format(option, problem))
 
 
 def validate_collector(cfg: MonitorConfig) -> None:
     """Validate collector-side parameters."""
-    if cfg.metric_dir and cfg.remote_write_url:
-        raise ConfigError("--metric-dir cannot be used with --remote-write-url")
+    if "metric" not in cfg.monitor_target:
+        if cfg.remote_write_url:
+            raise ConfigError("--remote-write-url requires --monitor-target to include metric")
+        if cfg.token_file or cfg.ca_file:
+            raise ConfigError("--token-file and --ca-file require --monitor-target to include metric")
+    if cfg.metric_dir and (cfg.remote_write_url or cfg.token_file or cfg.ca_file):
+        raise ConfigError("--metric-dir cannot be used with --remote-write-url, --token-file or --ca-file")
     if not cfg.remote_write_url and (cfg.token_file or cfg.ca_file):
         raise ConfigError("--token-file and --ca-file require --remote-write-url")
     if "metric" in cfg.monitor_target and cfg.remote_write_url:
