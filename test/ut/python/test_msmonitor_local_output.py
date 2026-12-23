@@ -294,6 +294,37 @@ class LocalOutputTest(unittest.TestCase):
             writers.metric_write(0, 1, 2, b"1\n2\n")
         self.assertFalse((self.root / "step_1_2").exists())
 
+    def test_cleanup_error_warns_without_masking_write_error(self):
+        writers = self.outputs(metrics=self.root)
+        writers.prepare(0, 42)
+        path = self.root / f"step_1/msmonitor_metric_42_{STAMP}_0.jsonl"
+        write_error = OSError("write failed")
+        create = mock.mock_open()
+        create.return_value.write.side_effect = write_error
+        with (
+            mock.patch("builtins.open", create),
+            mock.patch.object(Path, "unlink", side_effect=PermissionError("unlink denied")),
+            self.assertLogs("msmonitor_cli.output", level="WARNING") as log,
+            self.assertRaises(OSError) as raised,
+        ):
+            writers.metric_write(0, 1, 1, b"1\n")
+        self.assertIs(raised.exception, write_error)
+        self.assertIn(str(path), log.output[0])
+        self.assertIn("unlink denied", log.output[0])
+
+    def test_missing_file_during_cleanup_does_not_warn(self):
+        writers = self.outputs(traces=self.root)
+        writers.prepare(0, 42)
+        create = mock.mock_open()
+        create.return_value.write.side_effect = OSError("write failed")
+        with (
+            mock.patch("builtins.open", create),
+            self.assertNoLogs("msmonitor_cli.output", level="WARNING"),
+            self.assertRaisesRegex(OSError, "write failed"),
+        ):
+            writers.trace_write(0, 1, 1, lambda write: write(b"trace"))
+        self.assertFalse((self.root / "step_1").exists())
+
     def test_pid_change_uses_source_pid_in_both_roots(self):
         metric, trace = self.root / "metrics", self.root / "traces"
         writers = self.outputs(metric, trace)

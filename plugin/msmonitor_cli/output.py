@@ -107,8 +107,10 @@ class _Writer:
                 if stream.write(payload) != len(payload):
                     raise OSError(f"short write: {path}")
         except Exception:
-            with suppress(OSError):
-                path.unlink()
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                _logger.warning("Failed to remove incomplete output file %s: %s", path, error)
             _prune_directory(directory)
             raise
         _logger.info("Process output file written, steps: %s-%s, path: %s", first, last, path)
