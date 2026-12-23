@@ -290,9 +290,9 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 <details>
 <summary>Trace 分文件与保留规则</summary>
 
-每个 Rank 独立写出 Trace，无需等待其他 Rank。默认每份最多包含 10 个 Step。设置 `--trace-steps-per-file 1` 后，每步单独保存，如 `step_1/msmonitor_trace_<pid>_<timestamp>_0.json.gz`。
+每个 Rank 独立写出 Trace，无需等待其他 Rank。每份文件默认最多包含 10 个 Step。`--trace-steps-per-file` 设为 `1` 或 `0` 时，每个 Step 单独生成一份文件，如 `step_1/msmonitor_trace_<pid>_<timestamp>_0.json.gz`。
 
-processor 先在目标目录中写入临时文件，默认使用 gzip 级别 1 压缩。写完后通过硬链接发布最终文件，避免读到未写完的 Trace。请确保 Trace 所在的文件系统支持硬链接。
+若内存紧张，建议保留默认的 gzip 压缩（`--compress on`），并减小 `--trace-steps-per-file`，以减少每次导出的数据量。
 
 同时导出 Trace 和 Metric 时，如果某个 Rank 的 Trace 导出失败，processor 会记录错误并停用该 Rank 的 Trace，尚未写出的 Trace 会被丢弃。只要 Metric 输出正常，该 Rank 仍会继续写入或上报指标。重建该 Rank 的处理线程时会重新尝试导出 Trace。
 
@@ -300,7 +300,7 @@ processor 先在目标目录中写入临时文件，默认使用 gzip 级别 1 �
 
 保留份数相同时，按单步分文件会缩短可回溯的步数范围。本地 Trace 清理后，Grafana 中仍可能查到对应的历史指标。
 
-执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可复制或上传本地交付件。若命令超时，请按[停止采集](msmonitor_instruct.md#停止采集)中的说明重试。
+执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可读取、复制或上传本地文件。若由训练平台或外部工具将导出文件同步到 OBS 等存储，请在同步完成后再读取远端文件。若命令超时，请按[停止采集](msmonitor_instruct.md#停止采集)中的说明重试。
 
 确认训练端停写后，processor 会解析末尾缺少换行符的完整 JSON。若尾行残缺，processor 会记录文件名和行号，导出已经读到的有效数据，并将尚未确认完成的 Step 标记为 `complete=false`。命令会报告出错的 Rank。
 
@@ -351,7 +351,7 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 默认将指标保存到 `<output-dir>/<job-id>/metric`。指定 `--metric-dir` 后，保存到 `<metric-dir>/<job-id>`。指定 `--remote-write-url` 时只上报指标，不生成本地指标文件。
 
-每个全局 Rank 独立在内存中缓存指标，每个 Step 对应一行 JSONL。达到 `--metric-step-per-file` 指定的步数或停止采集时，一次写出整批记录。文件写完后才可通过最终路径读取。设为 `1` 可在每步结束后读取该步的文件。指标始终不压缩，`--compress` 仅控制 Trace。
+每个全局 Rank 独立导出指标，每个 Step 对应一行 JSONL。达到 `--metric-step-per-file` 指定的步数或停止采集时，生成一份文件。设为 `1` 可逐步导出。指标始终不压缩，`--compress` 仅控制 Trace。
 
 目录名取实际首尾步号，只有一步时写作 `step_1`。以作业 `job_1` 的 Rank 0 按默认配置每 10 步一份、采集 23 步后停止为例。
 
@@ -363,7 +363,7 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 要查看上例中 Rank 0 的 Step 22，请在 `step_21_23` 中查找 `msmonitor_metric_*_0.jsonl`，再读取 `step` 为 `22` 的记录。Metric 和 Trace 独立分批导出，步号范围和导出时间可能不同。
 
-本地指标沿用 Trace 的[文件命名和重启规则](#41-文件组织与查看方式)，所在的文件系统需支持硬链接。
+本地指标文件名中 `<pid>`、`<timestamp>` 和 `<rank>` 的含义及重名处理规则见[文件组织与查看方式](#41-文件组织与查看方式)。
 
 `msmonitor collect stop` 成功返回后即可读取各 Rank 的最后一批指标。各 Rank 实际采集的首末步不同，目录范围也会不同。直接关闭服务时，未确认完成的 Step 标记为 `complete=false`。若 processor 异常退出，内存中尚未写出的指标可能丢失。
 
