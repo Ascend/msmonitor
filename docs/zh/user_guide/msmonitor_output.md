@@ -193,13 +193,13 @@ Step 标记必须是 `default` 域内的 Host 或 Device 区间，结束时间�
 
 通算掩盖按设备计算，同类事件重叠的时间只计一次。同一 Rank 有多个设备时，先对设备取平均。
 
-- 已掩盖通信 `Communication(Overlapped)` 是计算和通信的重叠区间。
+- 看板中的已掩盖通信 `Communication(Overlapped)` 对应 Trace 的 Overlap Analysis 中 `Computing` 与 `Communication` 两条泳道的重叠区间。Trace 不为它单独绘制泳道。
 
 - 未掩盖通信耗时 = 通信总耗时 − 已掩盖通信耗时。
 
 - Step 耗时 = 计算耗时 + 未掩盖通信耗时 + 空闲时间。
 
-查看空闲时间前，需确认已同时采集 Kernel 和 Communication。
+重叠时长占 Step 总时长的比例可从本地 Metric 的 `overlap` 字段或 Remote Write 的 `msmonitor_activity_coverage_ratio{scope="overlap"}` 读取。查看空闲时间前，需确认已同时采集 Kernel 和 Communication。
 
 </details>
 
@@ -320,11 +320,20 @@ MindStudio Insight 将各类事件分行显示，每一行称为一条泳道。�
 | --- | --- | --- |
 | Process | `Thread 184` | 主机线程上的 `dataloader` 取数区间。 |
 | Process | `Thread 374` | 主机侧（Host）的 Step 区间。 |
-| Ascend Hardware | `Stream 47 MSTX domain default` | 设备侧（Device）的 Step 区间。 |
-| Ascend Hardware | `Stream 47`、`Stream 93` | 各设备流上的算子执行区间。 |
+| Ascend Hardware | `Stream 47`、`Stream 93` | 同一流的算子与设备侧 MSTX 标记共用泳道，标记的域保留在 `args.domain`。 |
 | Communication | 按通信组展开 | 每个通信组内的单次通信事件。 |
 
 图 6 中，主机侧和设备侧各有一条 Step 泳道。两侧按各自的边界归集事件，整步耗时取设备侧区间长度。仅一侧有标记时，使用该侧边界。
+
+通信泳道按通信域编号（`args.commName`）分组。可用该编号在 `metadata.groups` 中查询框架通信域名称。尚未获取映射时省略 `groups`。
+
+| 通信域编号 | 框架通信域名称 | Trace 泳道名 |
+| --- | --- | --- |
+| `group_name_0` | `tp` | `tp:Group group_name_0 Communication` |
+| `group_name_0` | 未获取 | `Group group_name_0 Communication` |
+| 缺失、为空或为 `N/A` | 无法匹配 | `Communication` |
+
+部分查看器会在泳道名后追加进程或线程编号。
 
 #### 通算掩盖（Overlap Analysis）
 

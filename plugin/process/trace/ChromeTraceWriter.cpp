@@ -10,9 +10,9 @@
  * See the Mulan PSL v2 for more details.
  */
 #include <algorithm>
-#include <array>
 #include <limits>
 #include <map>
+#include <set>
 #include <unordered_set>
 
 #include "TraceWriters.h"
@@ -25,19 +25,20 @@ struct ChromeConstants final
 {
     static constexpr double NsPerUs{1000.0};
     static constexpr std::uint64_t DefaultEventId{0};
-    static constexpr std::uint64_t ProcessMetadataTid{0};
-    static constexpr std::size_t MstxTrackOrder{0};
-    static constexpr std::size_t ActivityTrackOrder{1};
-    static constexpr const char *DefaultMstxDomain{"default"};
+    static constexpr std::uint64_t HostDevice{31};
 };
 
-enum class TrackGroup
+// msprof packs the process, layer and device into the trace pid. Display order is separate.
+struct Layer
 {
-    Host,
-    Hardware,
-    Communication,
-    Analysis,
+    const char *name;
+    std::uint64_t id;
+    int order;
 };
+constexpr Layer Host{"Process", 6, 6};
+constexpr Layer Hardware{"Ascend Hardware", 14, 15};
+constexpr Layer Communication{"Communication", 16, 17};
+constexpr Layer Analysis{"Overlap Analysis", 31, 32};
 }  // namespace
 
 void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &output,
@@ -64,67 +65,54 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
     };
     // Keep integer epoch nanoseconds out of floating-point trace timestamps.
     auto base = steps.front()->boundary.startNs;
-    std::unordered_set<std::uint64_t> devices;
+    auto processId = steps.front()->processId;
     for (const auto &step : steps)
     {
         base = std::min(base, step->boundary.startNs);
         for (const auto &event : step->events)
         {
             base = std::min(base, event->startNs);
-            if (event->data.contains("deviceId") && event->data.value("sourceKind", "Device") != "Host")
+            if (processId == 0)
             {
-                devices.insert(event->data.at("deviceId").get<std::uint64_t>());
+                processId = event->data.value("processId", ChromeConstants::DefaultEventId);
             }
         }
     }
     const auto rank = steps.front()->rank;
-    constexpr std::array sectionNames{"Process", "Ascend Hardware", "Communication", "Overlap Analysis"};
-    std::map<std::pair<TrackGroup, std::uint64_t>, std::uint64_t> groups;
-    const auto group = [&](TrackGroup kind, std::uint64_t id)
+    const auto meta = [&](std::uint64_t pid, std::uint64_t tid, const char *name, const nlohmann::json &args)
+    { emit({{"ph", "M"}, {"name", name}, {"pid", pid}, {"tid", tid}, {"args", args}}); };
+    std::unordered_set<std::uint64_t> groups;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> extendedDevices;
+    const auto group = [&](const Layer &layer, std::uint64_t id)
     {
-        const auto [position, inserted] = groups.try_emplace(std::make_pair(kind, id), groups.size() + 1);
-        const auto pid = position->second;
-        if (inserted)
+        const bool host = layer.id == Host.id;
+        const auto device = host ? ChromeConstants::HostDevice : id;
+        auto pid = ((host ? id : processId) << 10) | (layer.id << 5) | device;
+        if (device > ChromeConstants::HostDevice)
         {
-            const auto index = static_cast<std::size_t>(kind);
-            std::string label = sectionNames[index];
-            if (kind == TrackGroup::Host)
+            // Keep virtual device IDs wider than msprof's five-bit field on distinct, unused layer-zero pids.
+            pid = extendedDevices.try_emplace({layer.id, device}, (extendedDevices.size() + 1) << 10).first->second;
+        }
+        if (groups.insert(pid).second)
+        {
+            std::string name = layer.name;
+            if (host)
             {
-                label += " " + std::to_string(id);
+                name += " " + std::to_string(id);
             }
-            else if (devices.size() > 1)
-            {
-                label += " (Device " + std::to_string(id) + ")";
-            }
-            emit({{"ph", "M"},
-                  {"name", "process_name"},
-                  {"pid", pid},
-                  {"tid", ChromeConstants::ProcessMetadataTid},
-                  {"args", {{"name", label}}}});
-            emit({{"ph", "M"},
-                  {"name", "process_sort_index"},
-                  {"pid", pid},
-                  {"tid", ChromeConstants::ProcessMetadataTid},
-                  {"args", {{"sort_index", index}}}});
+            meta(pid, 0, "process_name", {{"name", name}});
+            meta(pid, 0, "process_labels", {{"labels", host ? "CPU" : "NPU " + std::to_string(device)}});
+            meta(pid, 0, "process_sort_index", {{"sort_index", layer.order}});
         }
         return pid;
     };
-    std::map<std::pair<std::uint64_t, std::string>, std::uint64_t> threads;
-    const auto track = [&](std::uint64_t pid, const std::string &label, std::size_t order = 0)
+    std::set<std::pair<std::uint64_t, std::uint64_t>> threads;
+    const auto track = [&](std::uint64_t pid, std::uint64_t tid, const std::string &label)
     {
-        const auto [position, inserted] = threads.try_emplace(std::make_pair(pid, label), threads.size() + 1);
-        const auto tid = position->second;
-        if (inserted)
-        {
-            emit({{"ph", "M"}, {"name", "thread_name"}, {"pid", pid}, {"tid", tid}, {"args", {{"name", label}}}});
-            emit({{"ph", "M"},
-                  {"name", "thread_sort_index"},
-                  {"pid", pid},
-                  {"tid", tid},
-                  {"args", {{"sort_index", order}}}});
-        }
-        return tid;
+        meta(pid, tid, "thread_name", {{"name", label}});
+        meta(pid, tid, "thread_sort_index", {{"sort_index", tid}});
     };
+    std::map<std::uint64_t, std::map<std::string, std::uint64_t>> communicationTracks;
     const auto interval = [&](const std::string &name, const std::string &category, std::uint64_t pid,
                               std::uint64_t tid, std::uint64_t start, std::uint64_t end, const nlohmann::json &args)
     {
@@ -171,35 +159,37 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
             const auto &data = event->data;
             const auto kind = data.value(ProcessConstants::KindKey, "unknown");
             const bool device = data.contains("deviceId") && data.value("sourceKind", "Device") != "Host";
-            const auto id = data.value(device ? "deviceId" : "processId", ChromeConstants::DefaultEventId);
-            const auto laneId = data.value(device ? "streamId" : "threadId", ChromeConstants::DefaultEventId);
+            const auto id = data.value(device ? "deviceId" : "processId", device ? 0 : processId);
             if (device && kind == "Communication")
             {
-                const auto pid = group(TrackGroup::Communication, id);
-                const auto commName = data.value("commName", "");
-                std::string label =
-                    commName.empty() ? "Unspecified Group Communication" : "Group " + commName + " Communication";
-                const auto mapping = groupNames.find(commName);
-                if (mapping != groupNames.end() && !mapping->second.empty())
+                const auto pid = group(Communication, id);
+                auto commName = data.value("commName", "");
+                if (commName == "N/A")
                 {
-                    label = mapping->second + ":" + label;
+                    commName.clear();
                 }
-                interval(data.value("name", kind), kind, pid, track(pid, label), event->startNs, event->endNs, data);
+                auto &tracks = communicationTracks[id];
+                const auto [it, inserted] = tracks.try_emplace(commName, tracks.size());
+                if (inserted)
+                {
+                    auto label = commName.empty() ? "Communication" : "Group " + commName + " Communication";
+                    const auto mapping = groupNames.find(commName);
+                    if (!commName.empty() && mapping != groupNames.end() && !mapping->second.empty())
+                    {
+                        label = mapping->second + ":" + label;
+                    }
+                    track(pid, it->second, label);
+                }
+                interval(data.value("name", kind), kind, pid, it->second, event->startNs, event->endNs, data);
                 continue;
             }
-            const auto pid = group(device ? TrackGroup::Hardware : TrackGroup::Host, id);
-            auto label = (device ? "Stream " : "Thread ") + std::to_string(laneId);
-            const bool mstx = kind == ProcessConstants::MarkerKind;
-            if (mstx)
+            const auto pid = group(device ? Hardware : Host, id);
+            const auto tid = data.value(device ? "streamId" : "threadId", ChromeConstants::DefaultEventId);
+            if (threads.emplace(pid, tid).second)
             {
-                const auto domain = data.value("domain", std::string{ChromeConstants::DefaultMstxDomain});
-                if (device || domain != ChromeConstants::DefaultMstxDomain)
-                {
-                    label += (device ? " MSTX domain " : " / MSTX / ") + domain;
-                }
+                track(pid, tid, (device ? "Stream " : "Thread ") + std::to_string(tid));
             }
-            const auto order = mstx ? ChromeConstants::MstxTrackOrder : ChromeConstants::ActivityTrackOrder;
-            interval(data.value("name", kind), kind, pid, track(pid, label, order), event->startNs, event->endNs, data);
+            interval(data.value("name", kind), kind, pid, tid, event->startNs, event->endNs, data);
         }
         const auto analysis = step.analysis ? step.analysis : AnalyseStepIntervals(step);
         for (const auto &[device, ranges] : analysis->devices)
@@ -208,8 +198,8 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
             {
                 continue;
             }
-            const auto pid = group(TrackGroup::Analysis, device);
-            std::size_t order = 0;
+            const auto pid = group(Analysis, device);
+            std::uint64_t tid = 0;
             const std::pair<const char *, const Intervals *> views[]{
                 {"Computing", &ranges.computing},
                 {"Communication", &ranges.communication},
@@ -218,11 +208,15 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
             };
             for (const auto &[name, intervals] : views)
             {
-                const auto tid = track(pid, name, order++);
+                if (threads.emplace(pid, tid).second)
+                {
+                    track(pid, tid, name);
+                }
                 for (const auto &[start, end] : *intervals)
                 {
                     interval(name, "StepAnalysis", pid, tid, start, end, {{"deviceId", device}});
                 }
+                ++tid;
             }
         }
         metadata.push_back({{"stepId", step.boundary.stepId},
@@ -231,6 +225,10 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
                             {"completion", static_cast<int>(step.completion)}});
     }
     nlohmann::json traceMetadata{{"baseNs", base}, {"rank", rank}, {"steps", metadata}};
+    if (!groupNames.empty())
+    {
+        traceMetadata["groups"] = groupNames;
+    }
     if (steps.size() == 1)
     {
         traceMetadata.update(metadata.front());

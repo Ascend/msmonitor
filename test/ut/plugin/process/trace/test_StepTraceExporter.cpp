@@ -204,6 +204,36 @@ TEST_F(StepTraceExporterTest, PreservesSingleActivityAndMarkerWithoutOverlapTrac
     }
 }
 
+TEST_F(StepTraceExporterTest, KeepsSameStreamOnDifferentDevicesSeparate)
+{
+    auto step = std::make_shared<StepDataOutput>();
+    step->rank = 0;
+    step->boundary = {1, 100, 200};
+    for (unsigned device : {0, 1, 64})
+    {
+        step->events.push_back(std::make_shared<StepEvent>(
+            StepEvent{110, 130, {{"kind", "Kernel"}, {"deviceId", device}, {"streamId", 2}}}));
+    }
+    std::ostringstream output;
+    WriteChromeTrace({step}, output, {});
+    const auto trace = nlohmann::json::parse(output.str());
+    std::map<std::uint64_t, std::string> labels;
+    for (const auto &event : trace.at("traceEvents"))
+    {
+        const auto pid = event.at("pid").get<std::uint64_t>();
+        if (event.at("name") == "process_labels")
+        {
+            labels[pid] = event.at("args").at("labels").get<std::string>();
+        }
+        else if (event.at("ph") == "X")
+        {
+            EXPECT_EQ(labels.at(pid), "NPU " + event.at("args").at("deviceId").dump());
+            EXPECT_EQ(event.at("tid"), 2);
+        }
+    }
+    EXPECT_EQ(labels.size(), 3U);
+}
+
 TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationGroup)
 {
     TraceOptions options;
@@ -222,11 +252,14 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
              {{"kind", "Communication"}, {"name", "allreduce"}, {"deviceId", 0}, {"streamId", 64}, {"commName", "a"}});
     addEvent(175, 185,
              {{"kind", "Communication"}, {"name", "broadcast"}, {"deviceId", 0}, {"streamId", 64}, {"commName", "b"}});
+    addEvent(186, 190, {{"kind", "Communication"}, {"name", "send"}, {"deviceId", 0}, {"commName", "N/A"}});
+    addEvent(190, 195, {{"kind", "Communication"}, {"name", "recv"}, {"deviceId", 0}});
     exporter.WriteStep(step);
 
     std::ifstream file(FindTraceFile(outputDir / "step_7", 2));
     ASSERT_TRUE(file.is_open());
     const auto trace = nlohmann::json::parse(file);
+    EXPECT_EQ(trace.at("metadata").at("groups").at("a"), "tp");
     std::map<std::uint64_t, std::string> groups;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::string> tracks;
     std::multimap<std::string, std::pair<std::string, std::string>> slices;
@@ -241,7 +274,12 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
         }
         else if (name == "thread_name")
         {
-            tracks[{pid, tid}] = event.at("args").at("name").get<std::string>();
+            EXPECT_TRUE(
+                tracks.emplace(std::make_pair(pid, tid), event.at("args").at("name").get<std::string>()).second);
+        }
+        else if (name == "thread_sort_index")
+        {
+            EXPECT_EQ(event.at("args").at("sort_index"), tid);
         }
         else if (event.at("ph") == "X" && event.at("cat") != "Step")
         {
@@ -254,11 +292,23 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
         EXPECT_EQ(slices.find(name)->second, std::make_pair(std::string(group), std::string(track)));
     };
     expectTrack("host", "Process 12", "Thread 34");
-    expectTrack("device", "Ascend Hardware", "Stream 64 MSTX domain test");
+    expectTrack("device", "Ascend Hardware", "Stream 64");
     expectTrack("kernel", "Ascend Hardware", "Stream 64");
     expectTrack("allreduce", "Communication", "tp:Group a Communication");
     expectTrack("broadcast", "Communication", "Group b Communication");
-    EXPECT_NE(slices.find("Communication(Not Overlapped)"), slices.end());
+    expectTrack("send", "Communication", "Communication");
+    expectTrack("recv", "Communication", "Communication");
+    constexpr auto base = 12U << 10;
+    EXPECT_EQ(tracks.at({base | (6U << 5) | 31U, 34}), "Thread 34");
+    EXPECT_EQ(tracks.at({base | (14U << 5), 64}), "Stream 64");
+    EXPECT_EQ(tracks.at({base | (16U << 5), 0}), "tp:Group a Communication");
+    EXPECT_EQ(tracks.at({base | (16U << 5), 1}), "Group b Communication");
+    const auto analysis = base | (31U << 5);
+    EXPECT_EQ(tracks.at({analysis, 0}), "Computing");
+    EXPECT_EQ(tracks.at({analysis, 1}), "Communication");
+    EXPECT_EQ(tracks.at({analysis, 2}), "Communication(Not Overlapped)");
+    EXPECT_EQ(tracks.at({analysis, 3}), "Free");
+    EXPECT_EQ(tracks.size(), 9U);
 }
 }  // namespace
 }  // namespace msmonitor::process
