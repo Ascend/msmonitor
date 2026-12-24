@@ -48,7 +48,7 @@ msMonitor 将各训练进程（Rank）的事件写入本地 JSONL 文件，默�
 export MSMONITOR_USE_DAEMON=1
 ```
 
-`torch_npu` 会在 `optimizer.step()` 执行后自动标记 Step 边界。请检查训练脚本和框架代码，避免重复添加 `step N` 区间或手动调用 `torch_npu.profiler.dynamic_profile.step()`。
+TorchNPU 会在 `optimizer.step()` 执行后自动标记 Step 边界。请检查训练脚本和框架代码，避免重复添加 `step N` 区间或手动调用 `torch_npu.profiler.dynamic_profile.step()`。
 
 自定义优化器若未触发上述回调，参见[训练场景使用案例](../best_practices/msmonitor_basic_cases.md)。
 

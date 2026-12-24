@@ -41,6 +41,12 @@
   - 从 npu-monitor 切换到 nputrace 时，先执行 `dyno npu-monitor --npu-monitor-stop`，待 `dyno status` 显示 `npumonitor` 为 `Idle` 后再发送 nputrace。
   - `dyno status` 的 `queue_depth`、`rejected` 仅统计 nputrace 配置，不包含 npu-monitor 配置，无法反映 npu-monitor 是否排队。
 
+- **Q：msMonitor 的 npu-monitor / nputrace 是否支持多个训练实例场景？**
+- A：不支持。
+  - msMonitor 依赖的 TorchNPU 共享内存（DynamicProfileNpuShm）未包含进程 ID，导致同一主机上的多个训练实例会竞争同一共享内存，造成状态冲突。
+  - 同一 dynolog daemon 下，仅限一个训练实例启用 npu-monitor 或 nputrace。
+  - 如需同时监测多个训练实例，请确保 npu-monitor 或 nputrace 运行在不同的主机或不同的 dynolog 实例上。
+
 - **Q：msMonitor 是否支持 vLLM 推理场景？**
 - A：支持，但有限制：
   - vLLM 0.11.0+ 版本，msMonitor 会自动在模型的 forward 方法中调用 `torch_npu.profiler.dynamic_profile.step()`。

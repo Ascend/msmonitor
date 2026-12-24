@@ -11,8 +11,10 @@
 #include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <unordered_map>
 
+#include "dynolog/src/LibkinetoConfigManager.h"
 #include "dynolog/src/rpc/SimpleJsonServer.h"
 #include "dynolog/src/utils.h"
 
@@ -28,14 +30,6 @@ const std::unordered_map<int32_t, std::string> PROFILER_STATUS_MAP = {
     {0, "Idle"},
     {1, "Running"},
     {2, "Ready"},
-};
-
-enum PROFILER_STATUS : int32_t
-{
-    UNINITIALIZED = -1,
-    IDLE = 0,
-    RUNNING = 1,
-    READY = 2,
 };
 
 template <class TServiceHandler = ServiceHandler>
@@ -102,51 +96,19 @@ inline nlohmann::json toJson(const std::string& message)
     return result;
 }
 
-inline std::string GetCommandStatus(const std::string& configStr)
+inline std::string GetCommandStatus(const std::string& configStr, int64_t jobId, const std::set<int32_t>& pids)
 {
-    auto npuTraceStatus = LibkinetoConfigManager::getInstance()->getNpuTraceStatus();
-    auto npuMonitorStatus = LibkinetoConfigManager::getInstance()->getNpuMonitorStatus();
-    std::string prefix = "NPU_MONITOR_START";
-    if (configStr.compare(0, prefix.size(), prefix) == 0)
-    {
-        if (npuTraceStatus.status == PROFILER_STATUS::RUNNING ||
-            npuMonitorStatus.status == PROFILER_STATUS::UNINITIALIZED)
-        {
-            return "ineffective";
-        }
-        else if (npuTraceStatus.status == PROFILER_STATUS::IDLE || npuTraceStatus.status == PROFILER_STATUS::READY)
-        {
-            return "effective";
-        }
-        else
-        {
-            return "unknown";
-        }
-    }
-    else
-    {
-        if (npuMonitorStatus.status == PROFILER_STATUS::RUNNING ||
-            npuTraceStatus.status == PROFILER_STATUS::UNINITIALIZED)
-        {
-            return "ineffective";
-        }
-        else if (npuMonitorStatus.status == PROFILER_STATUS::IDLE)
-        {
-            return "effective";
-        }
-        else
-        {
-            return "unknown";
-        }
-    }
+    const std::string prefix = "NPU_MONITOR_START";
+    const bool monitorStart = configStr.compare(0, prefix.size(), prefix) == 0;
+    return LibkinetoConfigManager::getInstance()->getNpuCommandStatus(monitorStart, std::to_string(jobId), pids);
 }
 
 inline nlohmann::json GetStatus()
 {
     using json = nlohmann::json;
     json response;
-    response["nputrace"] = "unknown";
-    response["npumonitor"] = "unknown";
+    response["nputrace"] = kCommandStatusUnknown;
+    response["npumonitor"] = kCommandStatusUnknown;
     auto npuTraceStatus = LibkinetoConfigManager::getInstance()->getNpuTraceStatus();
     auto npuMonitorStatus = LibkinetoConfigManager::getInstance()->getNpuMonitorStatus();
     auto it = PROFILER_STATUS_MAP.find(npuTraceStatus.status);
@@ -202,13 +164,13 @@ nlohmann::json SimpleJsonServer<TServiceHandler>::handleSetKinetOnDemandRequest(
             return response;
         }
         int process_limit = limit.get<int>();
-        auto commandStatus = GetCommandStatus(config);
-        if (commandStatus == "effective")
+        auto commandStatus = GetCommandStatus(config, job_id, pids_set);
+        if (commandStatus == kCommandStatusEffective)
         {
             auto result = handler_->setKinetOnDemandRequest(job_id, pids_set, config, process_limit);
             if (result.processesMatched.empty())
             {
-                commandStatus = "ineffective";
+                commandStatus = kCommandStatusIneffective;
             }
             else
             {

@@ -26,14 +26,6 @@ namespace dynolog_npu
 namespace ipc_monitor
 {
 
-enum PROFILER_STATUS : int32_t
-{
-    UNINITIALIZED = -1,
-    IDLE = 0,
-    RUNNING = 1,
-    READY = 2,
-};
-
 int32_t GetInt32FromMap(const std::unordered_map<std::string, std::string>& map, const std::string& key,
                         int32_t default_val = -1)
 {
@@ -132,10 +124,6 @@ class PyDynamicMonitorProxy : public Singleton<PyDynamicMonitorProxy>
         const bool hasExtended = status.count(TRACE_ID) && status.count(QUEUE_DEPTH) && status.count(REJECTED);
         npuStatus.extended = hasExtended ? 1 : 0;
         DynoLogNpuMonitor::GetInstance()->UpdateNpuStatus(npuStatus, MSG_TYPE_TRACE_STATUS);
-        if (npuStatus.status == PROFILER_STATUS::UNINITIALIZED)
-        {
-            DynoLogNpuMonitor::GetInstance()->UpdateNpuStatus(npuStatus, MSG_TYPE_MONITOR_STATUS);
-        }
     }
 
    private:
