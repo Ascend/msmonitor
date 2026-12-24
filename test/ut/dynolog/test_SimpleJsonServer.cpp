@@ -69,26 +69,20 @@ class SimpleJsonServerTest : public ::testing::Test
     void SetUp() override
     {
         auto manager = LibkinetoConfigManager::getInstance();
-        traceStatus_ = manager->getNpuTraceStatus();
-        monitorStatus_ = manager->getNpuMonitorStatus();
+        manager->clearNpuStatuses();
         NpuStatus idle;
         idle.status = PROFILER_STATUS::IDLE;
+        idle.pid = 1;
+        idle.device = 1;
         manager->updateNpuStatus(idle, kLibkinetoTraceStatus);
         manager->updateNpuStatus(idle, kLibkinetoMonitorStatus);
     }
 
-    void TearDown() override
-    {
-        auto manager = LibkinetoConfigManager::getInstance();
-        manager->updateNpuStatus(traceStatus_, kLibkinetoTraceStatus);
-        manager->updateNpuStatus(monitorStatus_, kLibkinetoMonitorStatus);
-    }
+    void TearDown() override { LibkinetoConfigManager::getInstance()->clearNpuStatuses(); }
 
     json request_ = {{"fn", "setKinetOnDemandRequest"}, {"config", "ACTIVITIES_ITERATIONS=2"}, {"pids", {1}}};
     std::shared_ptr<RecordingHandler> handler_ = std::make_shared<RecordingHandler>();
     SimpleJsonServer<RecordingHandler> server_{handler_, FindFreePort()};
-    NpuStatus traceStatus_;
-    NpuStatus monitorStatus_;
 };
 
 TEST_F(SimpleJsonServerTest, RejectsInvalidProcessLimitBeforeCallingHandler)
@@ -124,6 +118,33 @@ TEST_F(SimpleJsonServerTest, PreservesDefaultProcessLimit)
     EXPECT_EQ(response.at("commandStatus"), "effective");
     EXPECT_EQ(handler_->calls, 1);
     EXPECT_EQ(handler_->limit, 1000);
+}
+
+TEST_F(SimpleJsonServerTest, OtherWorkerMonitorDoesNotBlockTrace)
+{
+    auto manager = LibkinetoConfigManager::getInstance();
+    NpuStatus monitor;
+    monitor.status = PROFILER_STATUS::RUNNING;
+    monitor.pid = 2;
+    monitor.device = 0;
+    manager->updateNpuStatus(monitor, kLibkinetoMonitorStatus);
+    // pid 1's trace request is unrelated to pid 2's monitor status.
+    auto response = json::parse(server_.processOneImpl(request_.dump()));
+    EXPECT_EQ(response.at("commandStatus"), "effective");
+    EXPECT_EQ(handler_->calls, 1);
+}
+
+TEST_F(SimpleJsonServerTest, SingleWorkerMonitorBlocksTrace)
+{
+    auto manager = LibkinetoConfigManager::getInstance();
+    NpuStatus monitor;
+    monitor.status = PROFILER_STATUS::RUNNING;
+    monitor.pid = 1;
+    monitor.device = 1;
+    manager->updateNpuStatus(monitor, kLibkinetoMonitorStatus);
+    auto response = json::parse(server_.processOneImpl(request_.dump()));
+    EXPECT_EQ(response.at("commandStatus"), "ineffective");
+    EXPECT_EQ(handler_->calls, 0);
 }
 
 }  // namespace

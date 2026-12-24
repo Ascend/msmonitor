@@ -40,6 +40,14 @@ const std::string MSG_TYPE_TRACE_STATUS = "npuTraceStatus";
 const std::string MSG_TYPE_MONITOR_STATUS = "npuMonitorStatus";
 const std::string MSG_TYPE_DATA = "data";
 
+enum PROFILER_STATUS : int32_t
+{
+    UNINITIALIZED = -1,
+    IDLE = 0,
+    RUNNING = 1,
+    READY = 2,
+};
+
 // 状态上报信息
 const std::string PROFILER_STATUS = "profiler_status";
 const std::string CURRENT_STEP = "current_step";
@@ -77,6 +85,7 @@ struct NpuStatus
     int32_t rejected = 0;
     // Append-only; keep in sync with dynolog's LibkinetoConfigManager.h.
     int32_t extended = 0;  // 1 when trace_id/queue_depth/rejected were reported
+    int32_t device = -1;   // NPU device id
 };
 
 struct Metadata

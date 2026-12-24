@@ -428,7 +428,7 @@ flowchart LR
 
 **开发环境设计**：开发者 = 使用 whl 的模型脚本开发者（Python），无需接触 C++；二次开发（新增 DCMI 指标）需 Linux + C++17 + pybind11/glog 构建环境。
 
-**开发约束**：仅 Linux；DCMI 依赖 driver 提供 `libdcmi.so`；`torch_npu` 场景可自动定位当前 device；不支持 Windows。
+**开发约束**：仅 Linux；DCMI 依赖 driver 提供 `libdcmi.so`；TorchNPU 场景可自动定位当前 device；不支持 Windows。
 
 **可验收设计**：
 

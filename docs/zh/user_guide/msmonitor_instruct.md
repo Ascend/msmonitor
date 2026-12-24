@@ -29,7 +29,7 @@ msMonitor 提供指标看板（Metric）和事件时间线（Trace）。通过 M
 
 > [!IMPORTANT]
 >
-> **逐步指标和 Trace 均依赖完整的 MSTX Step 区间。** 使用 PyTorch 原生优化器或其派生类时，训练前设置 `MSMONITOR_USE_DAEMON=1`，`torch_npu` 即可在 `optimizer.step()` 执行后自动标记 Step 边界。此时无需手动添加 Step 打点或调用 `torch_npu.profiler.dynamic_profile.step()`。
+> **逐步指标和 Trace 均依赖完整的 MSTX Step 区间。** 使用 PyTorch 原生优化器或其派生类时，训练前设置 `MSMONITOR_USE_DAEMON=1`，TorchNPU 即可在 `optimizer.step()` 执行后自动标记 Step 边界。此时无需手动添加 Step 打点或调用 `torch_npu.profiler.dynamic_profile.step()`。
 >
 > 从检查点恢复训练时，步号设置及回滚注意事项见[断点续训](msmonitor_output.md#断点续训)。
 >

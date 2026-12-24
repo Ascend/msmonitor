@@ -51,6 +51,15 @@ const std::string kLibkinetoRequest = "req";
 const std::string kLibkinetoContext = "ctxt";
 const std::string kLibkinetoData = "data";
 
+inline std::string GetMessageType(const char* type, size_t maxSize)
+{
+    if (type == nullptr)
+    {
+        return "";
+    }
+    return std::string(type, strnlen(type, maxSize));
+}
+
 IPCMonitor::IPCMonitor(const std::string& ipc_fabric_name)
 {
     ipc_manager_ = FabricManager::create(ipc_fabric_name);
@@ -114,31 +123,27 @@ void IPCMonitor::processMsg(std::unique_ptr<ipcfabric::Message> msg)
         LOG(ERROR) << "Fabric Manager not initialized";
         return;
     }
-    // sizeof(msg->metadata.type) = 32, well above the size of the constant
-    // strings we are comparing against. memcmp is safe
-    if (memcmp(  // NOLINT(facebook-security-vulnerable-memcmp)
-            msg->metadata.type, kLibkinetoContext.data(), kLibkinetoContext.size()) == 0)
+    // Exact type match; reject prefix-only matches.
+    const std::string type = GetMessageType(msg->metadata.type, sizeof(msg->metadata.type));
+    if (type == kLibkinetoContext)
     {
         registerLibkinetoContext(std::move(msg));
     }
-    else if (memcmp(  // NOLINT(facebook-security-vulnerable-memcmp)
-                 msg->metadata.type, kLibkinetoRequest.data(), kLibkinetoRequest.size()) == 0)
+    else if (type == kLibkinetoRequest)
     {
         getLibkinetoOnDemandRequest(std::move(msg));
     }
-    else if (memcmp(  // NOLINT(facebook-security-vulnerable-memcmp)
-                 msg->metadata.type, kLibkinetoTraceStatus.data(), kLibkinetoTraceStatus.size()) == 0)
+    else if (type == kLibkinetoTraceStatus)
     {
         updateLibkinetoStatus(std::move(msg), kLibkinetoTraceStatus);
     }
-    else if (memcmp(  // NOLINT(facebook-security-vulnerable-memcmp)
-                 msg->metadata.type, kLibkinetoMonitorStatus.data(), kLibkinetoMonitorStatus.size()) == 0)
+    else if (type == kLibkinetoMonitorStatus)
     {
         updateLibkinetoStatus(std::move(msg), kLibkinetoMonitorStatus);
     }
     else
     {
-        LOG(ERROR) << "TYPE UNKOWN: " << msg->metadata.type;
+        LOG(ERROR) << "TYPE UNKOWN: " << type;
     }
 }
 
@@ -174,8 +179,8 @@ void IPCMonitor::processDataMsg(std::unique_ptr<ipcfabric::Message> msg)
         LOG(ERROR) << "Fabric Manager not initialized";
         return;
     }
-    if (memcmp(  // NOLINT(facebook-security-vulnerable-memcmp)
-            msg->metadata.type, kLibkinetoData.data(), kLibkinetoData.size()) == 0)
+    const std::string type = GetMessageType(msg->metadata.type, sizeof(msg->metadata.type));
+    if (type == kLibkinetoData)
     {
         if (msg->metadata.size == 0)
         {
@@ -202,7 +207,7 @@ void IPCMonitor::processDataMsg(std::unique_ptr<ipcfabric::Message> msg)
     }
     else
     {
-        LOG(ERROR) << "TYPE UNKOWN: " << msg->metadata.type;
+        LOG(ERROR) << "TYPE UNKOWN: " << type;
     }
 }
 

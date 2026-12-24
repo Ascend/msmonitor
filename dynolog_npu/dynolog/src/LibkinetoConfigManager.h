@@ -26,6 +26,17 @@ namespace dynolog
 
 const std::string kLibkinetoTraceStatus = "npuTraceStatus";
 const std::string kLibkinetoMonitorStatus = "npuMonitorStatus";
+const std::string kCommandStatusEffective = "effective";
+const std::string kCommandStatusIneffective = "ineffective";
+const std::string kCommandStatusUnknown = "unknown";
+
+enum PROFILER_STATUS : int32_t
+{
+    UNINITIALIZED = -1,
+    IDLE = 0,
+    RUNNING = 1,
+    READY = 2,
+};
 
 struct NpuStatus
 {
@@ -40,6 +51,8 @@ struct NpuStatus
     int32_t queueDepth = 0;  // configs still waiting on the model-process side
     int32_t rejected = 0;    // cumulative configs rejected by the model process
     int32_t extended = 0;    // 1 when the fields above were reported by the plugin
+    // Append-only; keep in sync with NpuIpcClient.h (-1 for legacy plugins).
+    int32_t device = -1;
 };
 
 struct OnDemandBatch
@@ -75,8 +88,12 @@ class LibkinetoConfigManager
                                         const std::string& config, int32_t configType, int32_t limit);
 
     void updateNpuStatus(const NpuStatus& status, const std::string& msgType);
+    // Aggregated views for getStatus.
     NpuStatus getNpuTraceStatus() const;
     NpuStatus getNpuMonitorStatus() const;
+    // Returns "effective", "ineffective" or "unknown" for the request targets.
+    std::string getNpuCommandStatus(bool monitorStart, const std::string& jobId, const std::set<int32_t>& pids) const;
+    void clearNpuStatuses();
 
     // Return the number of active libkineto processes
     // with the given Chronos / Tangram Job Id
@@ -132,12 +149,20 @@ class LibkinetoConfigManager
     void start();
     void refreshBaseConfig();
 
+    struct NpuStatusEntry
+    {
+        NpuStatus status;
+        std::chrono::system_clock::time_point lastUpdate;
+    };
+    // (pid, device) -> status; pid 0 is a legacy wildcard.
+    using NpuStatusMap = std::map<std::pair<int32_t, int32_t>, NpuStatusEntry>;
+
     std::string baseConfig_;
     std::thread managerThread_;
     std::atomic_bool stopFlag_{false};
     std::condition_variable managerCondVar_;
-    NpuStatus npuTraceStatus_;
-    NpuStatus npuMonitorStatus_;
+    NpuStatusMap npuTraceStatuses_;
+    NpuStatusMap npuMonitorStatuses_;
 };
 
 }  // namespace dynolog
