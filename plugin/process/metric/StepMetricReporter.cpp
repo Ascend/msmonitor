@@ -120,11 +120,20 @@ void StepMetricReporter::AppendStep(const StepMetricData &step)
             AppendSamples(samples_, scoped, sampleTimestampMs_,
                           {{"activity_coverage_ratio", static_cast<double>(IntervalLength(intervals)) / durationNs}});
         };
-        coverage("kernel_active", analysis.computing);
-        coverage("communication", analysis.communication);
-        coverage("overlap", analysis.overlap);
-        coverage("uncovered_communication", analysis.uncoveredCommunication);
-        coverage("observed_free", analysis.free);
+        if (!analysis.computing.empty())
+        {
+            coverage("kernel_active", analysis.computing);
+        }
+        if (!analysis.communication.empty())
+        {
+            coverage("communication", analysis.communication);
+        }
+        if (analysis.CanAnalyseOverlap())
+        {
+            coverage("overlap", analysis.overlap);
+            coverage("uncovered_communication", analysis.uncoveredCommunication);
+            coverage("observed_free", analysis.free);
+        }
     }
 }
 

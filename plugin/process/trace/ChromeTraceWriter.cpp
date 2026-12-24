@@ -204,6 +204,10 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
         const auto analysis = step.analysis ? step.analysis : AnalyseStepIntervals(step);
         for (const auto &[device, ranges] : analysis->devices)
         {
+            if (!ranges.CanAnalyseOverlap())
+            {
+                continue;
+            }
             const auto pid = group(TrackGroup::Analysis, device);
             std::size_t order = 0;
             const std::pair<const char *, const Intervals *> views[]{

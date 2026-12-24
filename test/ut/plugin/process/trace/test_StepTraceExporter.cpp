@@ -6,10 +6,12 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 
 #include "trace/StepTraceExporter.h"
+#include "trace/TraceWriters.h"
 
 namespace msmonitor::process
 {
@@ -144,6 +146,10 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
     step->events.push_back(std::make_shared<StepEvent>(StepEvent{115, 125, {{"kind", "FutureActivity"}}}));
     step->events.push_back(std::make_shared<StepEvent>(
         StepEvent{120, 180, {{"kind", "Marker"}, {"sourceKind", "Device"}, {"deviceId", 0}, {"streamId", 3}}}));
+    step->events.push_back(std::make_shared<StepEvent>(StepEvent{
+        130, 150, {{"kind", "Kernel"}, {"name", "Add"}, {"type", "KERNEL_AICORE"}, {"deviceId", 0}, {"streamId", 4}}}));
+    step->events.push_back(std::make_shared<StepEvent>(
+        StepEvent{140, 160, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 5}}}));
     exporter.WriteStep(step);
 
     const auto path = FindTraceFile(outputDir / "step_7", 2, ".db");
@@ -152,19 +158,50 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
     ASSERT_EQ(status, SQLITE_OK);
     const char *query =
-        "SELECT CAST(value AS INTEGER), startTimeNs, endTimeNs, TASK.startNs, TASK.endNs, streamId "
+        "SELECT CAST(value AS INTEGER), startTimeNs, endTimeNs, TASK.startNs, TASK.endNs, streamId, "
+        "(SELECT COUNT(*) FROM COMPUTE_TASK_INFO), (SELECT COUNT(*) FROM COMMUNICATION_OP), "
+        "(SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'MSMONITOR_STEP_ANALYSIS') "
         "FROM META_DATA, SESSION_TIME_INFO, TASK, RANK_DEVICE_MAP "
-        "WHERE name = 'msmonitor_step_id' AND rankId = 2 AND RANK_DEVICE_MAP.deviceId = TASK.deviceId";
+        "WHERE name = 'msmonitor_step_id' AND rankId = 2 AND RANK_DEVICE_MAP.deviceId = TASK.deviceId AND streamId = 3";
     sqlite3_stmt *raw = nullptr;
     ASSERT_EQ(sqlite3_prepare_v2(db.get(), query, -1, &raw, nullptr), SQLITE_OK);
     const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
     ASSERT_EQ(sqlite3_step(statement.get()), SQLITE_ROW);
-    const int expected[] = {7, 100, 200, 120, 180, 3};
-    for (int i = 0; i < 6; ++i)
+    const int expected[] = {7, 100, 200, 120, 180, 3, 1, 1, 0};
+    for (int i = 0; i < static_cast<int>(std::size(expected)); ++i)
     {
-        EXPECT_EQ(sqlite3_column_int(statement.get(), i), expected[i]);
+        EXPECT_EQ(sqlite3_column_int(statement.get(), i), expected[i]) << "column " << i;
     }
     EXPECT_EQ(sqlite3_step(statement.get()), SQLITE_DONE);
+}
+
+TEST_F(StepTraceExporterTest, PreservesSingleActivityAndMarkerWithoutOverlapTracks)
+{
+    for (const auto *kind : {"Kernel", "Communication"})
+    {
+        auto step = std::make_shared<StepDataOutput>();
+        step->rank = 0;
+        step->boundary = {7, 100, 200};
+        step->events = {
+            std::make_shared<StepEvent>(StepEvent{100, 200, {{"kind", "Marker"}, {"name", "step 7"}, {"deviceId", 0}}}),
+            std::make_shared<StepEvent>(StepEvent{110, 150, {{"kind", kind}, {"deviceId", 0}, {"streamId", 1}}})};
+        std::ostringstream output;
+        WriteChromeTrace({step}, output, {});
+        const auto trace = nlohmann::json::parse(output.str());
+        std::vector<std::string> activities;
+        for (const auto &event : trace.at("traceEvents"))
+        {
+            if (event.at("ph") == "X")
+            {
+                activities.push_back(event.at("cat").get<std::string>());
+            }
+            if (event.at("name") == "process_name")
+            {
+                EXPECT_NE(event.at("args").at("name"), "Overlap Analysis");
+            }
+        }
+        EXPECT_EQ(activities, (std::vector<std::string>{"Marker", kind}));
+    }
 }
 
 TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationGroup)

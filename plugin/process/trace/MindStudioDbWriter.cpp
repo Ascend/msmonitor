@@ -106,12 +106,6 @@ class StepDatabase
         FinishRow(statement);
     }
 
-    void CreateExtension(const std::string &table, const schema::TableColumns &columns)
-    {
-        CreateTable(table, columns);
-        Prepare(table, columns.size(), &columns);
-    }
-
     std::uint64_t StringId(const std::string &text)
     {
         if (const auto found = strings_.find(text); found != strings_.end())
@@ -133,12 +127,12 @@ class StepDatabase
     }
 
    private:
-    sqlite3_stmt *Prepare(const std::string &table, std::size_t width, const schema::TableColumns *extension = nullptr)
+    sqlite3_stmt *Prepare(const std::string &table, std::size_t width)
     {
         auto &statement = statements_[table];
         if (!statement)
         {
-            const auto &columns = extension ? *extension : schema_.GetTableCols(table);
+            const auto &columns = schema_.GetTableCols(table);
             if (columns.empty() || columns.size() != width)
             {
                 throw std::runtime_error("DB schema mismatch: " + table);
@@ -382,30 +376,6 @@ void WriteMetadata(StepDatabase &db, const StepDataOutput &step, std::uint64_t p
     }
 }
 
-void WriteStepAnalysis(StepDatabase &db, const StepDataOutput &step)
-{
-    // Derived scopes use a private extension table, never masquerade as collected TASK rows.
-    const schema::TableColumns derived{
-        {"deviceId", "INTEGER"}, {"scope", "TEXT"}, {"startNs", "INTEGER"}, {"endNs", "INTEGER"}};
-    db.CreateExtension("MSMONITOR_STEP_ANALYSIS", derived);
-    const auto analysis = step.analysis ? step.analysis : AnalyseStepIntervals(step);
-    for (const auto &[device, ranges] : analysis->devices)
-    {
-        for (const auto &[scope, intervals] : std::vector<std::pair<const char *, const Intervals *>>{
-                 {"computing", &ranges.computing},
-                 {"communication", &ranges.communication},
-                 {"overlap", &ranges.overlap},
-                 {"uncovered_communication", &ranges.uncoveredCommunication},
-                 {"observed_free", &ranges.free}})
-        {
-            for (const auto &[start, end] : *intervals)
-            {
-                db.Insert("MSMONITOR_STEP_ANALYSIS", device, scope, start, end);
-            }
-        }
-    }
-}
-
 }  // namespace
 
 void WriteMindStudioDb(const StepDataOutput &step, const std::filesystem::path &file)
@@ -442,7 +412,6 @@ void WriteMindStudioDb(const StepDataOutput &step, const std::filesystem::path &
                      << ", step: " << step.boundary.stepId << ", count: " << skipped;
     }
     WriteMetadata(db, step, processId, devices, sessionStart, sessionEnd);
-    WriteStepAnalysis(db, step);
     db.Commit();
 }
 }  // namespace msmonitor::process

@@ -136,8 +136,11 @@ std::shared_ptr<const StepAnalysis> AnalyseStepIntervals(const StepDataOutput &s
     {
         device.computing = MergeIntervals(std::move(device.computing));
         device.communication = MergeIntervals(std::move(device.communication));
-        AnalyseCommunicationOverlap(device);
-        AnalyseFreeIntervals(device, step.boundary);
+        if (device.CanAnalyseOverlap())
+        {
+            AnalyseCommunicationOverlap(device);
+            AnalyseFreeIntervals(device, step.boundary);
+        }
     }
     return result;
 }

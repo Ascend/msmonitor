@@ -328,6 +328,8 @@ MindStudio Insight 将各类事件分行显示，每一行称为一条泳道。�
 
 #### 通算掩盖（Overlap Analysis）
 
+同一设备在同一 Step 内既有计算区间又有通信区间时，才生成这组泳道及对应的重叠、未掩盖通信和空闲占比。仅采集其中一类配合 `Marker` 时，仍保留 Step、原始事件和已采集类型的统计。
+
 Communication 分组按通信组展示单次事件。Overlap Analysis 下的同名泳道汇总本设备所有通信组的活动，重叠的时间只计一次。
 
 ![Step 3 局部时间线，展示线程、设备流和 Overlap Analysis 的四条泳道](../figures/msmonitor_trace_step3_dataloader.png)
@@ -339,7 +341,9 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 | Computing | 至少有一个计算算子在执行。 |
 | Communication | 至少有一个通信算子在执行，包含与计算重叠的部分。 |
 | Communication(Not Overlapped) | 通信正在执行，且未与计算重叠。 |
-| Free | 该步内未观测到计算或通信事件。 |
+| Free | Step 标记范围内，既无计算也无通信的时段，包括首个活动之前和最后一个活动之后的空闲时间。 |
+
+msMonitor 以 Step 标记为界，仅观测到计算或通信时不输出 Free。msprof 以设备任务的起止时间为界，必要时按计算和通信区间扩展范围，即使只观测到一类活动也可能输出 Free。统计范围或采集项不一致时，两者的 Free 时长不能直接比较。
 
 ### 4.3 MindStudio DB
 
@@ -380,10 +384,14 @@ Communication 分组按通信组展示单次事件。Overlap Analysis 下的同�
 
 两类算子均记录调用次数、耗时统计和 KDE 分簇结果（`clusters`）。跨步调用只在开始的 Step 计一次，各步的活动占比只计算与该步重叠的区间。
 
-**活动占比** 按设备分别统计。仅凭该步的数据，无法区分某类事件未启用采集或该步没有此类调用。缺失的占比字段不能按 0 处理。
+**活动占比** 按设备分别统计，分母为该 Step 的总时长。缺失的占比字段不能按 0 处理。
 
-| 同一设备在本步内观测到的事件 | `activity_ratios` 中的占比字段 |
+| `activity_ratios` 字段 | 对应的 Trace 泳道或区间 |
 | --- | --- |
-| 仅计算或仅通信 | 只写入 `kernel` 或 `communication`。 |
-| 计算和通信 | 写入上述两项，以及重叠（`overlap`）、未掩盖通信（`uncovered_communication`）和空闲（`observed_free`）占比。两类事件未重叠时，`overlap` 为 0。 |
-| 无计算和通信 | 省略该设备。所有设备都未观测到这两类事件时，`activity_ratios` 为空数组，仍保留 Step 和自定义打点。 |
+| `computing` | Computing |
+| `communication` | Communication |
+| `communication_not_overlapped` | Communication(Not Overlapped) |
+| `free` | Free |
+| `overlap` | Computing 和 Communication 的交集。两者均有活动但没有交集时为 0。 |
+
+仅观测到计算或通信时，只写入对应的占比。两类活动都未观测到时，省略该设备。所有设备均无活动时，`activity_ratios` 为空数组，仍保留 Step 和自定义打点。

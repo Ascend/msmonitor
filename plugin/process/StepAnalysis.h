@@ -31,6 +31,9 @@ struct DeviceAnalysis
     Intervals overlap;
     Intervals uncoveredCommunication;
     Intervals free;
+
+    // Missing activity may mean collection was disabled. Disjoint inputs still give a valid zero overlap.
+    bool CanAnalyseOverlap() const { return !computing.empty() && !communication.empty(); }
 };
 
 // Shared by metrics and trace export. All ranges are clipped to the step.
