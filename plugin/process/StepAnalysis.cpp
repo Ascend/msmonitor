@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <string_view>
 
 namespace msmonitor::process
 {
@@ -54,6 +55,20 @@ std::uint64_t IntervalLength(const Intervals &intervals)
 
 namespace
 {
+// Match msprof's overlap classifier without dropping the original hardware events or operator statistics.
+bool IsCommunicationKernel(const nlohmann::json &data)
+{
+    const auto it = data.find("name");
+    if (it == data.end() || !it->is_string())
+    {
+        return false;
+    }
+    const std::string_view name = it->get_ref<const std::string &>();
+    const auto endsWith = [name](std::string_view suffix)
+    { return name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix; };
+    return endsWith("AicpuKernel") || endsWith("AivKernel");
+}
+
 // Both inputs are sorted, disjoint unions. Emit communication's covered and uncovered parts.
 void AnalyseCommunicationOverlap(DeviceAnalysis &device)
 {
@@ -122,7 +137,8 @@ std::shared_ptr<const StepAnalysis> AnalyseStepIntervals(const StepDataOutput &s
     for (const auto &event : step.events)
     {
         const auto kind = event->data.value("kind", "");
-        if ((kind != "Kernel" && kind != "Communication") || !event->data.contains("deviceId"))
+        if ((kind != "Kernel" && kind != "Communication") || !event->data.contains("deviceId") ||
+            (kind == "Kernel" && IsCommunicationKernel(event->data)))
         {
             continue;
         }

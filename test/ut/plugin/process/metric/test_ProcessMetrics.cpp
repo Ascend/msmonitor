@@ -298,6 +298,44 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
     EXPECT_EQ(row.at("ranges").at(0).at("name"), "load");
 }
 
+TEST(ProcessMetrics, ExcludesCommunicationKernelsFromCoverageButPreservesOperatorStatistics)
+{
+    StepDataOutput step;
+    step.rank = 0;
+    step.boundary = {1, 100, 200};
+    step.completion = StepCompletion::QuietBatch;
+    const auto kernel = [](const char *name, unsigned start, unsigned end)
+    {
+        return std::make_shared<StepEvent>(StepEvent{
+            start,
+            end,
+            {{"kind", "Kernel"}, {"type", "KERNEL_AICPU"}, {"name", name}, {"deviceId", 0}, {"streamId", 2}}});
+    };
+    step.events = {kernel("HcclLaunchAicpuKernel", 110, 130), kernel("HcclLaunchP2pAicpuKernel", 130, 140),
+                   kernel("HcclAivKernel", 140, 160),
+                   std::make_shared<StepEvent>(
+                       StepEvent{110, 170, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 2}}})};
+    nlohmann::json ratios;
+    LocalMetricExporter exporter("job", 1,
+                                 [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
+                                 {
+                                     const auto row = nlohmann::json::parse(line);
+                                     ratios = row.at("activity_ratios").at(0);
+                                     EXPECT_EQ(row.at("kernels").size(), step.events.size() - 1);
+                                 });
+    step.ownedEvents = step.events;
+    exporter.ExportStep(step);
+    EXPECT_EQ(ratios, (nlohmann::json{{"device", 0}, {"communication", 0.6}}));
+
+    step.events.push_back(kernel("ComputeAicpuKernelExtra", 160, 180));
+    step.ownedEvents = step.events;
+    exporter.ExportStep(step);
+    EXPECT_EQ(ratios.at("computing"), 0.2);
+    EXPECT_EQ(ratios.at("overlap"), 0.1);
+    EXPECT_EQ(ratios.at("communication_not_overlapped"), 0.5);
+    EXPECT_EQ(ratios.at("free"), 0.3);
+}
+
 TEST(ProcessMetrics, ExportsAllKernelAndCommunicationGroupsBeyond256)
 {
     StepDataOutput step;
