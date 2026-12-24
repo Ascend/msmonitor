@@ -25,6 +25,11 @@ def dispatch(service, path, params):
     def arg(key, default=""):
         return params.get(key, [default])[0]
 
+    def ranks_arg():
+        # Grafana sends a text filter. Other HTTP clients can send a JSON array.
+        ranks = arg("ranks")
+        return json.loads(ranks) if ranks.lstrip().startswith("[") else ranks
+
     if path == "health":
         return {"ok": True}
     job = arg("job")
@@ -49,23 +54,19 @@ def dispatch(service, path, params):
     selections = json.loads(arg("selections")) if arg("selections") else None
     if arg("selections") and selections is None:
         raise ValueError("selections 必须是非空列表")
-    # Grafana sends a text filter. Other HTTP clients can send a JSON array.
-    ranks = arg("ranks")
-    if ranks.lstrip().startswith("["):
-        ranks = json.loads(ranks)
     step = arg("step") or None
     if path in ("ranges", "coverage-duration"):
         query = service.ranges if path == "ranges" else service.coverage_duration
-        return query(*window, ranks=ranks, selections=selections, progressive=arg("progressive") == "true")
+        return query(*window, ranks=ranks_arg(), selections=selections, progressive=arg("progressive") == "true")
     if path in ("coverage-ranks", "operator-ranks"):
         paging = {k: arg(k) for k in ("page", "page_size", "sort", "order") if k in params}
         if path == "coverage-ranks":
-            return service.coverage_ranks(*window, step, ranks=ranks, selections=selections, **paging)
+            return service.coverage_ranks(*window, step, ranks=ranks_arg(), selections=selections, **paging)
         return service.operator_ranks(
-            *window, step, json.loads(arg("operators", "{}")), ranks=ranks, selections=selections, **paging
+            *window, step, json.loads(arg("operators", "{}")), ranks=ranks_arg(), selections=selections, **paging
         )
     if path == "operator-rank-options":
-        return service.operator_rank_options(*window, step, ranks=ranks, selections=selections)
+        return service.operator_rank_options(*window, step, ranks=ranks_arg(), selections=selections)
     if path == "group-search":
         return service.group_search(
             *window,

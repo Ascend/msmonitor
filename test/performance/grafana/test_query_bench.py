@@ -8,12 +8,81 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Regression checks for the Rank tables in the fully reported L2/L3 benchmark."""
+"""Regression checks for response validation in the fully reported L2/L3 benchmark."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from query_bench import valid
+from query_bench import equivalent, measure, valid
+
+
+class ResponseTest(unittest.TestCase):
+    def setUp(self):
+        self.args = SimpleNamespace(
+            job="train", start=0, end=100, last=1, steps=1, ranks=1, kernel="MatMul", communication="AllReduce"
+        )
+
+    def test_equivalent_checks_nested_types_in_both_directions(self):
+        for a, b in (({}, None), ([], None), ([], {}), ([], ""), (1.0, "1"), (True, 1), (False, 0.0)):
+            with self.subTest(a=a, b=b):
+                self.assertFalse(equivalent({"rows": [a]}, {"rows": [b]}))
+                self.assertFalse(equivalent({"rows": [b]}, {"rows": [a]}))
+        self.assertTrue(equivalent([True, None, 1.0], [True, None, 1.0 + 1e-11]))
+        self.assertFalse(equivalent([1.0], [1.1]))
+
+    def test_invalid_response_containers(self):
+        for path in ("ranges", "operator-ranks", "operator-rank-options"):
+            for result in (None, [], {}, {"rows": {}}, {"rows": [None]}, {"operators": []}):
+                with self.subTest(path=path, result=result):
+                    self.assertFalse(valid(self.args, path, {}, result))
+
+    def test_operator_choices_require_lists(self):
+        for kernel in (None, "MatMul", {"MatMul": True}, []):
+            result = {"operators": {"Kernel": kernel, "Communication": ["AllReduce"]}}
+            self.assertFalse(valid(self.args, "operator-trend-options", {}, result))
+
+    def test_rank_table_rejects_boolean_counts_and_ids(self):
+        row = {"rank": 0, "values": {"Kernel": {"MatMul": 1.0}, "Communication": {"AllReduce": 0.0}}}
+        result = {"step": 1, "total": 1, "reported": 1, "rows": [row]}
+        self.assertTrue(valid(self.args, "operator-ranks", {}, result))
+        for field in ("step", "total", "reported"):
+            with self.subTest(field=field):
+                self.assertFalse(valid(self.args, "operator-ranks", {}, {**result, field: True}))
+        row["rank"] = False
+        self.assertFalse(valid(self.args, "operator-ranks", {}, result))
+
+    def test_trends_require_well_formed_steps_and_stats(self):
+        stat = {"ranks": 1, "value": 0.0}
+        row = {"step": 1, "series": [{"MatMul": stat}]}
+        options = {"operators": ["MatMul"]}
+        self.assertTrue(valid(self.args, "operator-trends", options, {"rows": [row]}))
+        for series in (
+            None,
+            [],
+            {},
+            [None],
+            [[]],
+            [{}],
+            [{"MatMul": None}],
+            [{"MatMul": {}}],
+            [{"MatMul": {"ranks": 1}}],
+            [{"MatMul": {**stat, "value": False}}],
+            [{"MatMul": {**stat, "ranks": True}}],
+        ):
+            with self.subTest(series=series):
+                result = {"rows": [{"step": 1, "series": series}]}
+                self.assertFalse(valid(self.args, "operator-trends", options, result))
+        for bad in ({"step": 1}, {"series": row["series"]}, {**row, "step": True}):
+            self.assertFalse(valid(self.args, "ranges", {}, {"rows": [bad]}))
+
+    def test_measure_reports_path_and_options_on_invalid_response(self):
+        with (
+            patch("query_bench.cases", return_value=[("coverage-ranks", {"step": 1})]),
+            patch("query_bench.http_query", return_value={}),
+            self.assertRaisesRegex(ValueError, "http result for coverage-ranks .*'step': 1"),
+        ):
+            measure(self.args, None)
 
 
 class RankTableTest(unittest.TestCase):

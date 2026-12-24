@@ -65,11 +65,30 @@ class QueryParameterTest(unittest.TestCase):
             self.assertEqual(response, (200, expected))
 
     def test_invalid_rank_lists_return_400_before_query(self):
-        for ranks in ("[0,", "[1.9]", "[-0.5]", "[-1]", "[true]", "[null]", "[[2]]", "[{}]", "0,2.9"):
-            for endpoint in ("coverage-ranks", "operator-rank-options"):
+        for endpoint, params in (
+            ("ranges", {}),
+            ("coverage-duration", {}),
+            ("coverage-ranks", {"step": 8}),
+            ("operator-rank-options", {"step": 8}),
+            ("operator-ranks", {"step": 8, "operators": '{"Kernel":["MatMul"]}'}),
+        ):
+            for ranks in ("[0,", "[1.9]", "[-0.5]", "[-1]", "[true]", "[null]", "[[2]]", "[{}]", "0,2.9"):
                 with self.subTest(endpoint=endpoint, ranks=ranks):
-                    self.assertEqual(http_get(self.service, endpoint, step=8, ranks=ranks)[0], 400)
+                    self.assertEqual(http_get(self.service, endpoint, ranks=ranks, **params)[0], 400)
         self.assertFalse(self.summary.mock_calls)
+
+    def test_unrelated_endpoints_ignore_malformed_ranks(self):
+        for endpoint, params in (
+            ("group-search", {"step": 8, "list": "ranks"}),
+            ("operator-trend-options", {}),
+            ("operator-trends", {"operators": '["MatMul"]'}),
+            ("kde-options", {"step": 8, "rank": 0}),
+            ("kde", {"step": 8, "rank": 0, "operator": "MatMul"}),
+        ):
+            with self.subTest(endpoint=endpoint):
+                expected = http_get(self.service, endpoint, **params)
+                self.assertEqual(expected[0], 200)
+                self.assertEqual(http_get(self.service, endpoint, ranks="[", **params), expected)
 
     def test_http_integer_arguments_preserve_zero_step_and_reject_invalid_pages(self):
         self.summary.coverage_ranks.query.side_effect = lambda *args: (args[3], args[-2], args[-1])

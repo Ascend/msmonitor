@@ -75,7 +75,7 @@ def valid_kde(path, options, result):
 
 
 def valid(job, path, options, result):
-    if result.get("partial") or result.get("error"):
+    if not isinstance(result, dict) or result.get("partial") or result.get("error"):
         return False
     if path == "overview":
         rows = result["rows"]
@@ -94,13 +94,6 @@ def valid(job, path, options, result):
         return False
     if path in ("operator-rank-options", "operator-trend-options"):
         return all(name in result["operators"][kind] for kind, name, *_ in OPERATORS)
-    if path in ("ranges", "coverage-duration", "operator-trends"):
-        if any(
-            not query_bench.valid_duration(stat["value"])
-            for row in result["rows"]
-            for stat in row["series"][0].values()
-        ):
-            return False
     if path in ("ranges", "coverage-duration"):
         names = {r[1] for r in RANGES} if path == "ranges" else set(query_bench.COVERAGE_FIELDS)
         return all(row["series"][0].keys() == names for row in result["rows"])
