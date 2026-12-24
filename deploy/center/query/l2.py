@@ -12,21 +12,15 @@
 
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
-from concurrent.futures import Future, ProcessPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
-from functools import lru_cache, partial
-from itertools import islice, repeat
+from functools import partial
 from math import isfinite
-from multiprocessing import get_context
-import logging
-import os
-from pathlib import Path
 from re import escape
 from typing import NamedTuple
 from threading import Lock
-from time import monotonic, time
+from time import monotonic
 
-from prometheus import PREFIX, Prometheus, selector
+from .execution import ResultCache, cache_ttl
+from .prometheus import PREFIX, selector
 
 STEP = PREFIX + "step_index"
 DURATION = PREFIX + "iteration_duration_seconds"
@@ -36,45 +30,6 @@ RANGE_CALLS = PREFIX + "range_calls"
 SCOPES = "overlap|uncovered_communication|communication|kernel_active|observed_free"
 TILE_MS = 300_000
 RANK_BATCH_BUDGET_MS = 320_000_000
-
-
-class ResultCache:
-    """Share in-flight work; keep only small completed query results, never raw matrices."""
-
-    def __init__(self, limit):
-        self.entries = OrderedDict()
-        self.pending = {}
-        self.limit = limit
-        self.lock = Lock()
-
-    def get(self, key, ttl, load):
-        with self.lock:
-            if key in self.entries:
-                expires, value = self.entries[key]
-                if monotonic() < expires:
-                    self.entries.move_to_end(key)
-                    return value
-                del self.entries[key]
-            future = self.pending.get(key)
-            owner = future is None
-            if owner:
-                future = self.pending[key] = Future()
-        if not owner:
-            return future.result()
-        try:
-            value = load()
-        except BaseException as error:
-            with self.lock:
-                future.set_exception(error)
-                del self.pending[key]
-            raise
-        with self.lock:
-            self.entries[key] = monotonic() + ttl, value
-            while len(self.entries) > self.limit:
-                self.entries.popitem(last=False)
-            future.set_result(value)
-            del self.pending[key]
-        return value
 
 
 class Selection(NamedTuple):
@@ -111,10 +66,6 @@ def selection_plan(history, selections):
 
 def numeric_ranks(labels):
     return {int(label) for label in labels if label.isascii() and label.isdecimal()}
-
-
-def cache_ttl(end, live_ttl=10):
-    return 120 if end < time() * 1000 - 120_000 else live_ttl
 
 
 def rank_match(ranks):
@@ -249,24 +200,6 @@ def reduce_rank(series, coverage, steps, changes, result, bounds):
                 add_stat(result[step], name, amount, weight)
 
 
-@lru_cache(maxsize=1)
-def worker_count():
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    try:
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="ascii").split()
-        if quota != "max":
-            cpus = min(cpus, max(1, int(quota) // int(period)))
-    except (OSError, ValueError) as error:
-        logging.debug("Could not read cgroup cpu limit: %s", error)
-    try:
-        # Keep room for the HTTP process and sibling services in small center containers.
-        limit = int(Path("/sys/fs/cgroup/memory.max").read_text(encoding="ascii"))
-        cpus = min(cpus, max(1, (limit // (1024 * 1024) - 128) // 96))
-    except (OSError, ValueError) as error:
-        logging.debug("Could not read cgroup memory limit: %s", error)
-    return min(4, cpus)
-
-
 def coverage_milliseconds(series):
     """Reconstruct device interval lengths from the exact step that supplied the denominator."""
     durations = {}
@@ -316,18 +249,16 @@ def partition(prom, metrics, filters, start, end, coverage, changes, steps, defa
     return values, bounds
 
 
-def remote_partition(url, args):
-    prom = Prometheus()
-    prom.url = url
-    return partition(prom, *args)
-
-
 def merge_partition(result, bounds, part):
     values, spans = part
     for step, (first, last) in spans.items():
         if step in bounds:
             first, last = min(first, bounds[step][0]), max(last, bounds[step][1])
         bounds[step] = first, last
+    merge_stats(result, values)
+
+
+def merge_stats(result, values):
     for step, names in values.items():
         target = result[step]
         for name, stat in names.items():
@@ -350,31 +281,13 @@ class PageScan:
 
 
 class L2Queries:
-    def __init__(self, prom):
+    def __init__(self, prom, workers):
         self.prom = prom
+        self.workers = workers
         self.cache = ResultCache(256)
         self.meta = ResultCache(32)
         self.pages = OrderedDict()
         self.page_lock = Lock()
-        self.pool = None
-        self.pool_lock = Lock()
-
-    def parallel_partitions(self, batches, worker=remote_partition):
-        workers = worker_count()
-        with self.pool_lock:
-            if self.pool is None:
-                self.pool = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
-            pool = self.pool
-        try:
-            # Executor.map on Python 3.12 submits its whole input eagerly.
-            while window := tuple(islice(batches, 2 * workers)):
-                yield from pool.map(worker, repeat(self.prom.url), window)
-        except BrokenProcessPool:
-            with self.pool_lock:
-                if self.pool is pool:
-                    self.pool = None
-                    pool.shutdown(wait=False, cancel_futures=True)
-            raise
 
     def latest(self, scope, start, end):
         def find():
@@ -419,10 +332,7 @@ class L2Queries:
                 members = {r: changes[r] for r in batch if r in changes}
                 yield metrics, {**filters, **rank_filter}, start, end, coverage, members, steps, defaults
 
-        if isinstance(self.prom, Prometheus) and len(ranks) > batch_size and worker_count() > 1:
-            parts = self.parallel_partitions(batches())
-        else:
-            parts = (partition(self.prom, *args) for args in batches())
+        parts = self.workers.map(partition, batches(), parallel=len(ranks) > batch_size)
         for part in parts:
             merge_partition(result, bounds, part)
         for values in result.values():

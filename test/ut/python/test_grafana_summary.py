@@ -19,12 +19,13 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
-with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center/grafana/backend"), *sys.path]):
-    from l2 import COVERAGE, RANGE_CALLS, RANGE_SUM, Selection
-    from operator_trends import OP_STEP, OP_TOTAL
-    from prometheus import DAY, Prometheus
-    from server import dispatch
-    from summary import (
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center"), *sys.path]):
+    from query.l2 import COVERAGE, RANGE_CALLS, RANGE_SUM, Selection
+    from query.operator_trends import OP_STEP, OP_TOTAL
+    from query.prometheus import DAY, Prometheus
+    from query import QueryService
+    from query.server import dispatch as dispatch_request
+    from query.summary import (
         DURATION,
         STEP,
         VALID,
@@ -36,6 +37,10 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deplo
         step_keys,
         summarize_reporting,
     )
+
+
+def dispatch(summary, path, params):
+    return dispatch_request(QueryService(summary=summary), path, params)
 
 
 class StepStatisticsTest(unittest.TestCase):
@@ -149,8 +154,8 @@ class L2AggregationTest(unittest.TestCase):
                 replacement.submit.return_value = completed
                 queries = Summary(Prometheus()).l2_queries
                 with (
-                    patch("l2.worker_count", return_value=2),
-                    patch("l2.ProcessPoolExecutor", side_effect=[broken, replacement]) as factory,
+                    patch("query.execution.worker_count", return_value=2),
+                    patch("query.execution.ProcessPoolExecutor", side_effect=[broken, replacement]) as factory,
                 ):
                     with self.assertRaises(BrokenProcessPool):
                         queries.block(*args)
@@ -234,7 +239,7 @@ class L2AggregationTest(unittest.TestCase):
         self.assertEqual([r["value"] for r in rows], [400, 900, 400])
         self.assertEqual((rows[1]["min"], rows[1]["max"]), (200, 1600))
         summary = Summary(prom)
-        with patch("l2.monotonic", side_effect=count(0, 0.3).__next__):
+        with patch("query.l2.monotonic", side_effect=count(0, 0.3).__next__):
             page = summary.l2(*args, progressive=True)
             self.assertTrue(page["partial"])
             self.assertEqual(page["unit"], "ms")
@@ -469,8 +474,8 @@ class OverviewTest(unittest.TestCase):
 
         with (
             patch.object(summary, "_rank_buckets", side_effect=paused) as scan,
-            patch("summary.time", return_value=101) as clock,
-            patch("l2.Future", SharedFuture),
+            patch("query.summary.time", return_value=101) as clock,
+            patch("query.execution.Future", SharedFuture),
             ThreadPoolExecutor(2) as pool,
         ):
             overview = pool.submit(summary.overview_result, {}, 0, 200)
@@ -482,12 +487,12 @@ class OverviewTest(unittest.TestCase):
             self.assertEqual(overview.result()["rows"][0]["mean"], trend.result()[0]["mean"])
             scan.assert_called_once()
 
-    @patch("summary.time", return_value=330)
+    @patch("query.summary.time", return_value=330)
     def test_rolling_replays_late_ranks_and_expires_old_prefix(self, _):
         samples = [(0, 10_000, 1, 1, 1), (0, 50_000, 2, 2, 1), (0, 290_000, 3, 2, 1)]
         prom = self.prom(samples)
         summary = Summary(prom)
-        with patch("summary.monotonic", return_value=1) as now:
+        with patch("query.summary.monotonic", return_value=1) as now:
             first = summary.overview_result({}, 0, 300_000)
             samples.extend([(1, 290_000, 3, 4, 1), (1, 310_000, 4, 3, 1)])
             result = summary.overview_result({}, 30_000, 330_000)
@@ -500,7 +505,7 @@ class OverviewTest(unittest.TestCase):
             self.assertEqual(prom.matrix.call_args.args[2:], (40_000, 340_000))
             self.assertEqual(corrected["rows"][0]["count"], 2)
 
-    @patch("summary.time", return_value=330)
+    @patch("query.summary.time", return_value=330)
     def test_partial_left_edge_and_retried_prefix_recompute(self, _):
         for stamp in (25_000, 50_000):
             samples = [(0, stamp, 1, 1, 1), (1, 55_000, 1, 2, 1), (0, 200_000, 2, 2, 1)]
@@ -535,7 +540,7 @@ class JobStatusTest(unittest.TestCase):
         self.assertEqual(prom.matrix.call_args.args[1]["job_name"], "train")
         self.assertTrue(all(call.args[1].get("job_name") == "train" for call in prom.windows.call_args_list))
 
-    @patch("summary.time", return_value=1500)
+    @patch("query.summary.time", return_value=1500)
     def test_recent_uses_last_actual_step_without_optional_metric(self, _):
         prom = Mock()
         prom.vector.side_effect = [
@@ -547,7 +552,7 @@ class JobStatusTest(unittest.TestCase):
         self.assertEqual(result, {"step": 2, "received": 1000, "source": "step", "state": None})
         self.assertIn("[7d]", prom.vector.call_args_list[1].args[0])
 
-    @patch("summary.time", return_value=1500)
+    @patch("query.summary.time", return_value=1500)
     def test_recent_prefers_receiver_timestamp_when_available(self, _):
         prom = Mock()
         prom.vector.side_effect = [
@@ -560,7 +565,7 @@ class JobStatusTest(unittest.TestCase):
             {"step": 36, "received": 1497, "source": "receiver", "state": None},
         )
 
-    @patch("summary.time", return_value=1500)
+    @patch("query.summary.time", return_value=1500)
     def test_node_heartbeat_is_independent_of_steps_and_includes_last_offline_members(self, _):
         def heartbeat(ip, stamp, rank=None):
             labels = {"node_ip": ip}
@@ -628,7 +633,7 @@ class KdeOptionsTest(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             dispatch(summary, "kde-options", params)
-        with patch.object(summary.coverage_ranks, "step_windows", return_value=[(10, 11)]):
+        with patch("query.summary.step_windows", return_value=[(10, 11)]):
             choices = dispatch(summary, "kde-options", {**params, "rank": ["02"]})["choices"]
         self.assertEqual(
             [(row["stream"], row["operator"]) for row in choices], [("40", "allReduce"), ("41", "allGather")]
@@ -700,7 +705,7 @@ class KdeRankReadsTest(unittest.TestCase):
             return result
 
         prom.rows.side_effect = rows
-        with patch.object(summary.coverage_ranks, "step_windows", return_value=[(100, 120), (30000, 30020)]) as windows:
+        with patch("query.summary.step_windows", return_value=[(100, 120), (30000, 30020)]) as windows:
             choices = dispatch(summary, "kde-options", params)["choices"]
             self.assertEqual({choice["operator"] for choice in choices}, {"AllReduce"})
             profiles = dispatch(summary, "kde", params)["profiles"]
@@ -978,10 +983,10 @@ class OperatorRankComparisonTest(unittest.TestCase):
         )
 
     def test_member_transitions_cache_is_reused_across_sort_operator_or_rank_selection(self):
-        from l2 import selection_plan
+        from query.l2 import selection_plan
 
         opts = dict(selections='[{"framework":"dp"}]')
-        with patch("operator_ranks.selection_plan", wraps=selection_plan) as plan:
+        with patch("query.operator_ranks.selection_plan", wraps=selection_plan) as plan:
             self.query(**opts)
             self.query(**opts, operators='{"Kernel":["Shared"]}', ranks="0-1")
             plan.assert_called_once()

@@ -65,7 +65,8 @@ COPY --from=vmauth /vmauth-prod /usr/local/bin/vmauth
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 UVICORN_HOST=0.0.0.0
 WORKDIR /app
 COPY --from=i8-deps /install/ /usr/local/
-COPY control/app.py control/registry.py control/center.py control/center_config.py control/enrollment.py control/visualization.py control/standalone-haproxy.cfg ./
+COPY control/app.py control/registry.py control/center.py control/center_config.py control/enrollment.py control/visualization.py control/query_runtime.py control/standalone-haproxy.cfg ./
+COPY query /app/query
 
 USER 10001:10001
 EXPOSE 8443
@@ -76,7 +77,6 @@ FROM ${GRAFANA_IMAGE} AS grafana
 FROM center AS visualization
 
 COPY --from=grafana /usr/share/grafana /usr/share/grafana
-COPY grafana/backend /opt/msmonitor-visualization/backend
 COPY grafana/provisioning /opt/msmonitor-visualization/provisioning
 COPY grafana/dashboards /etc/grafana/dashboards
 COPY grafana/plugins /opt/msmonitor-visualization/plugins

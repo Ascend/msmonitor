@@ -1,8 +1,8 @@
 *
 !grafana/
-!grafana/backend/
-!grafana/backend/*.py
-grafana/backend/test_*.py
+!query/
+!query/*.py
+query/test_*.py
 !grafana/provisioning/
 !grafana/provisioning/**
 !grafana/dashboards/
@@ -15,6 +15,7 @@ grafana/backend/test_*.py
 !control/registry.py
 !control/center.py
 !control/visualization.py
+!control/query_runtime.py
 !control/center_config.py
 !control/enrollment.py
 !control/standalone-haproxy.cfg

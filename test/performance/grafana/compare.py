@@ -1,39 +1,55 @@
-"""Compare two static L1 runs with identical synthetic inputs."""
+"""Compare two Grafana runs with identical synthetic inputs."""
 
 import json
 import sys
 from pathlib import Path
 from statistics import median
 
-from scale_report import load, page_times
+from query_bench import equivalent
+from scale import case_name, cases, snapshot
+from scale_report import load, measurements
 
 
 def measure(root, job):
     api = [r for r in load(root / "api.jsonl") if r["job"] == job["job"]]
     pages = root / "pages.jsonl"
-    ui = [page_times(p, job) for p in load(pages) if p["spec"].split("/")[0] == job["job"]] if pages.exists() else []
-    if not api or not all(r["valid"] for r in api) or not all(ui):
-        raise ValueError(f"invalid measurements for {root}/{job['job']}")
-    return (len(api), len(ui)), [median(r["seconds"] for r in api)] + [median(col) for col in zip(*ui)]
+    ui = [p for p in load(pages) if p["spec"].split("/")[0] == job["job"]] if pages.exists() else []
+    config = root / "config.json"
+    if config.exists():
+        counts = json.loads(config.read_text())
+    elif "level" not in job:  # L1 runs created before the multi-level benchmark
+        counts = dict(runs=len(api), pages=len(ui))
+    else:
+        raise ValueError(f"missing {config}")
+    results = {}
+    for name, values, n, complete in measurements(job, api, ui, **counts):
+        if not complete or not values:
+            raise ValueError(f"invalid measurements for {root}/{job['job']} {name}")
+        results[name] = n, median(values)
+    return results
 
 
 def compare(before, after):
     jobs = load(before / "jobs.jsonl")
-    if jobs != load(after / "jobs.jsonl"):
-        raise ValueError("different datasets, check --end, --steps, --ranks and --seed")
+    if not jobs or jobs != load(after / "jobs.jsonl"):
+        raise ValueError("different datasets, check --level, --end, --steps, --ranks and --seed")
     lines = ["|卡数|测量项|轮次|原版秒|当前秒|耗时降幅|加速比|", "|---:|---|---:|---:|---:|---:|---:|"]
-    names = ("单独 overview", "首屏", "页面 overview", "rank-trend", "recent", "nodes")
     for job in jobs:
-        rows = [json.loads((root / (job["job"] + ".json")).read_text()) for root in (before, after)]
-        if rows[0] != rows[1]:
-            raise ValueError(f"overview result mismatch for {job['job']}")
-        n, old = measure(before, job)
-        m, new = measure(after, job)
-        if n != m:
-            raise ValueError("different number of runs")
-        for i, (a, b) in enumerate(zip(old, new)):
+        old = measure(before, job)
+        new = measure(after, job)
+        if old.keys() != new.keys():
+            raise ValueError("different measurements")
+        for path, options in cases(job):
+            name = case_name(path, options)
+            rows = [json.loads(snapshot(root, job, name).read_text()) for root in (before, after)]
+            if not equivalent(*rows):
+                raise ValueError(f"{name} result mismatch for {job['job']}")
+        for name, (n, a) in old.items():
+            m, b = new[name]
+            if n != m:
+                raise ValueError("different number of runs")
             ratio = f"{(1 - b / a):.1%}|{a / b:.2f}×" if a and b else "-|-"
-            lines.append(f"|{job['ranks']}|{names[i]}|{n[int(i > 0)]}|{a:.4f}|{b:.4f}|{ratio}|")
+            lines.append(f"|{job['ranks']}|{name}|{n}|{a:.4f}|{b:.4f}|{ratio}|")
     return "\n".join(lines)
 
 

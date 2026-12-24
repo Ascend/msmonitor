@@ -28,6 +28,7 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
 import enrollment
+import query_runtime
 import visualization
 from center_config import auth_config, retention_period, tenant_write_url
 
@@ -135,9 +136,9 @@ class Processes:
         child.launch(self.log)
         self.children.append(child)
 
-    def wait_for_visualization(self):
+    def wait_for_query_services(self):
         children = [child for child in self.children if child.readiness_url is not None]
-        self.wait_for(lambda: all(healthy(child.readiness_url) for child in children), "visualization readiness")
+        self.wait_for(lambda: all(healthy(child.readiness_url) for child in children), "query service readiness")
         self.check()
         for child in children:
             child.ready_once = True
@@ -287,8 +288,13 @@ def visualization_enabled():
     return os.getenv("MSMONITOR_VISUALIZATION") == "1"
 
 
+def query_enabled():
+    return visualization_enabled() or os.getenv("MSMONITOR_QUERY") == "1"
+
+
 def standalone(command, *, remote_write_url, enable_auth, migrate_from=None):
     dashboard = visualization_enabled()
+    queries = query_enabled()
     with (DATA / ".center.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         log_path = DATA / "center.log"
@@ -306,9 +312,10 @@ def standalone(command, *, remote_write_url, enable_auth, migrate_from=None):
             template = Template((APP / "standalone-haproxy.cfg").read_text(encoding="utf-8"))
             public_tls = " ssl crt /etc/msmonitor/tls.pem alpn h2,http/1.1" if tls else ""
             proxy_config = template.substitute(ADDRESSES, public_port=PUBLIC_PORT, public_tls=public_tls)
+            if queries:
+                account = query_runtime.query_tenant(config)
+                proxy_config += query_runtime.query_proxy(config, ADDRESSES["auth"], account)
             if dashboard:
-                account = visualization.grafana_tenant(config)
-                proxy_config += visualization.query_proxy(config, ADDRESSES["auth"], account)
                 write_url = (
                     tenant_write_url(config.get("public_write_origin") or f"https://127.0.0.1:{PUBLIC_PORT}", account)
                     if secure
@@ -350,9 +357,12 @@ def standalone(command, *, remote_write_url, enable_auth, migrate_from=None):
                 for scope, url in urls.items():
                     address = url if secure else remote_write_url.partition("/insert/")[0].rstrip("/")
                     print(f"Training ({scope}): --remote-write-url {address}", flush=True)
+                if queries:
+                    query_runtime.start(processes)
+                    if dashboard:
+                        visualization.start(processes, require_password=secure)
+                    processes.wait_for_query_services()
                 if dashboard:
-                    visualization.start(processes, require_password=secure)
-                    processes.wait_for_visualization()
                     enrollment_dir = shared if account in config.get("scope_accounts", {}).values() else None
                     visualization.print_connections(write_url, enrollment_dir, secure=secure, tls=tls)
                     print(f"Service log: {log_path}", flush=True)
@@ -384,11 +394,13 @@ def standalone_args(argv):
 
 def main():
     mode = os.getenv("MSMONITOR_MODE", "standalone")
+    if sys.argv[1:] == ["query-healthcheck"]:
+        return 0 if mode == "standalone" and query_enabled() and healthy(query_runtime.HEALTH_URL) else 1
     if sys.argv[1:] == ["visualization-healthcheck"]:
         if mode != "standalone" or not visualization_enabled():
             print("Bundled visualization is disabled")
             return 1
-        status = {name: healthy(url) for name, url in visualization.HEALTH_URLS.items()}
+        status = {"summary": healthy(query_runtime.HEALTH_URL), "grafana": healthy(visualization.HEALTH_URL)}
         print(json.dumps(status))
         return 0 if all(status.values()) else 1
     if sys.argv[1:] == ["healthcheck"]:
