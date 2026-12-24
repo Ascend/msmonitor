@@ -3,13 +3,40 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <limits>
+#include <map>
 #include <sstream>
 
 #include "metric/StepMetricExporter.h"
+#include "metric/StepMetricReporter.h"
 
 namespace msmonitor::process
 {
+// Exercise the real reporter without linking the HTTP transport or starting a server.
+struct PrometheusRemoteWrite::Connection
+{
+};
+PrometheusRemoteWrite::PrometheusRemoteWrite(std::string, std::string, std::string) {}
+PrometheusRemoteWrite::~PrometheusRemoteWrite() = default;
+
+namespace
+{
+using Coverage = std::multimap<std::string, double>;
+Coverage writtenCoverage;
+}  // namespace
+
+void PrometheusRemoteWrite::Write(const std::vector<MetricSample> &samples)
+{
+    for (const auto &sample : samples)
+    {
+        if (sample.name == "msmonitor_activity_coverage_ratio")
+        {
+            writtenCoverage.emplace(sample.labels.at("scope"), sample.value);
+        }
+    }
+}
+
 namespace
 {
 TEST(ProcessMetrics, SummarisesUnsortedDurations)
@@ -117,11 +144,12 @@ TEST(ProcessMetrics, WritesOneJsonLineWithExactBoundsCoverageRangesAndClusters)
     EXPECT_TRUE(row.at("valid").get<bool>());
     EXPECT_EQ(row.at("groups").at("g"), "dp");
     const auto &device = row.at("activity_ratios").at(0);
-    EXPECT_DOUBLE_EQ(device.at("kernel").get<double>(), 0.2);
+    EXPECT_EQ(device.size(), 6U);
+    EXPECT_DOUBLE_EQ(device.at("computing").get<double>(), 0.2);
     EXPECT_DOUBLE_EQ(device.at("communication").get<double>(), 0.2);
     EXPECT_DOUBLE_EQ(device.at("overlap").get<double>(), 0.1);
-    EXPECT_DOUBLE_EQ(device.at("uncovered_communication").get<double>(), 0.1);
-    EXPECT_DOUBLE_EQ(device.at("observed_free").get<double>(), 0.7);
+    EXPECT_DOUBLE_EQ(device.at("communication_not_overlapped").get<double>(), 0.1);
+    EXPECT_DOUBLE_EQ(device.at("free").get<double>(), 0.7);
     EXPECT_EQ(row.at("ranges").at(0).at("name"), "load\nbatch");
     EXPECT_DOUBLE_EQ(row.at("ranges").at(0).at("sum_seconds").get<double>(), 50e-9);
     const auto &kernel = row.at("kernels").at(0);
@@ -177,6 +205,42 @@ TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
     EXPECT_EQ(files[1], (std::vector<std::uint64_t>{5, 6}));
 }
 
+TEST(ProcessMetrics, RemoteWriteOmitsMissingScopesButReportsZeroOverlap)
+{
+    StepMetricReporter reporter("job", "", "", "");
+    StepDataOutput step;
+    step.rank = 0;
+    step.boundary = {1, 100, 200};
+    step.completion = StepCompletion::QuietBatch;
+    const auto report = [&](std::initializer_list<StepEventPtr> events)
+    {
+        step.events = step.ownedEvents = events;
+        writtenCoverage.clear();
+        reporter.ExportStep(step);
+        return writtenCoverage;
+    };
+    const auto kernel =
+        std::make_shared<StepEvent>(StepEvent{110, 130, {{"kind", "Kernel"}, {"deviceId", 0}, {"streamId", 0}}});
+    const auto comm =
+        std::make_shared<StepEvent>(StepEvent{150, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
+    const auto overlappingComm =
+        std::make_shared<StepEvent>(StepEvent{120, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
+
+    EXPECT_EQ(report({kernel}), (Coverage{{"kernel_active", 0.2}}));
+    EXPECT_EQ(report({comm}), (Coverage{{"communication", 0.3}}));
+    EXPECT_EQ(report({kernel, comm}), (Coverage{{"kernel_active", 0.2},
+                                                {"communication", 0.3},
+                                                {"overlap", 0.0},
+                                                {"uncovered_communication", 0.3},
+                                                {"observed_free", 0.5}}));
+    EXPECT_EQ(report({kernel, overlappingComm}), (Coverage{{"kernel_active", 0.2},
+                                                           {"communication", 0.6},
+                                                           {"overlap", 0.1},
+                                                           {"uncovered_communication", 0.5},
+                                                           {"observed_free", 0.3}}));
+    EXPECT_TRUE(report({}).empty());
+}
+
 TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
 {
     StepDataOutput step;
@@ -192,7 +256,7 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
         std::make_shared<StepEvent>(StepEvent{150, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
     const auto other =
         std::make_shared<StepEvent>(StepEvent{90, 110, {{"kind", "Communication"}, {"deviceId", 1}, {"streamId", 2}}});
-    const nlohmann::json kernelOnly{{"device", 0}, {"kernel", 0.2}};
+    const nlohmann::json kernelOnly{{"device", 0}, {"computing", 0.2}};
     const nlohmann::json commOnly{{"device", 0}, {"communication", 0.3}};
     for (const auto &event : {kernel, comm})
     {
@@ -212,7 +276,18 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
 
     step.events = step.ownedEvents = {kernel, comm};
     exporter.ExportStep(step);
-    EXPECT_EQ(row.at("activity_ratios").at(0).at("overlap"), 0.0);
+    const auto &disjoint = row.at("activity_ratios").at(0);
+    EXPECT_EQ(disjoint.at("overlap"), 0.0);
+    EXPECT_EQ(disjoint.at("communication_not_overlapped"), 0.3);
+    EXPECT_EQ(disjoint.at("free"), 0.5);
+
+    // A communication ending at the step boundary contributes no time to this step.
+    const auto previous =
+        std::make_shared<StepEvent>(StepEvent{90, 100, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
+    step.events = {kernel, previous};
+    step.ownedEvents = {kernel};
+    exporter.ExportStep(step);
+    EXPECT_EQ(row.at("activity_ratios").at(0), kernelOnly);
 
     step.events =
         step.ownedEvents = {std::make_shared<StepEvent>(StepEvent{110, 130, {{"kind", "Marker"}, {"name", "load"}}})};
@@ -221,6 +296,44 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
     EXPECT_TRUE(row.at("kernels").empty());
     EXPECT_TRUE(row.at("communications").empty());
     EXPECT_EQ(row.at("ranges").at(0).at("name"), "load");
+}
+
+TEST(ProcessMetrics, ExcludesCommunicationKernelsFromCoverageButPreservesOperatorStatistics)
+{
+    StepDataOutput step;
+    step.rank = 0;
+    step.boundary = {1, 100, 200};
+    step.completion = StepCompletion::QuietBatch;
+    const auto kernel = [](const char *name, unsigned start, unsigned end)
+    {
+        return std::make_shared<StepEvent>(StepEvent{
+            start,
+            end,
+            {{"kind", "Kernel"}, {"type", "KERNEL_AICPU"}, {"name", name}, {"deviceId", 0}, {"streamId", 2}}});
+    };
+    step.events = {kernel("HcclLaunchAicpuKernel", 110, 130), kernel("HcclLaunchP2pAicpuKernel", 130, 140),
+                   kernel("HcclAivKernel", 140, 160),
+                   std::make_shared<StepEvent>(
+                       StepEvent{110, 170, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 2}}})};
+    nlohmann::json ratios;
+    LocalMetricExporter exporter("job", 1,
+                                 [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
+                                 {
+                                     const auto row = nlohmann::json::parse(line);
+                                     ratios = row.at("activity_ratios").at(0);
+                                     EXPECT_EQ(row.at("kernels").size(), step.events.size() - 1);
+                                 });
+    step.ownedEvents = step.events;
+    exporter.ExportStep(step);
+    EXPECT_EQ(ratios, (nlohmann::json{{"device", 0}, {"communication", 0.6}}));
+
+    step.events.push_back(kernel("ComputeAicpuKernelExtra", 160, 180));
+    step.ownedEvents = step.events;
+    exporter.ExportStep(step);
+    EXPECT_EQ(ratios.at("computing"), 0.2);
+    EXPECT_EQ(ratios.at("overlap"), 0.1);
+    EXPECT_EQ(ratios.at("communication_not_overlapped"), 0.5);
+    EXPECT_EQ(ratios.at("free"), 0.3);
 }
 
 TEST(ProcessMetrics, ExportsAllKernelAndCommunicationGroupsBeyond256)

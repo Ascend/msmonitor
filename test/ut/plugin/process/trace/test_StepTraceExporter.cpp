@@ -6,10 +6,12 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 
 #include "trace/StepTraceExporter.h"
+#include "trace/TraceWriters.h"
 
 namespace msmonitor::process
 {
@@ -144,6 +146,10 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
     step->events.push_back(std::make_shared<StepEvent>(StepEvent{115, 125, {{"kind", "FutureActivity"}}}));
     step->events.push_back(std::make_shared<StepEvent>(
         StepEvent{120, 180, {{"kind", "Marker"}, {"sourceKind", "Device"}, {"deviceId", 0}, {"streamId", 3}}}));
+    step->events.push_back(std::make_shared<StepEvent>(StepEvent{
+        130, 150, {{"kind", "Kernel"}, {"name", "Add"}, {"type", "KERNEL_AICORE"}, {"deviceId", 0}, {"streamId", 4}}}));
+    step->events.push_back(std::make_shared<StepEvent>(
+        StepEvent{140, 160, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 5}}}));
     exporter.WriteStep(step);
 
     const auto path = FindTraceFile(outputDir / "step_7", 2, ".db");
@@ -152,19 +158,80 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
     ASSERT_EQ(status, SQLITE_OK);
     const char *query =
-        "SELECT CAST(value AS INTEGER), startTimeNs, endTimeNs, TASK.startNs, TASK.endNs, streamId "
+        "SELECT CAST(value AS INTEGER), startTimeNs, endTimeNs, TASK.startNs, TASK.endNs, streamId, "
+        "(SELECT COUNT(*) FROM COMPUTE_TASK_INFO), (SELECT COUNT(*) FROM COMMUNICATION_OP), "
+        "(SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'MSMONITOR_STEP_ANALYSIS') "
         "FROM META_DATA, SESSION_TIME_INFO, TASK, RANK_DEVICE_MAP "
-        "WHERE name = 'msmonitor_step_id' AND rankId = 2 AND RANK_DEVICE_MAP.deviceId = TASK.deviceId";
+        "WHERE name = 'msmonitor_step_id' AND rankId = 2 AND RANK_DEVICE_MAP.deviceId = TASK.deviceId AND streamId = 3";
     sqlite3_stmt *raw = nullptr;
     ASSERT_EQ(sqlite3_prepare_v2(db.get(), query, -1, &raw, nullptr), SQLITE_OK);
     const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
     ASSERT_EQ(sqlite3_step(statement.get()), SQLITE_ROW);
-    const int expected[] = {7, 100, 200, 120, 180, 3};
-    for (int i = 0; i < 6; ++i)
+    const int expected[] = {7, 100, 200, 120, 180, 3, 1, 1, 0};
+    for (int i = 0; i < static_cast<int>(std::size(expected)); ++i)
     {
-        EXPECT_EQ(sqlite3_column_int(statement.get(), i), expected[i]);
+        EXPECT_EQ(sqlite3_column_int(statement.get(), i), expected[i]) << "column " << i;
     }
     EXPECT_EQ(sqlite3_step(statement.get()), SQLITE_DONE);
+}
+
+TEST_F(StepTraceExporterTest, PreservesSingleActivityAndMarkerWithoutOverlapTracks)
+{
+    for (const auto *kind : {"Kernel", "Communication"})
+    {
+        auto step = std::make_shared<StepDataOutput>();
+        step->rank = 0;
+        step->boundary = {7, 100, 200};
+        step->events = {
+            std::make_shared<StepEvent>(StepEvent{100, 200, {{"kind", "Marker"}, {"name", "step 7"}, {"deviceId", 0}}}),
+            std::make_shared<StepEvent>(StepEvent{110, 150, {{"kind", kind}, {"deviceId", 0}, {"streamId", 1}}})};
+        std::ostringstream output;
+        WriteChromeTrace({step}, output, {});
+        const auto trace = nlohmann::json::parse(output.str());
+        std::vector<std::string> activities;
+        for (const auto &event : trace.at("traceEvents"))
+        {
+            if (event.at("ph") == "X")
+            {
+                activities.push_back(event.at("cat").get<std::string>());
+            }
+            if (event.at("name") == "process_name")
+            {
+                EXPECT_NE(event.at("args").at("name"), "Overlap Analysis");
+            }
+        }
+        EXPECT_EQ(activities, (std::vector<std::string>{"Marker", kind}));
+    }
+}
+
+TEST_F(StepTraceExporterTest, KeepsSameStreamOnDifferentDevicesSeparate)
+{
+    auto step = std::make_shared<StepDataOutput>();
+    step->rank = 0;
+    step->boundary = {1, 100, 200};
+    for (unsigned device : {0, 1, 64})
+    {
+        step->events.push_back(std::make_shared<StepEvent>(
+            StepEvent{110, 130, {{"kind", "Kernel"}, {"deviceId", device}, {"streamId", 2}}}));
+    }
+    std::ostringstream output;
+    WriteChromeTrace({step}, output, {});
+    const auto trace = nlohmann::json::parse(output.str());
+    std::map<std::uint64_t, std::string> labels;
+    for (const auto &event : trace.at("traceEvents"))
+    {
+        const auto pid = event.at("pid").get<std::uint64_t>();
+        if (event.at("name") == "process_labels")
+        {
+            labels[pid] = event.at("args").at("labels").get<std::string>();
+        }
+        else if (event.at("ph") == "X")
+        {
+            EXPECT_EQ(labels.at(pid), "NPU " + event.at("args").at("deviceId").dump());
+            EXPECT_EQ(event.at("tid"), 2);
+        }
+    }
+    EXPECT_EQ(labels.size(), 3U);
 }
 
 TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationGroup)
@@ -185,11 +252,14 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
              {{"kind", "Communication"}, {"name", "allreduce"}, {"deviceId", 0}, {"streamId", 64}, {"commName", "a"}});
     addEvent(175, 185,
              {{"kind", "Communication"}, {"name", "broadcast"}, {"deviceId", 0}, {"streamId", 64}, {"commName", "b"}});
+    addEvent(186, 190, {{"kind", "Communication"}, {"name", "send"}, {"deviceId", 0}, {"commName", "N/A"}});
+    addEvent(190, 195, {{"kind", "Communication"}, {"name", "recv"}, {"deviceId", 0}});
     exporter.WriteStep(step);
 
     std::ifstream file(FindTraceFile(outputDir / "step_7", 2));
     ASSERT_TRUE(file.is_open());
     const auto trace = nlohmann::json::parse(file);
+    EXPECT_EQ(trace.at("metadata").at("groups").at("a"), "tp");
     std::map<std::uint64_t, std::string> groups;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::string> tracks;
     std::multimap<std::string, std::pair<std::string, std::string>> slices;
@@ -204,7 +274,12 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
         }
         else if (name == "thread_name")
         {
-            tracks[{pid, tid}] = event.at("args").at("name").get<std::string>();
+            EXPECT_TRUE(
+                tracks.emplace(std::make_pair(pid, tid), event.at("args").at("name").get<std::string>()).second);
+        }
+        else if (name == "thread_sort_index")
+        {
+            EXPECT_EQ(event.at("args").at("sort_index"), tid);
         }
         else if (event.at("ph") == "X" && event.at("cat") != "Step")
         {
@@ -217,11 +292,23 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
         EXPECT_EQ(slices.find(name)->second, std::make_pair(std::string(group), std::string(track)));
     };
     expectTrack("host", "Process 12", "Thread 34");
-    expectTrack("device", "Ascend Hardware", "Stream 64 MSTX domain test");
+    expectTrack("device", "Ascend Hardware", "Stream 64");
     expectTrack("kernel", "Ascend Hardware", "Stream 64");
     expectTrack("allreduce", "Communication", "tp:Group a Communication");
     expectTrack("broadcast", "Communication", "Group b Communication");
-    EXPECT_NE(slices.find("Communication(Not Overlapped)"), slices.end());
+    expectTrack("send", "Communication", "Communication");
+    expectTrack("recv", "Communication", "Communication");
+    constexpr auto base = 12U << 10;
+    EXPECT_EQ(tracks.at({base | (6U << 5) | 31U, 34}), "Thread 34");
+    EXPECT_EQ(tracks.at({base | (14U << 5), 64}), "Stream 64");
+    EXPECT_EQ(tracks.at({base | (16U << 5), 0}), "tp:Group a Communication");
+    EXPECT_EQ(tracks.at({base | (16U << 5), 1}), "Group b Communication");
+    const auto analysis = base | (31U << 5);
+    EXPECT_EQ(tracks.at({analysis, 0}), "Computing");
+    EXPECT_EQ(tracks.at({analysis, 1}), "Communication");
+    EXPECT_EQ(tracks.at({analysis, 2}), "Communication(Not Overlapped)");
+    EXPECT_EQ(tracks.at({analysis, 3}), "Free");
+    EXPECT_EQ(tracks.size(), 9U);
 }
 }  // namespace
 }  // namespace msmonitor::process
