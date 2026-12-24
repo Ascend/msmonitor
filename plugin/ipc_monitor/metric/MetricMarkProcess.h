@@ -12,7 +12,10 @@
 #ifndef METRIC_MARK_PROCESS_H
 #define METRIC_MARK_PROCESS_H
 
+#include <map>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "MetricProcessBase.h"
@@ -23,7 +26,6 @@ namespace ipc_monitor
 {
 namespace metric
 {
-
 struct MarkMetric
 {
     std::string name;
@@ -71,4 +73,4 @@ class MetricMarkProcess : public MetricProcessBase
 }  // namespace ipc_monitor
 }  // namespace dynolog_npu
 
-#endif
+#endif  // METRIC_MARK_PROCESS_H

@@ -19,7 +19,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <filesystem>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 #include "utils.h"
 
@@ -44,76 +46,93 @@ std::string FormatTimeStampMs(uint64_t ms)
     auto time = std::chrono::system_clock::time_point(std::chrono::milliseconds(ms));
     std::time_t timeT = std::chrono::system_clock::to_time_t(time);
     std::tm tm{};
-    if (localtime_r(&timeT, &tm) == nullptr)
+    if (UNLIKELY(localtime_r(&timeT, &tm) == nullptr))
     {
-        return std::string();
+        return {};
     }
 
     // 使用 C 运行时的 strftime/snprintf：不受进程内多份 libstdc++ 的 locale facet 影响。
     char buffer[32] = {0};
     std::strftime(buffer, sizeof(buffer), "%Y%m%d%H%M%S", &tm);
     constexpr uint64_t kMilliTimeDivisor = 1000;
-    size_t length = std::strlen(buffer);
+    const size_t length = std::strlen(buffer);
     std::snprintf(buffer + length, sizeof(buffer) - length, "%03llu",
                   static_cast<unsigned long long>(ms % kMilliTimeDivisor));
-    return std::string(buffer);
+    return std::string(buffer, length + 3);
 }
 
-std::string GetMsmonitorJsonlName(uint64_t ms, const std::string &outputPath)
+fs::path GetMsmonitorJsonlName(uint64_t ms, const fs::path &outputPath)
 {
-    auto identity = join({std::to_string(GetProcessId()), FormatTimeStampMs(ms), std::to_string(GetRankId())}, "_");
-    return outputPath + "/msmonitor_" + identity + ".jsonl";
+    const std::string identity =
+        join({std::to_string(GetProcessId()), FormatTimeStampMs(ms), std::to_string(GetRankId())}, "_");
+    return outputPath / ("msmonitor_" + identity + ".jsonl");
 }
 }  // namespace
 
 RotateLogger::~RotateLogger() { UnInit(); }
 
-void RotateLogger::UnInit()
+void RotateLogger::CloseCurrentFile()
 {
-    if (!initialized_)
-    {
-        LOG(WARNING) << "RotateLogger not initialized";
-        return;
-    }
-    initialized_ = false;
     if (logFile_.is_open())
     {
         logFile_.close();
         logFile_.clear();
     }
+}
+
+void RotateLogger::UnInit()
+{
+    if (UNLIKELY(!initialized_))
+    {
+        LOG(WARNING) << "RotateLogger not initialized";
+        return;
+    }
+    initialized_ = false;
+    CloseCurrentFile();
     logFiles_.clear();
     lastLogFileTime_ = 0;
     curLines_ = 0;
 }
 
-void RotateLogger::Log(std::string message)
+void RotateLogger::Log(std::string_view message) { LogBatch(message, 1); }
+
+void RotateLogger::LogBatch(std::string_view messages, size_t lineCount)
 {
-    if (!initialized_)
+    if (UNLIKELY(!initialized_))
     {
         LOG(WARNING) << "RotateLogger not initialized";
         return;
     }
-    if (message.empty())
+    if (UNLIKELY(messages.empty() || lineCount == 0))
     {
         LOG(WARNING) << "Empty message";
         return;
     }
-    if (curLines_ >= maxLines_)
+    if (UNLIKELY(curLines_ >= maxLines_))
     {
         Rotate();
     }
-    if (!logFile_.is_open() && !OpenNewFile())
+    if (UNLIKELY(!logFile_.is_open()) && UNLIKELY(!OpenNewFile()))
     {
         LOG(ERROR) << "RotateLogger open new log file failed";
         return;
     }
-    logFile_.write(message.c_str(), message.size());
-    ++curLines_;
+    logFile_.write(messages.data(), static_cast<std::streamsize>(messages.size()));
+    curLines_ += static_cast<uint32_t>(lineCount);
+}
+
+uint32_t RotateLogger::GetRemainingLines() const
+{
+    if (UNLIKELY(!initialized_ || curLines_ >= maxLines_))
+    {
+        return 0;
+    }
+    return maxLines_ - curLines_;
 }
 
 void RotateLogger::Flush()
 {
-    if (!initialized_)
+    if (UNLIKELY(!initialized_))
     {
         LOG(WARNING) << "RotateLogger not initialized";
         return;
@@ -126,42 +145,34 @@ void RotateLogger::Flush()
 
 bool RotateLogger::OpenNewFile()
 {
-    if (logFile_.is_open())
-    {
-        logFile_.close();
-        logFile_.clear();
-    }
+    CloseCurrentFile();
     auto curTime = GetCurrentMilliseconds();
     if (lastLogFileTime_ >= curTime)
     {
         curTime = lastLogFileTime_ + 1;
     }
     lastLogFileTime_ = curTime;
-    auto fileName = GetMsmonitorJsonlName(lastLogFileTime_, logDir_);
-    if (!PathUtils::CreateDir(logDir_))
+    const fs::path filePath = GetMsmonitorJsonlName(lastLogFileTime_, logDir_);
+    if (UNLIKELY(!PathUtils::CreateDir(logDir_.string())))
     {
-        LOG(ERROR) << "RotateLogger create log dir failed, path: " << logDir_;
+        LOG(ERROR) << "RotateLogger create log dir failed, path: " << logDir_.string();
         return false;
     }
-    logFile_.open(fileName, std::ios::out | std::ios::trunc);
-    if (!logFile_.is_open())
+    logFile_.open(filePath, std::ios::out | std::ios::trunc);
+    if (UNLIKELY(!logFile_.is_open()))
     {
-        LOG(ERROR) << "RotateLogger create log file failed, path: " << fileName;
+        LOG(ERROR) << "RotateLogger create log file failed, path: " << filePath.string();
         return false;
     }
-    LOG(INFO) << "RotateLogger create log file, path: " << fileName;
+    LOG(INFO) << "RotateLogger create log file, path: " << filePath.string();
     curLines_ = 0;
-    logFiles_.emplace_back(std::move(fileName));
+    logFiles_.emplace_back(filePath);
     return true;
 }
 
 void RotateLogger::Rotate()
 {
-    if (logFile_.is_open())
-    {
-        logFile_.close();
-        logFile_.clear();
-    }
+    CloseCurrentFile();
     if (maxFiles_ > 0)
     {
         ManageFiles();
@@ -171,29 +182,62 @@ void RotateLogger::Rotate()
 
 void RotateLogger::ManageFiles()
 {
-    if (logFiles_.size() < maxFiles_)
+    const size_t maxFiles = static_cast<size_t>(maxFiles_);
+    if (LIKELY(logFiles_.size() < maxFiles))
     {
         return;
     }
-    auto end = std::remove_if(logFiles_.begin(), logFiles_.end(), [](const std::string &file)
-                              { return !PathUtils::IsFileExist(file) || !PathUtils::IsOwner(file); });
-    logFiles_.erase(end, logFiles_.end());
-    std::sort(logFiles_.begin(), logFiles_.end(), [](const std::string &a, const std::string &b)
-              { return fs::last_write_time(a) < fs::last_write_time(b); });
-    int filesToRemove = logFiles_.size() - maxFiles_ + 1;
-    for (auto it = logFiles_.begin(); it != logFiles_.begin() + filesToRemove; ++it)
+
+    struct LogFileEntry
+    {
+        fs::file_time_type writeTime;
+        fs::path path;
+    };
+
+    std::vector<LogFileEntry> entries;
+    entries.reserve(logFiles_.size());
+    for (const auto &file : logFiles_)
+    {
+        const std::string filePath = file.string();
+        if (UNLIKELY(!PathUtils::IsFileExist(filePath) || !PathUtils::IsOwner(filePath)))
+        {
+            continue;
+        }
+        std::error_code ec;
+        const auto writeTime = fs::last_write_time(file, ec);
+        if (UNLIKELY(ec))
+        {
+            LOG(WARNING) << "RotateLogger get log file time failed, path: " << filePath << ", error: " << ec.message();
+            continue;
+        }
+        entries.push_back({writeTime, file});
+    }
+
+    std::sort(entries.begin(), entries.end(),
+              [](const LogFileEntry &a, const LogFileEntry &b) { return a.writeTime < b.writeTime; });
+
+    const size_t totalAfterRotate = entries.size() + 1;
+    const size_t filesToRemove = totalAfterRotate > maxFiles ? totalAfterRotate - maxFiles : 0;
+    for (size_t i = 0; i < filesToRemove; ++i)
     {
         std::error_code ec;
-        if (!fs::remove(*it, ec))
+        if (UNLIKELY(!fs::remove(entries[i].path, ec)))
         {
-            LOG(ERROR) << "RotateLogger remove log file failed, path: " << *it << ", error: " << ec.message();
+            LOG(ERROR) << "RotateLogger remove log file failed, path: " << entries[i].path.string()
+                       << ", error: " << ec.message();
         }
         else
         {
-            LOG(INFO) << "RotateLogger remove log file, path: " << *it;
+            LOG(INFO) << "RotateLogger remove log file, path: " << entries[i].path.string();
         }
     }
-    logFiles_.erase(logFiles_.begin(), logFiles_.begin() + filesToRemove);
+
+    logFiles_.clear();
+    logFiles_.reserve(entries.size() - filesToRemove);
+    for (size_t i = filesToRemove; i < entries.size(); ++i)
+    {
+        logFiles_.emplace_back(std::move(entries[i].path));
+    }
 }
 }  // namespace jsonl
 }  // namespace ipc_monitor

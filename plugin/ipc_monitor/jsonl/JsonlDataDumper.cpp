@@ -17,7 +17,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <string_view>
 
 #include "utils.h"
 
@@ -29,6 +33,23 @@ namespace jsonl
 {
 namespace
 {
+constexpr uint32_t kMaxWaitTimeUs = 1024;
+constexpr uint32_t kDumpNotifyThreshold = 256;
+constexpr uint32_t kDumpBatchMaxLines = 4096;
+constexpr size_t kDumpBatchMaxBytes = 256 * 1024;
+constexpr size_t kDumpBatchReserveBytes = 64 * 1024;
+
+void LogSerializeFailure()
+{
+    static std::atomic<uint64_t> failureCount{0};
+    constexpr uint64_t kSerializeFailureLogInterval = 1000;
+    const uint64_t count = failureCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1 || count % kSerializeFailureLogInterval == 0)
+    {
+        LOG(ERROR) << "JsonlDataDumper failed to serialize record, failures: " << count;
+    }
+}
+
 inline std::string GetRotateLogEnvValue(const char *envName, const std::string &paramName)
 {
     const char *envVal = std::getenv(envName);
@@ -126,6 +147,8 @@ void JsonlDataDumper::Init(const std::string &dirPath, size_t capacity, uint32_t
     init_.store(true);
     maxDumpIntervalMs_ = std::chrono::milliseconds(maxDumpIntervalMs);
     lastDumpTime_ = std::chrono::steady_clock::now();
+    dumpBatch_.clear();
+    dumpBatch_.reserve(kDumpBatchReserveBytes);
     auto logLines = GetRotateLogLines(jsons_rotate_log_lines);
     auto maxFiles = GetRotateLogMaxFiles(jsons_rotate_log_files);
     rotateLogger_ = std::make_unique<RotateLogger>(dumpDir_, logLines, maxFiles);
@@ -171,32 +194,58 @@ void JsonlDataDumper::Stop()
     Flush();
 }
 
-void JsonlDataDumper::DumpData()
+uint32_t JsonlDataDumper::DumpData()
 {
-    uint32_t batchSize = 0;
-    while (batchSize < kNotifyInterval)
+    uint32_t processed = 0;
+    uint32_t batchLines = 0;
+    dumpBatch_.clear();
+    while (processed < kDumpBatchMaxLines)
     {
-        std::unique_ptr<nlohmann::json> json = nullptr;
+        std::unique_ptr<YYJsonDoc> json = nullptr;
         if (!dataBuf_.Pop(json) || json == nullptr)
         {
             break;
         }
-        std::string encodeData = json->dump() + "\n";
-        rotateLogger_->Log(std::move(encodeData));
-        ++batchSize;
+        ++processed;
+        size_t len = 0;
+        std::unique_ptr<char, decltype(&std::free)> encodeData(json->WriteRaw(&len, YYJSON_WRITE_NEWLINE_AT_END),
+                                                               &std::free);
+        if (LIKELY(encodeData != nullptr))
+        {
+            dumpBatch_.append(encodeData.get(), len);
+            ++batchLines;
+            if (batchLines >= rotateLogger_->GetRemainingLines() || batchLines >= kDumpBatchMaxLines ||
+                dumpBatch_.size() >= kDumpBatchMaxBytes)
+            {
+                rotateLogger_->LogBatch(dumpBatch_, batchLines);
+                dumpBatch_.clear();
+                batchLines = 0;
+            }
+        }
+        else
+        {
+            LogSerializeFailure();
+        }
+    }
+    if (batchLines > 0)
+    {
+        rotateLogger_->LogBatch(dumpBatch_, batchLines);
+        dumpBatch_.clear();
     }
     lastDumpTime_ = std::chrono::steady_clock::now();
+    return processed;
 }
 
 void JsonlDataDumper::Run()
 {
+    LOG(INFO) << "JsonlDataDumper start run";
     while (true)
     {
         if (!start_.load())
         {
             break;
         }
-        if (dataBuf_.Size() > kNotifyInterval)
+        if (dataBuf_.Size() > kDumpNotifyThreshold)
         {
             DumpData();
         }
@@ -225,13 +274,13 @@ void JsonlDataDumper::Flush()
     }
 }
 
-void JsonlDataDumper::Record(std::unique_ptr<nlohmann::json> data)
+bool JsonlDataDumper::Record(std::unique_ptr<YYJsonDoc> data)
 {
     if (!start_.load() || data == nullptr)
     {
-        return;
+        return false;
     }
-    dataBuf_.Push(std::move(data));
+    return dataBuf_.Push(std::move(data));
 }
 }  // namespace jsonl
 }  // namespace ipc_monitor

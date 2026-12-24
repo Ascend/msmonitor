@@ -9,11 +9,12 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+
 #include "MetricHcclProcess.h"
 
-#include <nlohmann/json.hpp>
 #include <numeric>
 
+#include "YYJsonDoc.h"
 #include "utils.h"
 
 namespace dynolog_npu
@@ -25,12 +26,12 @@ namespace metric
 
 std::string HcclMetric::seriesToJson() const
 {
-    nlohmann::json jsonMsg;
-    jsonMsg["kind"] = "Hccl";
-    jsonMsg["deviceId"] = deviceId;
-    jsonMsg["duration"] = duration;
-    jsonMsg["timestamp"] = timestamp;
-    return jsonMsg.dump();
+    YYJsonDoc doc;
+    doc.AddStr("kind", "Hccl")
+        .AddUint("deviceId", deviceId)
+        .AddUint("duration", duration)
+        .AddUint("timestamp", timestamp);
+    return doc.Dump();
 }
 
 void MetricHcclProcess::ConsumeMsptiData(msptiActivity* record)
@@ -38,7 +39,8 @@ void MetricHcclProcess::ConsumeMsptiData(msptiActivity* record)
     msptiActivityHccl* hcclData = ReinterpretConvert<msptiActivityHccl*>(record);
     std::shared_ptr<msptiActivityHccl> tmp;
     MakeSharedPtr(tmp);
-    if (tmp == nullptr || memcpy_s(tmp.get(), sizeof(msptiActivityHccl), hcclData, sizeof(msptiActivityHccl)) != EOK)
+    if (UNLIKELY(tmp == nullptr ||
+                 memcpy_s(tmp.get(), sizeof(msptiActivityHccl), hcclData, sizeof(msptiActivityHccl)) != EOK))
     {
         LOG(ERROR) << "memcpy_s failed " << IPC_ERROR(ErrCode::MEMORY);
         return;
@@ -64,13 +66,14 @@ std::vector<HcclMetric> MetricHcclProcess::AggregatedData()
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<msptiActivityHccl>>> deviceId2HcclData = groupby(
         copyRecords, [](const std::shared_ptr<msptiActivityHccl>& data) -> std::uint32_t { return data->ds.deviceId; });
     std::vector<HcclMetric> ans;
+    ans.reserve(deviceId2HcclData.size());
     auto curTimestamp = getCurrentTimestamp64();
     for (auto& pair : deviceId2HcclData)
     {
         HcclMetric hcclMetric{};
         auto& hcclData = pair.second;
         hcclMetric.duration = std::accumulate(hcclData.begin(), hcclData.end(), 0ULL,
-                                              [](uint64_t acc, std::shared_ptr<msptiActivityHccl> hccl)
+                                              [](uint64_t acc, const std::shared_ptr<msptiActivityHccl>& hccl)
                                               { return acc + hccl->end - hccl->start; });
         hcclMetric.deviceId = pair.first;
         hcclMetric.timestamp = curTimestamp;

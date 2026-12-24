@@ -9,9 +9,13 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+
 #include "MetricKernelProcess.h"
 
 #include <numeric>
+
+#include "YYJsonDoc.h"
+#include "utils.h"
 
 namespace dynolog_npu
 {
@@ -22,12 +26,12 @@ namespace metric
 
 std::string KernelMetric::seriesToJson() const
 {
-    nlohmann::json jsonMsg;
-    jsonMsg["kind"] = "Kernel";
-    jsonMsg["deviceId"] = deviceId;
-    jsonMsg["duration"] = duration;
-    jsonMsg["timestamp"] = timestamp;
-    return jsonMsg.dump();
+    YYJsonDoc doc;
+    doc.AddStr("kind", "Kernel")
+        .AddUint("deviceId", deviceId)
+        .AddUint("duration", duration)
+        .AddUint("timestamp", timestamp);
+    return doc.Dump();
 }
 
 void MetricKernelProcess::ConsumeMsptiData(msptiActivity* record)
@@ -35,7 +39,8 @@ void MetricKernelProcess::ConsumeMsptiData(msptiActivity* record)
     msptiActivityKernel* kernel = ReinterpretConvert<msptiActivityKernel*>(record);
     std::shared_ptr<msptiActivityKernel> tmp;
     MakeSharedPtr(tmp);
-    if (tmp == nullptr || memcpy_s(tmp.get(), sizeof(msptiActivityKernel), kernel, sizeof(msptiActivityKernel)) != EOK)
+    if (UNLIKELY(tmp == nullptr ||
+                 memcpy_s(tmp.get(), sizeof(msptiActivityKernel), kernel, sizeof(msptiActivityKernel)) != EOK))
     {
         LOG(ERROR) << "memcpy_s failed " << IPC_ERROR(ErrCode::MEMORY);
         return;
@@ -62,18 +67,19 @@ std::vector<KernelMetric> MetricKernelProcess::AggregatedData()
         groupby(copyRecords,
                 [](const std::shared_ptr<msptiActivityKernel>& data) -> std::uint32_t { return data->ds.deviceId; });
     std::vector<KernelMetric> ans;
+    ans.reserve(deviceId2KernelData.size());
     auto curTimestamp = getCurrentTimestamp64();
     for (auto& pair : deviceId2KernelData)
     {
         auto deviceId = pair.first;
-        auto& kernelDatas = pair.second;
+        auto& kernelData = pair.second;
         KernelMetric kernelMetric{};
-        kernelMetric.duration = std::accumulate(kernelDatas.begin(), kernelDatas.end(), 0ULL,
-                                                [](uint64_t acc, std::shared_ptr<msptiActivityKernel> kernel)
+        kernelMetric.duration = std::accumulate(kernelData.begin(), kernelData.end(), 0ULL,
+                                                [](uint64_t acc, const std::shared_ptr<msptiActivityKernel>& kernel)
                                                 { return acc + kernel->end - kernel->start; });
         kernelMetric.deviceId = deviceId;
         kernelMetric.timestamp = curTimestamp;
-        ans.emplace_back(kernelMetric);
+        ans.emplace_back(std::move(kernelMetric));
     }
 
     return ans;

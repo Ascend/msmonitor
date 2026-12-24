@@ -9,9 +9,13 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+
 #include "MetricMemCpyProcess.h"
 
 #include <numeric>
+
+#include "YYJsonDoc.h"
+#include "utils.h"
 
 namespace dynolog_npu
 {
@@ -22,12 +26,12 @@ namespace metric
 
 std::string MemCpyMetric::seriesToJson() const
 {
-    nlohmann::json jsonMsg;
-    jsonMsg["kind"] = "MemCpy";
-    jsonMsg["deviceId"] = deviceId;
-    jsonMsg["duration"] = duration;
-    jsonMsg["timestamp"] = timestamp;
-    return jsonMsg.dump();
+    YYJsonDoc doc;
+    doc.AddStr("kind", "MemCpy")
+        .AddUint("deviceId", deviceId)
+        .AddUint("duration", duration)
+        .AddUint("timestamp", timestamp);
+    return doc.Dump();
 }
 
 void MetricMemCpyProcess::ConsumeMsptiData(msptiActivity* record)
@@ -35,7 +39,8 @@ void MetricMemCpyProcess::ConsumeMsptiData(msptiActivity* record)
     msptiActivityMemcpy* kernel = ReinterpretConvert<msptiActivityMemcpy*>(record);
     std::shared_ptr<msptiActivityMemcpy> tmp;
     MakeSharedPtr(tmp);
-    if (tmp == nullptr || memcpy_s(tmp.get(), sizeof(msptiActivityMemcpy), kernel, sizeof(msptiActivityMemcpy)) != EOK)
+    if (UNLIKELY(tmp == nullptr ||
+                 memcpy_s(tmp.get(), sizeof(msptiActivityMemcpy), kernel, sizeof(msptiActivityMemcpy)) != EOK))
     {
         LOG(ERROR) << "memcpy_s failed " << IPC_ERROR(ErrCode::MEMORY);
         return;
@@ -61,14 +66,15 @@ std::vector<MemCpyMetric> MetricMemCpyProcess::AggregatedData()
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<msptiActivityMemcpy>>> deviceId2Memcpy = groupby(
         copyRecords, [](const std::shared_ptr<msptiActivityMemcpy>& data) -> std::uint32_t { return data->deviceId; });
     std::vector<MemCpyMetric> ans;
+    ans.reserve(deviceId2Memcpy.size());
     auto curTimestamp = getCurrentTimestamp64();
     for (auto& pair : deviceId2Memcpy)
     {
         auto deviceId = pair.first;
         MemCpyMetric memCpyMetric{};
-        auto& memCpyDatas = pair.second;
-        memCpyMetric.duration = std::accumulate(memCpyDatas.begin(), memCpyDatas.end(), 0ULL,
-                                                [](uint64_t acc, std::shared_ptr<msptiActivityMemcpy> memcpy)
+        auto& memCpyData = pair.second;
+        memCpyMetric.duration = std::accumulate(memCpyData.begin(), memCpyData.end(), 0ULL,
+                                                [](uint64_t acc, const std::shared_ptr<msptiActivityMemcpy>& memcpy)
                                                 { return acc + memcpy->end - memcpy->start; });
         memCpyMetric.deviceId = deviceId;
         memCpyMetric.timestamp = curTimestamp;

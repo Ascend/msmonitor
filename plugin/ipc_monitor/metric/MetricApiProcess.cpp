@@ -9,11 +9,12 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+
 #include "MetricApiProcess.h"
 
-#include <nlohmann/json.hpp>
 #include <numeric>
 
+#include "YYJsonDoc.h"
 #include "utils.h"
 
 namespace dynolog_npu
@@ -25,12 +26,9 @@ namespace metric
 
 std::string ApiMetric::seriesToJson() const
 {
-    nlohmann::json jsonMsg;
-    jsonMsg["kind"] = kind;
-    jsonMsg["deviceId"] = -1;
-    jsonMsg["duration"] = duration;
-    jsonMsg["timestamp"] = timestamp;
-    return jsonMsg.dump();
+    YYJsonDoc doc;
+    doc.AddStr("kind", kind).AddInt("deviceId", -1).AddUint("duration", duration).AddUint("timestamp", timestamp);
+    return doc.Dump();
 }
 
 void MetricApiProcess::ConsumeMsptiData(msptiActivity* record)
@@ -38,7 +36,8 @@ void MetricApiProcess::ConsumeMsptiData(msptiActivity* record)
     msptiActivityApi* apiData = ReinterpretConvert<msptiActivityApi*>(record);
     std::shared_ptr<msptiActivityApi> tmp;
     MakeSharedPtr(tmp);
-    if (tmp == nullptr || memcpy_s(tmp.get(), sizeof(msptiActivityApi), apiData, sizeof(msptiActivityApi)) != EOK)
+    if (UNLIKELY(tmp == nullptr ||
+                 memcpy_s(tmp.get(), sizeof(msptiActivityApi), apiData, sizeof(msptiActivityApi)) != EOK))
     {
         LOG(ERROR) << "memcpy_s failed " << IPC_ERROR(ErrCode::MEMORY);
         return;
@@ -63,7 +62,7 @@ std::vector<ApiMetric> MetricApiProcess::AggregatedData()
     }
     ApiMetric apiMetric{};
     auto ans = std::accumulate(copyRecords.begin(), copyRecords.end(), 0ULL,
-                               [](uint64_t acc, std::shared_ptr<msptiActivityApi> api)
+                               [](uint64_t acc, const std::shared_ptr<msptiActivityApi>& api)
                                { return acc + api->end - api->start; });
     apiMetric.duration = ans;
     apiMetric.deviceId = -1;

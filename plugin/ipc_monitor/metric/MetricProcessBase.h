@@ -14,8 +14,6 @@
 
 #include <glog/logging.h>
 
-#include <nlohmann/json.hpp>
-
 #include "DynoLogNpuMonitor.h"
 #include "mspti.h"
 
