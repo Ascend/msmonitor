@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
+set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -21,6 +22,7 @@ if(PACKAGE STREQUAL "ut")
     find_package(sqlite3 MODULE REQUIRED)
     find_package(boost MODULE REQUIRED)
     find_package(mockcpp MODULE REQUIRED)
+    find_package(yyjson MODULE REQUIRED)
 
     add_subdirectory(ut/plugin/ipc_monitor)
     add_subdirectory(ut/plugin/process)

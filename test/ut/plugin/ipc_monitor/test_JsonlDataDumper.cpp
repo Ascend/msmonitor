@@ -26,12 +26,12 @@
 #include <fstream>
 #include <memory>
 #include <mockcpp/mockcpp.hpp>
-#include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "plugin/ipc_monitor/jsonl/JsonlDataDumper.h"
+#include "plugin/ipc_monitor/utils/YYJsonDoc.h"
 #include "plugin/ipc_monitor/utils/utils.h"
 
 using dynolog_npu::ipc_monitor::GetRankId;
@@ -73,6 +73,35 @@ class TempDir
 
 thread_local JsonlDataDumper *startingDumper = nullptr;
 thread_local bool failCreate = false;
+thread_local size_t preCreateRecordAttempts = 0;
+thread_local std::vector<bool> preCreateRecordResults;
+
+std::unique_ptr<YYJsonDoc> MakeJsonDoc()
+{
+    YYJsonDoc doc;
+    doc.AddInt("k", 1);
+    return std::make_unique<YYJsonDoc>(std::move(doc));
+}
+
+size_t CountJsonlLines(const std::string &dir, size_t &fileCount)
+{
+    size_t totalLines = 0;
+    fileCount = 0;
+    for (const auto &ent : std::filesystem::directory_iterator(dir))
+    {
+        if (ent.path().extension() != ".jsonl")
+        {
+            continue;
+        }
+        ++fileCount;
+        std::ifstream input(ent.path());
+        for (std::string line; std::getline(input, line);)
+        {
+            ++totalLines;
+        }
+    }
+    return totalLines;
+}
 
 }  // namespace
 
@@ -86,8 +115,19 @@ extern "C" int __wrap_pthread_create(pthread_t *tid, const pthread_attr_t *attr,
         {
             return EAGAIN;
         }
-        // Exercise the running flag before pthread_create can return to Start().
-        startingDumper->Record(std::make_unique<nlohmann::json>(1));
+        if (preCreateRecordAttempts == 0)
+        {
+            // Exercise the running flag before pthread_create can return to Start().
+            startingDumper->Record(MakeJsonDoc());
+        }
+        else
+        {
+            preCreateRecordResults.reserve(preCreateRecordAttempts);
+            for (size_t i = 0; i < preCreateRecordAttempts; ++i)
+            {
+                preCreateRecordResults.push_back(startingDumper->Record(MakeJsonDoc()));
+            }
+        }
     }
     return __real_pthread_create(tid, attr, entry, arg);
 }
@@ -106,13 +146,37 @@ class JsonlDataDumperTest : public ::testing::Test
     TempDir dir_;
 };
 
-TEST_F(JsonlDataDumperTest, RecordBeforeStartAndNullAreIgnored)
+TEST_F(JsonlDataDumperTest, RecordReturnValueReflectsQueueStatus)
 {
     JsonlDataDumper dumper;
-    dumper.Record(nullptr);
-    dumper.Record(std::make_unique<nlohmann::json>(nlohmann::json{{"k", 1}}));
+    EXPECT_FALSE(dumper.Record(nullptr));
+    EXPECT_FALSE(dumper.Record(MakeJsonDoc()));
+
+    constexpr size_t kCapacity = 8;
+    dumper.Init(dir_.Path(), kCapacity, 1000, "200", "-1");
+    EXPECT_FALSE(dumper.Record(MakeJsonDoc()));
+
+    startingDumper = &dumper;
+    preCreateRecordAttempts = kCapacity;
+    preCreateRecordResults.clear();
+    dumper.Start();
+    startingDumper = nullptr;
+    preCreateRecordAttempts = 0;
+
+    ASSERT_EQ(preCreateRecordResults.size(), kCapacity);
+    for (size_t i = 0; i + 1 < preCreateRecordResults.size(); ++i)
+    {
+        EXPECT_TRUE(preCreateRecordResults[i]);
+    }
+    EXPECT_FALSE(preCreateRecordResults.back());
+    preCreateRecordResults.clear();
+
     dumper.Stop();
     dumper.UnInit();
+
+    size_t fileCount = 0;
+    EXPECT_EQ(CountJsonlLines(dir_.Path(), fileCount), kCapacity - 1);
+    EXPECT_EQ(fileCount, 1U);
 }
 
 TEST_F(JsonlDataDumperTest, RetryAfterCreateFailureWritesBeforeStop)
@@ -122,7 +186,7 @@ TEST_F(JsonlDataDumperTest, RetryAfterCreateFailureWritesBeforeStop)
     startingDumper = &dumper;
     failCreate = true;
     dumper.Start();
-    dumper.Record(std::make_unique<nlohmann::json>(0));
+    dumper.Record(MakeJsonDoc());
     failCreate = false;
     dumper.Start();
     startingDumper = nullptr;
@@ -146,31 +210,47 @@ TEST_F(JsonlDataDumperTest, RetryAfterCreateFailureWritesBeforeStop)
         }
     }
     dumper.Stop();
-    EXPECT_EQ(line, "1");
+    EXPECT_EQ(line, "{\"k\":1}");
 }
 
-TEST_F(JsonlDataDumperTest, InitStartRecordStopWritesFile)
+TEST_F(JsonlDataDumperTest, InitStartRecordStopWritesAllRecordsInBatches)
 {
     JsonlDataDumper dumper;
-    dumper.Init(dir_.Path(), 16, 1000, "200", "3");
+    constexpr uint32_t kMaxLines = 200;
+    constexpr size_t kRecordCount = 1000;
+    dumper.Init(dir_.Path(), 2048, 1000, std::to_string(kMaxLines), "-1");
     dumper.Start();
-    dumper.Record(nullptr);
-    auto row = std::make_unique<nlohmann::json>();
-    (*row)["kind"] = "Kernel";
-    (*row)["name"] = "matmul";
-    dumper.Record(std::move(row));
+    YYJsonDoc row;
+    row.AddStr("kind", "Kernel").AddStr("name", "matmul");
+    EXPECT_TRUE(dumper.Record(std::make_unique<YYJsonDoc>(std::move(row))));
+    for (size_t i = 1; i < kRecordCount; ++i)
+    {
+        EXPECT_TRUE(dumper.Record(MakeJsonDoc()));
+    }
     dumper.Stop();
+    dumper.UnInit();
 
-    bool found = false;
+    size_t fileCount = 0;
+    size_t totalLines = 0;
     for (const auto &ent : std::filesystem::directory_iterator(dir_.Path()))
     {
-        if (ent.path().extension() == ".jsonl")
+        if (ent.path().extension() != ".jsonl")
         {
-            found = true;
+            continue;
         }
+        ++fileCount;
+        std::ifstream input(ent.path());
+        size_t lines = 0;
+        for (std::string line; std::getline(input, line);)
+        {
+            ++lines;
+        }
+        EXPECT_LE(lines, kMaxLines);
+        EXPECT_GT(lines, 0U);
+        totalLines += lines;
     }
-    EXPECT_TRUE(found);
-    dumper.UnInit();
+    EXPECT_EQ(fileCount, kRecordCount / kMaxLines);
+    EXPECT_EQ(totalLines, kRecordCount);
 }
 
 TEST_F(JsonlDataDumperTest, RotateParamsClampAndInvalidFallback)
@@ -188,7 +268,7 @@ TEST_F(JsonlDataDumperTest, RotateParamsClampAndInvalidFallback)
     JsonlDataDumper bad;
     bad.Init(dir_.Path(), 16, 1000, "abc", "zz");
     bad.Start();
-    bad.Record(std::make_unique<nlohmann::json>(nlohmann::json{{"a", 1}}));
+    bad.Record(MakeJsonDoc());
     bad.Stop();
 }
 

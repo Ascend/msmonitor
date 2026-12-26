@@ -9,11 +9,12 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+
 #include "MetricCommunicationProcess.h"
 
-#include <nlohmann/json.hpp>
 #include <numeric>
 
+#include "YYJsonDoc.h"
 #include "utils.h"
 
 namespace dynolog_npu
@@ -25,12 +26,12 @@ namespace metric
 
 std::string CommunicationMetric::seriesToJson() const
 {
-    nlohmann::json jsonMsg;
-    jsonMsg["kind"] = "Communication";
-    jsonMsg["deviceId"] = deviceId;
-    jsonMsg["duration"] = duration;
-    jsonMsg["timestamp"] = timestamp;
-    return jsonMsg.dump();
+    YYJsonDoc doc;
+    doc.AddStr("kind", "Communication")
+        .AddUint("deviceId", deviceId)
+        .AddUint("duration", duration)
+        .AddUint("timestamp", timestamp);
+    return doc.Dump();
 }
 
 void MetricCommunicationProcess::ConsumeMsptiData(msptiActivity* record)
@@ -38,8 +39,8 @@ void MetricCommunicationProcess::ConsumeMsptiData(msptiActivity* record)
     msptiActivityCommunication* communicationData = ReinterpretConvert<msptiActivityCommunication*>(record);
     std::shared_ptr<msptiActivityCommunication> tmp;
     MakeSharedPtr(tmp);
-    if (tmp == nullptr || memcpy_s(tmp.get(), sizeof(msptiActivityCommunication), communicationData,
-                                   sizeof(msptiActivityCommunication)) != EOK)
+    if (UNLIKELY(tmp == nullptr || memcpy_s(tmp.get(), sizeof(msptiActivityCommunication), communicationData,
+                                            sizeof(msptiActivityCommunication)) != EOK))
     {
         LOG(ERROR) << "memcpy_s failed " << IPC_ERROR(ErrCode::MEMORY);
         return;
@@ -66,14 +67,15 @@ std::vector<CommunicationMetric> MetricCommunicationProcess::AggregatedData()
         groupby(copyRecords, [](const std::shared_ptr<msptiActivityCommunication>& data) -> std::uint32_t
                 { return data->ds.deviceId; });
     std::vector<CommunicationMetric> ans;
+    ans.reserve(deviceId2CommunicationData.size());
     auto curTimestamp = getCurrentTimestamp64();
     for (auto& pair : deviceId2CommunicationData)
     {
         CommunicationMetric communicationMetric{};
-        auto& communicationDatas = pair.second;
+        auto& communicationData = pair.second;
         communicationMetric.duration =
-            std::accumulate(communicationDatas.begin(), communicationDatas.end(), 0ULL,
-                            [](uint64_t acc, std::shared_ptr<msptiActivityCommunication> communication)
+            std::accumulate(communicationData.begin(), communicationData.end(), 0ULL,
+                            [](uint64_t acc, const std::shared_ptr<msptiActivityCommunication>& communication)
                             { return acc + communication->end - communication->start; });
         communicationMetric.deviceId = pair.first;
         communicationMetric.timestamp = curTimestamp;

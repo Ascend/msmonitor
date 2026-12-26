@@ -13,11 +13,14 @@
 #include "jsonl/JsonlProcessManager.h"
 
 #include <algorithm>
-#include <nlohmann/json.hpp>
+#include <array>
+#include <string_view>
 
 #include "JsonlDumpInterval.h"
 #include "MsptiMonitor.h"
+#include "YYJsonDoc.h"
 #include "singleton.h"
+#include "utils.h"
 
 namespace dynolog_npu
 {
@@ -67,7 +70,105 @@ const std::string API_KIND = "API";
 const std::string ACL_API_KIND = "AclAPI";
 const std::string NODE_API_KIND = "NodeAPI";
 const std::string RUNTIME_API_KIND = "RuntimeAPI";
+
+constexpr uint64_t kJsonAddFailureLogInterval = 1000;
+constexpr std::size_t kJsonAddFailureSourceCount = static_cast<std::size_t>(JsonAddFailureSource::Count);
+constexpr std::array<const char *, kJsonAddFailureSourceCount> kJsonAddFailureSourceNames = {
+    "parallel_group_info",
+    "rank_device_map",
+    "api",
+    "communication",
+    "kernel",
+    "mstx_host_instant",
+    "mstx_host_range",
+    "mstx_device_instant",
+    "mstx_device_range",
+};
+
+void LogJsonAddFailure(JsonAddFailureSource source)
+{
+    static std::array<std::atomic<uint64_t>, kJsonAddFailureSourceCount> failureCounts{};
+    const std::size_t index = static_cast<std::size_t>(source);
+    const uint64_t count = failureCounts[index].fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1 || count % kJsonAddFailureLogInterval == 0)
+    {
+        LOG(ERROR) << "JsonlProcessManager json add failed, where: " << kJsonAddFailureSourceNames[index]
+                   << ", failures: " << count;
+    }
+}
+
+void LogJsonEnqueueFailure(JsonAddFailureSource source)
+{
+    static std::array<std::atomic<uint64_t>, kJsonAddFailureSourceCount> failureCounts{};
+    const std::size_t index = static_cast<std::size_t>(source);
+    const uint64_t count = failureCounts[index].fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1 || count % kJsonAddFailureLogInterval == 0)
+    {
+        LOG(ERROR) << "JsonlProcessManager record enqueue failed, where: " << kJsonAddFailureSourceNames[index]
+                   << ", failures: " << count;
+    }
+}
+
+MstxHostData MakeMstxHostData(const msptiActivityMarker &record, uint64_t timestamp)
+{
+    return MstxHostData{timestamp, SafeCstrToString(record.domain), SafeCstrToString(record.name)};
+}
+
+YYJsonDoc BuildMstxHostMarker(std::string_view name, std::string_view domain, uint64_t startNs, uint64_t endNs,
+                              const msptiActivityMarker &record, uint64_t connectionId)
+{
+    YYJsonDoc jsonDoc;
+    jsonDoc.AddStr("kind", "Marker")
+        .AddStr("sourceKind", "Host")
+        .AddStr("name", name)
+        .AddUint("startNs", startNs)
+        .AddUint("endNs", endNs)
+        .AddStr("domain", domain)
+        .AddUint("processId", record.objectId.pt.processId)
+        .AddUint("threadId", record.objectId.pt.threadId)
+        .AddUint("id", connectionId);
+    return jsonDoc;
+}
+
+YYJsonDoc BuildMstxDeviceMarker(const msptiActivityMarker &record, const MstxHostData *hostData, uint64_t startNs,
+                                uint64_t endNs, uint32_t deviceId, uint64_t connectionId)
+{
+    std::string_view name = record.name != nullptr ? record.name : "";
+    std::string_view domain = record.domain != nullptr ? record.domain : "";
+    if (hostData != nullptr)
+    {
+        name = hostData->message;
+        domain = hostData->domain;
+    }
+
+    YYJsonDoc jsonDoc;
+    jsonDoc.AddStr("kind", "Marker")
+        .AddStr("sourceKind", "Device")
+        .AddStr("name", name)
+        .AddUint("startNs", startNs)
+        .AddUint("endNs", endNs)
+        .AddStr("domain", domain)
+        .AddUint("deviceId", deviceId)
+        .AddUint("streamId", record.objectId.ds.streamId)
+        .AddUint("id", connectionId);
+    return jsonDoc;
+}
 }  // namespace
+
+bool JsonlProcessManager::RecordJsonDoc(YYJsonDoc &jsonDoc, JsonAddFailureSource source)
+{
+    if (UNLIKELY(!jsonDoc.IsValid()))
+    {
+        LogJsonAddFailure(source);
+        return false;
+    }
+    if (UNLIKELY(!dataDumper_.Record(std::make_unique<YYJsonDoc>(std::move(jsonDoc)))))
+    {
+        LogJsonEnqueueFailure(source);
+        return false;
+    }
+    return true;
+}
 
 void JsonlProcessManager::SetReportInterval(uint32_t interval)
 {
@@ -152,12 +253,13 @@ void JsonlProcessManager::RecordOnlineGroups(const std::string &groups)
 
 void JsonlProcessManager::RecordParallelGroups(const std::string &groups, uint64_t timestampNs)
 {
-    nlohmann::json record = {{"kind", "parallel_group_info"}, {"value", groups}};
+    YYJsonDoc jsonDoc;
+    jsonDoc.AddStr("kind", "parallel_group_info").AddStr("value", groups);
     if (timestampNs != 0)
     {
-        record["timestamp_ns"] = timestampNs;
+        jsonDoc.AddUint("timestamp_ns", timestampNs);
     }
-    dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(record)));
+    RecordJsonDoc(jsonDoc, JsonAddFailureSource::ParallelGroupInfo);
 }
 
 bool JsonlProcessManager::SaveRankDeviceData()
@@ -166,11 +268,10 @@ bool JsonlProcessManager::SaveRankDeviceData()
     {
         return false;
     }
-    nlohmann::json json = {{"kind", "rank_device_map"},
-                           {"rank", GetRankId()},
-                           {"device", std::vector<uint32_t>(deviceSet_.begin(), deviceSet_.end())}};
-    dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
-    return true;
+
+    YYJsonDoc jsonDoc;
+    jsonDoc.AddStr("kind", "rank_device_map").AddInt("rank", GetRankId()).AddUintArray("device", deviceSet_);
+    return RecordJsonDoc(jsonDoc, JsonAddFailureSource::RankDeviceMap);
 }
 
 void JsonlProcessManager::ProcessApiData(msptiActivityApi *record, const std::string &kind)
@@ -181,16 +282,16 @@ void JsonlProcessManager::ProcessApiData(msptiActivityApi *record, const std::st
         return;
     }
 
-    nlohmann::json json = {{"kind", kind},
-                           {"name", SafeCstrToString(record->name)},
-                           {"startNs", static_cast<uint64_t>(record->start)},
-                           {"endNs", endTime},
-                           {"processId", static_cast<uint32_t>(record->pt.processId)},
-                           {"threadId", static_cast<uint32_t>(record->pt.threadId)},
-                           {"correlationId", static_cast<uint64_t>(record->correlationId)}};
-
+    YYJsonDoc jsonDoc;
+    jsonDoc.AddStr("kind", kind)
+        .AddCStr("name", record->name)
+        .AddUint("startNs", record->start)
+        .AddUint("endNs", endTime)
+        .AddUint("processId", record->pt.processId)
+        .AddUint("threadId", record->pt.threadId)
+        .AddUint("correlationId", record->correlationId);
     std::lock_guard<std::mutex> lock(dataMutex_);
-    dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
+    RecordJsonDoc(jsonDoc, JsonAddFailureSource::Api);
 }
 
 void JsonlProcessManager::ProcessCommunicationData(msptiActivityCommunication *record)
@@ -202,21 +303,23 @@ void JsonlProcessManager::ProcessCommunicationData(msptiActivityCommunication *r
     }
 
     uint32_t deviceId = record->ds.deviceId;
-    nlohmann::json json = {{"kind", "Communication"},
-                           {"name", SafeCstrToString(record->name)},
-                           {"startNs", static_cast<uint64_t>(record->start)},
-                           {"endNs", endTime},
-                           {"deviceId", deviceId},
-                           {"streamId", static_cast<uint32_t>(record->ds.streamId)},
-                           {"dataType", GetCommunicationDataTypeName(record->dataType)},
-                           {"count", static_cast<uint64_t>(record->count)},
-                           {"commName", SafeCstrToString(record->commName)},
-                           {"algType", SafeCstrToString(record->algType)},
-                           {"correlationId", static_cast<uint64_t>(record->correlationId)}};
-
+    YYJsonDoc jsonDoc;
+    jsonDoc.AddStr("kind", "Communication")
+        .AddCStr("name", record->name)
+        .AddUint("startNs", static_cast<uint64_t>(record->start))
+        .AddUint("endNs", endTime)
+        .AddUint("deviceId", deviceId)
+        .AddUint("streamId", record->ds.streamId)
+        .AddStr("dataType", GetCommunicationDataTypeName(record->dataType))
+        .AddUint("count", record->count)
+        .AddCStr("commName", record->commName)
+        .AddCStr("algType", record->algType)
+        .AddUint("correlationId", record->correlationId);
     std::lock_guard<std::mutex> lock(dataMutex_);
-    dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
-    deviceSet_.insert(deviceId);
+    if (RecordJsonDoc(jsonDoc, JsonAddFailureSource::Communication))
+    {
+        deviceSet_.insert(deviceId);
+    }
 }
 
 void JsonlProcessManager::ProcessKernelData(msptiActivityKernel *record)
@@ -228,18 +331,20 @@ void JsonlProcessManager::ProcessKernelData(msptiActivityKernel *record)
     }
 
     uint32_t deviceId = record->ds.deviceId;
-    nlohmann::json json = {{"kind", "Kernel"},
-                           {"name", SafeCstrToString(record->name)},
-                           {"startNs", static_cast<uint64_t>(record->start)},
-                           {"endNs", endTime},
-                           {"deviceId", deviceId},
-                           {"streamId", static_cast<uint32_t>(record->ds.streamId)},
-                           {"type", SafeCstrToString(record->type)},
-                           {"correlationId", static_cast<uint64_t>(record->correlationId)}};
-
+    YYJsonDoc jsonDoc;
+    jsonDoc.AddStr("kind", "Kernel")
+        .AddCStr("name", record->name)
+        .AddUint("startNs", record->start)
+        .AddUint("endNs", endTime)
+        .AddUint("deviceId", deviceId)
+        .AddUint("streamId", record->ds.streamId)
+        .AddCStr("type", record->type)
+        .AddUint("correlationId", record->correlationId);
     std::lock_guard<std::mutex> lock(dataMutex_);
-    dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
-    deviceSet_.insert(deviceId);
+    if (RecordJsonDoc(jsonDoc, JsonAddFailureSource::Kernel))
+    {
+        deviceSet_.insert(deviceId);
+    }
 }
 
 void JsonlProcessManager::ProcessMstxData(msptiActivityMarker *record)
@@ -263,30 +368,22 @@ void JsonlProcessManager::ProcessMstxHostData(msptiActivityMarker *record)
 {
     uint64_t connectionId = record->id;
     uint64_t timestamp = record->timestamp;
-    std::string message = SafeCstrToString(record->name);
-    std::string domain = SafeCstrToString(record->domain);
     if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_INSTANTANEOUS ||
         record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_INSTANTANEOUS_WITH_DEVICE)
     {
-        nlohmann::json json = {{"kind", "Marker"},
-                               {"sourceKind", "Host"},
-                               {"name", message},
-                               {"startNs", timestamp},
-                               {"endNs", timestamp},
-                               {"domain", domain},
-                               {"processId", static_cast<uint32_t>(record->objectId.pt.processId)},
-                               {"threadId", static_cast<uint32_t>(record->objectId.pt.threadId)},
-                               {"id", connectionId}};
-        dataDumper_.Record(std::make_unique<nlohmann::json>(json));
+        MstxHostData hostData = MakeMstxHostData(*record, timestamp);
+        YYJsonDoc jsonDoc =
+            BuildMstxHostMarker(hostData.message, hostData.domain, timestamp, timestamp, *record, connectionId);
+        RecordJsonDoc(jsonDoc, JsonAddFailureSource::MstxHostInstant);
         if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_INSTANTANEOUS_WITH_DEVICE)
         {
-            mstxMarkerHostData_.emplace(connectionId, MstxHostData{timestamp, domain, message});
+            mstxMarkerHostData_.emplace(connectionId, std::move(hostData));
         }
     }
     else if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_START ||
              record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_START_WITH_DEVICE)
     {
-        mstxRangeHostData_.emplace(connectionId, MstxHostData{timestamp, domain, message});
+        mstxRangeHostData_.emplace(connectionId, MakeMstxHostData(*record, timestamp));
     }
     else if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END ||
              record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_END_WITH_DEVICE)
@@ -294,16 +391,9 @@ void JsonlProcessManager::ProcessMstxHostData(msptiActivityMarker *record)
         auto it = mstxRangeHostData_.find(connectionId);
         if (it != mstxRangeHostData_.end() && !it->second.hostEnded)
         {
-            nlohmann::json json = {{"kind", "Marker"},
-                                   {"sourceKind", "Host"},
-                                   {"name", it->second.message},
-                                   {"startNs", it->second.timestamp},
-                                   {"endNs", timestamp},
-                                   {"domain", it->second.domain},
-                                   {"processId", static_cast<uint32_t>(record->objectId.pt.processId)},
-                                   {"threadId", static_cast<uint32_t>(record->objectId.pt.threadId)},
-                                   {"id", connectionId}};
-            dataDumper_.Record(std::make_unique<nlohmann::json>(json));
+            YYJsonDoc jsonDoc = BuildMstxHostMarker(it->second.message, it->second.domain, it->second.timestamp,
+                                                    timestamp, *record, connectionId);
+            RecordJsonDoc(jsonDoc, JsonAddFailureSource::MstxHostRange);
             if (it->second.MarkHostEnd(record->flag))
             {
                 mstxRangeHostData_.erase(it);
@@ -320,18 +410,10 @@ void JsonlProcessManager::ProcessMstxDeviceData(msptiActivityMarker *record)
     if (record->flag == msptiActivityFlag::MSPTI_ACTIVITY_FLAG_MARKER_INSTANTANEOUS_WITH_DEVICE)
     {
         auto it = mstxMarkerHostData_.find(connectionId);
-        nlohmann::json json = {
-            {"kind", "Marker"},
-            {"sourceKind", "Device"},
-            {"name", it != mstxMarkerHostData_.end() ? it->second.message : SafeCstrToString(record->name)},
-            {"startNs", timestamp},
-            {"endNs", timestamp},
-            {"domain", it != mstxMarkerHostData_.end() ? it->second.domain : SafeCstrToString(record->domain)},
-            {"deviceId", deviceId},
-            {"streamId", static_cast<uint32_t>(record->objectId.ds.streamId)},
-            {"id", connectionId}};
-        dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
-        if (it != mstxMarkerHostData_.end())
+        const MstxHostData *hostData = it != mstxMarkerHostData_.end() ? &it->second : nullptr;
+        YYJsonDoc jsonDoc = BuildMstxDeviceMarker(*record, hostData, timestamp, timestamp, deviceId, connectionId);
+        RecordJsonDoc(jsonDoc, JsonAddFailureSource::MstxDeviceInstant);
+        if (hostData != nullptr)
         {
             mstxMarkerHostData_.erase(it);
         }
@@ -346,20 +428,12 @@ void JsonlProcessManager::ProcessMstxDeviceData(msptiActivityMarker *record)
         if (it != mstxRangeDeviceData_.end())
         {
             auto hostIt = mstxRangeHostData_.find(connectionId);
-            nlohmann::json json = {
-                {"kind", "Marker"},
-                {"sourceKind", "Device"},
-                {"name", hostIt != mstxRangeHostData_.end() ? hostIt->second.message : SafeCstrToString(record->name)},
-                {"startNs", it->second.timestamp},
-                {"endNs", timestamp},
-                {"domain",
-                 hostIt != mstxRangeHostData_.end() ? hostIt->second.domain : SafeCstrToString(record->domain)},
-                {"deviceId", deviceId},
-                {"streamId", static_cast<uint32_t>(record->objectId.ds.streamId)},
-                {"id", connectionId}};
-            dataDumper_.Record(std::make_unique<nlohmann::json>(std::move(json)));
+            MstxHostData *hostData = hostIt != mstxRangeHostData_.end() ? &hostIt->second : nullptr;
+            YYJsonDoc jsonDoc =
+                BuildMstxDeviceMarker(*record, hostData, it->second.timestamp, timestamp, deviceId, connectionId);
+            RecordJsonDoc(jsonDoc, JsonAddFailureSource::MstxDeviceRange);
             mstxRangeDeviceData_.erase(it);
-            if (hostIt != mstxRangeHostData_.end() && hostIt->second.MarkDeviceEnd())
+            if (hostData != nullptr && hostData->MarkDeviceEnd())
             {
                 mstxRangeHostData_.erase(hostIt);
             }

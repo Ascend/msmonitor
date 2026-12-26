@@ -18,12 +18,13 @@
 
 #include <gtest/gtest.h>
 #include <unistd.h>
+#include <yyjson.h>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mockcpp/mockcpp.hpp>
-#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -72,7 +73,10 @@ class TempDir
     std::string path_;
 };
 
-void Feed(JsonlProcessManager &mgr, void *record) { mgr.ConsumeMsptiData(static_cast<msptiActivity *>(record)); }
+ErrCode Feed(JsonlProcessManager &mgr, void *record)
+{
+    return mgr.ConsumeMsptiData(static_cast<msptiActivity *>(record));
+}
 
 msptiActivityApi MakeApi(msptiActivityKind kind, uint64_t end)
 {
@@ -211,15 +215,27 @@ TEST_F(JsonlProcessManagerTest, RangeEndsInEitherOrderEmitOneMarkerPerSide)
         std::ifstream input(ent.path());
         for (std::string line; std::getline(input, line);)
         {
-            auto row = nlohmann::json::parse(line);
-            if (row.at("kind") != "Marker")
+            std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> row(
+                yyjson_read(line.c_str(), line.size(), YYJSON_READ_NOFLAG), yyjson_doc_free);
+            ASSERT_TRUE(row != nullptr);
+            auto *root = yyjson_doc_get_root(row.get());
+            auto *kind = yyjson_obj_get(root, "kind");
+            if (kind == nullptr || !yyjson_equals_str(kind, "Marker"))
             {
                 continue;
             }
-            EXPECT_EQ(row.at("name"), "mark");
-            EXPECT_EQ(row.at("domain"), "dom");
-            auto &starts = row.at("sourceKind") == "Host" ? hostStarts : deviceStarts;
-            starts.push_back(row.at("startNs").get<uint64_t>());
+            auto *name = yyjson_obj_get(root, "name");
+            auto *domain = yyjson_obj_get(root, "domain");
+            auto *sourceKind = yyjson_obj_get(root, "sourceKind");
+            auto *startNs = yyjson_obj_get(root, "startNs");
+            ASSERT_TRUE(name != nullptr);
+            ASSERT_TRUE(domain != nullptr);
+            ASSERT_TRUE(sourceKind != nullptr);
+            ASSERT_TRUE(startNs != nullptr);
+            EXPECT_TRUE(yyjson_equals_str(name, "mark"));
+            EXPECT_TRUE(yyjson_equals_str(domain, "dom"));
+            auto &starts = yyjson_equals_str(sourceKind, "Host") ? hostStarts : deviceStarts;
+            starts.push_back(yyjson_get_uint(startNs));
         }
     }
     EXPECT_EQ(hostStarts, (std::vector<uint64_t>{kEnd, kEnd + 10}));
@@ -335,6 +351,27 @@ TEST_F(JsonlProcessManagerTest, RecordsFlushedWithAndWithoutGroup)
         }
     }
     EXPECT_TRUE(found);
+}
+
+TEST_F(JsonlProcessManagerTest, EnqueueFailureDoesNotInsertDevice)
+{
+    JsonlProcessManager mgr(dir_.Path(), "200", "-1");
+    mgr.RunPreTask();
+
+    MOCKER_CPP(&dynolog_npu::ipc_monitor::jsonl::JsonlDataDumper::Record).expects(exactly(1)).will(returnValue(false));
+
+    msptiActivityKernel kernel{};
+    kernel.kind = MSPTI_ACTIVITY_KIND_KERNEL;
+    kernel.start = kEnd - 12;
+    kernel.end = kEnd;
+    kernel.ds.deviceId = 7;
+    kernel.ds.streamId = 1;
+    kernel.type = "vec";
+    kernel.name = "add";
+    kernel.correlationId = 8;
+    EXPECT_EQ(Feed(mgr, &kernel), ErrCode::SUC);
+
+    mgr.RunPostTask();
 }
 
 int main(int argc, char **argv)

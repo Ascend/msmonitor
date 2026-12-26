@@ -12,11 +12,9 @@
 
 #include "MetricMarkProcess.h"
 
-#include <glog/logging.h>
-
-#include <nlohmann/json.hpp>
 #include <numeric>
 
+#include "YYJsonDoc.h"
 #include "utils.h"
 
 namespace dynolog_npu
@@ -25,19 +23,18 @@ namespace ipc_monitor
 {
 namespace metric
 {
-
 constexpr size_t COMPLETE_RANGE_DATA_SIZE = 4;
 
 std::string MarkMetric::seriesToJson() const
 {
-    nlohmann::json jsonMsg;
-    jsonMsg["kind"] = "Marker";
-    jsonMsg["deviceId"] = deviceId;
-    jsonMsg["domain"] = domain;
-    jsonMsg["name"] = name;
-    jsonMsg["duration"] = duration;
-    jsonMsg["timestamp"] = timestamp;
-    return jsonMsg.dump();
+    YYJsonDoc doc;
+    doc.AddStr("kind", "Marker")
+        .AddUint("deviceId", deviceId)
+        .AddStr("domain", domain)
+        .AddStr("name", name)
+        .AddUint("duration", duration)
+        .AddUint("timestamp", timestamp);
+    return doc.Dump();
 }
 
 bool MetricMarkProcess::TransMarkData2Range(const std::vector<std::shared_ptr<msptiActivityMarker>>& markDatas,
@@ -93,8 +90,8 @@ void MetricMarkProcess::ConsumeMsptiData(msptiActivity* record)
     msptiActivityMarker* markerData = ReinterpretConvert<msptiActivityMarker*>(record);
     std::shared_ptr<msptiActivityMarker> tmp;
     MakeSharedPtr(tmp);
-    if (tmp == nullptr ||
-        memcpy_s(tmp.get(), sizeof(msptiActivityMarker), markerData, sizeof(msptiActivityMarker)) != EOK)
+    if (UNLIKELY(tmp == nullptr ||
+                 memcpy_s(tmp.get(), sizeof(msptiActivityMarker), markerData, sizeof(msptiActivityMarker)) != EOK))
     {
         LOG(ERROR) << "memcpy_s failed " << IPC_ERROR(ErrCode::MEMORY);
         return;
@@ -125,6 +122,7 @@ std::vector<MarkMetric> MetricMarkProcess::AggregatedData()
         id2Marker[record->id].emplace_back(std::move(record));
     }
     std::vector<RangeMarkData> rangeDatas;
+    rangeDatas.reserve(id2Marker.size());
     for (auto pair = id2Marker.rbegin(); pair != id2Marker.rend(); ++pair)
     {
         auto markId = pair->first;
@@ -132,7 +130,7 @@ std::vector<MarkMetric> MetricMarkProcess::AggregatedData()
         RangeMarkData rangeMark{};
         if (TransMarkData2Range(markDatas, rangeMark))
         {
-            rangeDatas.emplace_back(rangeMark);
+            rangeDatas.emplace_back(std::move(rangeMark));
         }
     }
 

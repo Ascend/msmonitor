@@ -13,6 +13,7 @@
 #define MSMONITOR_JSONL_PROCESS_MANAGER_H
 
 #include <atomic>
+#include <cstddef>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +28,20 @@ namespace ipc_monitor
 {
 namespace jsonl
 {
+
+enum class JsonAddFailureSource : std::size_t
+{
+    ParallelGroupInfo,
+    RankDeviceMap,
+    Api,
+    Communication,
+    Kernel,
+    MstxHostInstant,
+    MstxHostRange,
+    MstxDeviceInstant,
+    MstxDeviceRange,
+    Count
+};
 
 class JsonlProcessManager : public MsptiDataProcessBase
 {
@@ -57,6 +72,7 @@ class JsonlProcessManager : public MsptiDataProcessBase
     bool SaveParallelGroupData();
     void RecordParallelGroups(const std::string &groups, uint64_t timestampNs = 0);
     bool SaveRankDeviceData();
+    bool RecordJsonDoc(YYJsonDoc &jsonDoc, JsonAddFailureSource source);
 
    private:
     uint64_t sessionStartTime_{0};

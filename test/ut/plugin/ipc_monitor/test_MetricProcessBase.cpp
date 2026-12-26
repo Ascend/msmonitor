@@ -12,11 +12,11 @@
 #include <gtest/gtest.h>
 
 #include <mockcpp/mockcpp.hpp>
-#include <nlohmann/json.hpp>
 
 #include "plugin/ipc_monitor/DynoLogNpuMonitor.h"
 #include "plugin/ipc_monitor/NpuIpcClient.h"
 #include "plugin/ipc_monitor/metric/MetricProcessBase.h"
+#include "plugin/ipc_monitor/utils/YYJsonDoc.h"
 #include "plugin/ipc_monitor/utils/utils.h"
 
 using namespace dynolog_npu::ipc_monitor;
@@ -100,12 +100,10 @@ TEST_F(MetricProcessBaseTest, SendMessage_EmptyString_DoesNotThrow)
 TEST_F(MetricProcessBaseTest, SendMessage_ValidJson_NoThrowEvenWithoutServer)
 {
     DummyMetric m;
-    nlohmann::json j;
-    j["timestamp"] = 123456;
-    j["duration"] = 100;
-    j["deviceId"] = 0;
-    j["kind"] = "test";
-    std::string msg = j.dump();
+    YYJsonDoc request;
+    request.AddUint("timestamp", 123456).AddUint("duration", 100).AddUint("deviceId", 0).AddStr("kind", "test");
+    std::string msg = request.Dump();
+    EXPECT_FALSE(msg.empty());
     // Without server, SyncSendMessage will fail and log ERROR, but should not throw
     EXPECT_NO_THROW(m.SendMessage(msg));
 }

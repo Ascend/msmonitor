@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "Likely.h"
 #include "mspti.h"
 
 namespace dynolog_npu

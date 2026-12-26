@@ -13,9 +13,12 @@
 #ifndef IPC_MONITOR_ROTATE_LOGGER_H
 #define IPC_MONITOR_ROTATE_LOGGER_H
 
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dynolog_npu
@@ -33,23 +36,26 @@ class RotateLogger
     }
     ~RotateLogger();
     void UnInit();
-    void Log(std::string message);
+    void Log(std::string_view message);
+    void LogBatch(std::string_view messages, size_t lineCount);
+    uint32_t GetRemainingLines() const;
     void Flush();
 
    private:
     bool OpenNewFile();
     void Rotate();
     void ManageFiles();
+    void CloseCurrentFile();
 
    private:
-    std::string logDir_;
+    std::filesystem::path logDir_;
     uint32_t maxLines_{10000};
     int32_t maxFiles_{-1};
     bool initialized_{false};
     uint32_t curLines_{0};
     std::ofstream logFile_;
     uint64_t lastLogFileTime_{0};
-    std::vector<std::string> logFiles_;
+    std::vector<std::filesystem::path> logFiles_;
 };
 }  // namespace jsonl
 }  // namespace ipc_monitor

@@ -15,10 +15,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
-#include <nlohmann/json.hpp>
+#include <string>
 
 #include "RingBuffer.h"
+#include "YYJsonDoc.h"
 #include "jsonl/RotateLogger.h"
 #include "thread.h"
 
@@ -28,9 +31,6 @@ namespace ipc_monitor
 {
 namespace jsonl
 {
-constexpr uint32_t kMaxWaitTimeUs = 1024;
-constexpr uint32_t kNotifyInterval = 256;
-
 class JsonlDataDumper : public Thread
 {
    public:
@@ -39,14 +39,14 @@ class JsonlDataDumper : public Thread
     void Init(const std::string &dirPath, size_t capacity, uint32_t maxDumpIntervalMs,
               const std::string &jsons_rotate_log_lines, const std::string &jsons_rotate_log_files);
     void UnInit();
-    void Record(std::unique_ptr<nlohmann::json> data);
+    bool Record(std::unique_ptr<YYJsonDoc> data);
     void Start();
     void Stop();
 
    private:
     void Flush();
     void Run();
-    void DumpData();
+    uint32_t DumpData();
 
    private:
     std::string dumpDir_;
@@ -54,7 +54,8 @@ class JsonlDataDumper : public Thread
     std::atomic<bool> init_;
     std::chrono::milliseconds maxDumpIntervalMs_;
     std::chrono::time_point<std::chrono::steady_clock> lastDumpTime_;
-    RingBuffer<std::unique_ptr<nlohmann::json>> dataBuf_;
+    std::string dumpBatch_;
+    RingBuffer<std::unique_ptr<YYJsonDoc>> dataBuf_;
     std::unique_ptr<RotateLogger> rotateLogger_{nullptr};
 };
 }  // namespace jsonl

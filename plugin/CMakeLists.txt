@@ -4,6 +4,7 @@ project(IPCMonitor)
 set(CMAKE_SKIP_RPATH TRUE)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -36,6 +37,7 @@ find_package(sqlite3 MODULE REQUIRED)
 set_source_files_properties(${sqlite3_SOURCES} PROPERTIES COMPILE_DEFINITIONS SQLITE_DEFAULT_MEMSTATUS=0)
 find_package(libcurl MODULE REQUIRED)
 find_package(snappy MODULE REQUIRED)
+find_package(yyjson MODULE REQUIRED)
 
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/ipc_monitor
@@ -63,6 +65,7 @@ set(SOURCES
     ${IPC_SOURCES}
     ${SECUREC_SOURCES}
     ${sqlite3_SOURCES}
+    ${yyjson_SOURCES}
 )
 
 set(MSMONITOR_COMPILE_OPTIONS

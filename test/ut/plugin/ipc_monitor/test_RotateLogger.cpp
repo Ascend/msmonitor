@@ -15,13 +15,15 @@
  */
 
 #include <gtest/gtest.h>
-#include <mockcpp/mockcpp.hpp>
+#include <unistd.h>
+
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <memory>
-#include <filesystem>
+#include <mockcpp/mockcpp.hpp>
 #include <vector>
-#include <algorithm>
-#include <unistd.h>
+
 #include "plugin/ipc_monitor/jsonl/RotateLogger.h"
 #include "plugin/ipc_monitor/utils/utils.h"
 
@@ -52,16 +54,15 @@ std::string ReadFileContent(const std::string& filePath)
     return content;
 }
 
-class RotateLoggerTest : public ::testing::Test {
-protected:
+class RotateLoggerTest : public ::testing::Test
+{
+   protected:
     std::string testLogDir;
 
     void SetUp() override
     {
         GlobalMockObject::verify();
-        MOCKER_CPP(&dynolog_npu::ipc_monitor::GetRankId)
-            .stubs()
-            .will(returnValue(0));
+        MOCKER_CPP(&dynolog_npu::ipc_monitor::GetRankId).stubs().will(returnValue(0));
         // Create a temporary directory for testing
         testLogDir = "./test_rotate_logger_" + std::to_string(getpid());
         std::filesystem::create_directory(testLogDir);
@@ -70,7 +71,8 @@ protected:
     void TearDown() override
     {
         // Clean up test directory and files
-        if (std::filesystem::exists(testLogDir)) {
+        if (std::filesystem::exists(testLogDir))
+        {
             std::filesystem::remove_all(testLogDir);
         }
     }
@@ -79,7 +81,7 @@ protected:
 TEST_F(RotateLoggerTest, ConstructorInitialization)
 {
     RotateLogger logger(testLogDir, 100, 5);
-    SUCCEED(); // Constructor should initialize without throwing
+    SUCCEED();  // Constructor should initialize without throwing
 }
 
 TEST_F(RotateLoggerTest, BasicLogToFile)
@@ -95,8 +97,10 @@ TEST_F(RotateLoggerTest, BasicLogToFile)
 
     // Check if a log file was created with the expected content
     bool fileFound = false;
-    for (const auto& entry : std::filesystem::directory_iterator(testLogDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             fileFound = true;
             std::string content = ReadFileContent(entry.path().string());
             EXPECT_EQ(content, message);
@@ -104,11 +108,28 @@ TEST_F(RotateLoggerTest, BasicLogToFile)
         }
     }
     EXPECT_TRUE(fileFound);
+
+    const std::filesystem::path nestedDir = std::filesystem::path(testLogDir) / "nested" / "logs";
+    RotateLogger nestedLogger(nestedDir.string(), 10, 5);
+    EXPECT_NO_THROW(nestedLogger.Log("Nested message\n"));
+    EXPECT_NO_THROW(nestedLogger.Flush());
+    EXPECT_NO_THROW(nestedLogger.UnInit());
+    EXPECT_TRUE(std::filesystem::exists(nestedDir));
+    bool foundNested = false;
+    for (const auto& entry : std::filesystem::directory_iterator(nestedDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
+            foundNested = ReadFileContent(entry.path().string()) == "Nested message\n";
+            break;
+        }
+    }
+    EXPECT_TRUE(foundNested);
 }
 
 TEST_F(RotateLoggerTest, LineLimitTriggersRotation)
 {
-    RotateLogger logger(testLogDir, 2, 5); // Max 2 messages per file
+    RotateLogger logger(testLogDir, 2, 5);  // Max 2 messages per file
 
     // Write 4 messages - should trigger rotation after 2nd and 4th
     EXPECT_NO_THROW(logger.Log("Message 1\n"));
@@ -121,8 +142,10 @@ TEST_F(RotateLoggerTest, LineLimitTriggersRotation)
 
     // Count the number of log files created
     int fileCount = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(testLogDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             fileCount++;
         }
     }
@@ -133,10 +156,11 @@ TEST_F(RotateLoggerTest, LineLimitTriggersRotation)
 
 TEST_F(RotateLoggerTest, FileLimitEnforcement)
 {
-    RotateLogger logger(testLogDir, 1, 3); // Max 1 message per file, max 3 files
+    RotateLogger logger(testLogDir, 1, 3);  // Max 1 message per file, max 3 files
 
     // Write 5 messages - should only keep last 3 files
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 5; ++i)
+    {
         EXPECT_NO_THROW(logger.Log("Message " + std::to_string(i) + "\n"));
     }
 
@@ -145,14 +169,35 @@ TEST_F(RotateLoggerTest, FileLimitEnforcement)
 
     // Count the number of log files created
     int fileCount = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(testLogDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             fileCount++;
         }
     }
 
     // Should have at most 3 files due to maxFiles limit
     EXPECT_LE(fileCount, 3);
+
+    const std::filesystem::path unlimitedDir = std::filesystem::path(testLogDir) / "unlimited";
+    std::filesystem::create_directories(unlimitedDir);
+    RotateLogger unlimited(unlimitedDir.string(), 1, -1);
+    for (int i = 0; i < 4; ++i)
+    {
+        EXPECT_NO_THROW(unlimited.Log("Message " + std::to_string(i) + "\n"));
+    }
+    EXPECT_NO_THROW(unlimited.Flush());
+    EXPECT_NO_THROW(unlimited.UnInit());
+    size_t unlimitedFileCount = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(unlimitedDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
+            ++unlimitedFileCount;
+        }
+    }
+    EXPECT_EQ(unlimitedFileCount, 4U);
 }
 
 TEST_F(RotateLoggerTest, EmptyMessageHandling)
@@ -171,8 +216,10 @@ TEST_F(RotateLoggerTest, EmptyMessageHandling)
 
     // Check if a log file was created with the valid message
     bool fileFound = false;
-    for (const auto& entry : std::filesystem::directory_iterator(testLogDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             fileFound = true;
             std::string content = ReadFileContent(entry.path().string());
             EXPECT_EQ(content, validMessage);
@@ -184,16 +231,13 @@ TEST_F(RotateLoggerTest, EmptyMessageHandling)
 
 TEST_F(RotateLoggerTest, MultipleMessagesInOneFile)
 {
-    RotateLogger logger(testLogDir, 10, 5); // High line limit to avoid rotation
+    RotateLogger logger(testLogDir, 10, 5);  // High line limit to avoid rotation
 
     // Write multiple messages that should go to the same file
-    std::vector<std::string> messages = {
-        "First message\n",
-        "Second message\n",
-        "Third message\n"
-    };
+    std::vector<std::string> messages = {"First message\n", "Second message\n", "Third message\n"};
 
-    for (const auto& msg : messages) {
+    for (const auto& msg : messages)
+    {
         EXPECT_NO_THROW(logger.Log(msg));
     }
 
@@ -202,8 +246,10 @@ TEST_F(RotateLoggerTest, MultipleMessagesInOneFile)
 
     // There should be exactly one file with all messages
     std::vector<std::string> foundFiles;
-    for (const auto& entry : std::filesystem::directory_iterator(testLogDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             foundFiles.push_back(entry.path().string());
         }
     }
@@ -224,24 +270,30 @@ TEST_F(RotateLoggerTest, UnInitClosesResources)
 
     {
         RotateLogger logger(tempDir, 100, 5);
+        EXPECT_EQ(logger.GetRemainingLines(), 100U);
         EXPECT_NO_THROW(logger.Log("Test message before UnInit\n"));
+        EXPECT_EQ(logger.GetRemainingLines(), 99U);
         EXPECT_NO_THROW(logger.Flush());
         // Explicitly call UnInit
         EXPECT_NO_THROW(logger.UnInit());
+        EXPECT_EQ(logger.GetRemainingLines(), 0U);
 
         // Log after UnInit - this should handle gracefully
         EXPECT_NO_THROW(logger.Log("Message after UnInit\n"));
+        EXPECT_EQ(logger.GetRemainingLines(), 0U);
     }
 
     // After scope ends (destructor), check files
     int fileCount = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(tempDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(tempDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             fileCount++;
         }
     }
 
-    EXPECT_GE(fileCount, 0); // Should have handled gracefully
+    EXPECT_GE(fileCount, 0);  // Should have handled gracefully
 
     std::filesystem::remove_all(tempDir);
 }
@@ -258,10 +310,13 @@ TEST_F(RotateLoggerTest, FlushEnsuresDataPersistence)
 
     // Verify file content exists
     bool foundContent = false;
-    for (const auto& entry : std::filesystem::directory_iterator(testLogDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             std::string content = ReadFileContent(entry.path().string());
-            if (content.find("Flushing test message") != std::string::npos) {
+            if (content.find("Flushing test message") != std::string::npos)
+            {
                 foundContent = true;
                 break;
             }
@@ -288,8 +343,10 @@ TEST_F(RotateLoggerTest, DestructorHandlesCleanup)
 
     // Check if file was created properly
     bool fileFound = false;
-    for (const auto& entry : std::filesystem::directory_iterator(tempDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(tempDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             fileFound = true;
             break;
         }
@@ -301,11 +358,12 @@ TEST_F(RotateLoggerTest, DestructorHandlesCleanup)
 
 TEST_F(RotateLoggerTest, StressTestWithManyMessages)
 {
-    RotateLogger logger(testLogDir, 5, 10); // 5 lines per file, max 10 files
+    RotateLogger logger(testLogDir, 5, 10);  // 5 lines per file, max 10 files
 
     // Send many messages to test rotation and file management
     constexpr int numMessages = 50;
-    for (int i = 0; i < numMessages; ++i) {
+    for (int i = 0; i < numMessages; ++i)
+    {
         EXPECT_NO_THROW(logger.Log("Stress test message " + std::to_string(i) + "\n"));
     }
 
@@ -315,21 +373,103 @@ TEST_F(RotateLoggerTest, StressTestWithManyMessages)
     // Count total log files and verify they don't exceed maxFiles
     int fileCount = 0;
     std::vector<std::string> filePaths;
-    for (const auto& entry : std::filesystem::directory_iterator(testLogDir)) {
-        if (entry.path().extension() == ".jsonl") {
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
             fileCount++;
             filePaths.push_back(entry.path().string());
         }
     }
 
-    EXPECT_LE(fileCount, 10); // Should not exceed maxFiles limit
+    EXPECT_LE(fileCount, 10);  // Should not exceed maxFiles limit
 
     // Optionally, verify that we have reasonable number of files
     // Given 50 messages and 5 per file, we'd expect around 10 files
     EXPECT_GE(fileCount, 1);
 }
 
-int main(int argc, char **argv)
+TEST_F(RotateLoggerTest, RemainingLinesTracksRotation)
+{
+    RotateLogger logger(testLogDir, 2, 5);
+    EXPECT_EQ(logger.GetRemainingLines(), 2U);
+    EXPECT_NO_THROW(logger.LogBatch("Line 1\n", 1));
+    EXPECT_EQ(logger.GetRemainingLines(), 1U);
+    EXPECT_NO_THROW(logger.Log("Line 2\n"));
+    EXPECT_EQ(logger.GetRemainingLines(), 0U);
+    EXPECT_NO_THROW(logger.LogBatch("Line 3\nLine 4\n", 2));
+    EXPECT_EQ(logger.GetRemainingLines(), 0U);
+    EXPECT_NO_THROW(logger.Log("Line 5\n"));
+    EXPECT_EQ(logger.GetRemainingLines(), 1U);
+    EXPECT_NO_THROW(logger.Flush());
+    EXPECT_NO_THROW(logger.UnInit());
+
+    size_t fileCount = 0;
+    size_t totalLines = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() != ".jsonl")
+        {
+            continue;
+        }
+        ++fileCount;
+        const std::string content = ReadFileContent(entry.path().string());
+        const size_t lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n'));
+        EXPECT_LE(lines, 2U);
+        totalLines += lines;
+    }
+    EXPECT_EQ(fileCount, 3U);
+    EXPECT_EQ(totalLines, 5U);
+}
+
+TEST_F(RotateLoggerTest, ManageFilesHandlesMissingTrackedFiles)
+{
+    RotateLogger logger(testLogDir, 1, 3);
+    EXPECT_NO_THROW(logger.Log("File 1\n"));
+    EXPECT_NO_THROW(logger.Log("File 2\n"));
+    EXPECT_NO_THROW(logger.Log("File 3\n"));
+    EXPECT_NO_THROW(logger.Flush());
+
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() == ".jsonl")
+        {
+            files.push_back(entry.path());
+        }
+    }
+    ASSERT_EQ(files.size(), 3U);
+    std::sort(files.begin(), files.end());
+    std::filesystem::remove(files[0]);
+    std::filesystem::remove(files[1]);
+
+    EXPECT_NO_THROW(logger.Log("File 4\n"));
+    EXPECT_NO_THROW(logger.Flush());
+    EXPECT_NO_THROW(logger.UnInit());
+
+    size_t fileCount = 0;
+    size_t totalLines = 0;
+    bool foundFourth = false;
+    for (const auto& entry : std::filesystem::directory_iterator(testLogDir))
+    {
+        if (entry.path().extension() != ".jsonl")
+        {
+            continue;
+        }
+        ++fileCount;
+        const std::string content = ReadFileContent(entry.path().string());
+        totalLines += static_cast<size_t>(std::count(content.begin(), content.end(), '\n'));
+        if (content == "File 4\n")
+        {
+            foundFourth = true;
+        }
+    }
+    EXPECT_EQ(fileCount, 2U);
+    EXPECT_EQ(totalLines, 2U);
+    EXPECT_TRUE(foundFourth);
+}
+
+int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

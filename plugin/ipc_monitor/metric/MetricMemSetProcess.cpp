@@ -13,6 +13,9 @@
 
 #include <numeric>
 
+#include "YYJsonDoc.h"
+#include "utils.h"
+
 namespace dynolog_npu
 {
 namespace ipc_monitor
@@ -22,12 +25,12 @@ namespace metric
 
 std::string MemSetMetric::seriesToJson() const
 {
-    nlohmann::json jsonMsg;
-    jsonMsg["kind"] = "MemSet";
-    jsonMsg["deviceId"] = deviceId;
-    jsonMsg["duration"] = duration;
-    jsonMsg["timestamp"] = timestamp;
-    return jsonMsg.dump();
+    YYJsonDoc doc;
+    doc.AddStr("kind", "MemSet")
+        .AddUint("deviceId", deviceId)
+        .AddUint("duration", duration)
+        .AddUint("timestamp", timestamp);
+    return doc.Dump();
 }
 
 void MetricMemSetProcess::ConsumeMsptiData(msptiActivity* record)
@@ -35,7 +38,8 @@ void MetricMemSetProcess::ConsumeMsptiData(msptiActivity* record)
     msptiActivityMemset* memSet = ReinterpretConvert<msptiActivityMemset*>(record);
     std::shared_ptr<msptiActivityMemset> tmp;
     MakeSharedPtr(tmp);
-    if (tmp == nullptr || memcpy_s(tmp.get(), sizeof(msptiActivityMemset), memSet, sizeof(msptiActivityMemset)) != EOK)
+    if (UNLIKELY(tmp.get() == nullptr ||
+                 memcpy_s(tmp.get(), sizeof(msptiActivityMemset), memSet, sizeof(msptiActivityMemset)) != EOK))
     {
         LOG(ERROR) << "memcpy_s failed " << IPC_ERROR(ErrCode::MEMORY);
         return;
@@ -61,14 +65,15 @@ std::vector<MemSetMetric> MetricMemSetProcess::AggregatedData()
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<msptiActivityMemset>>> deviceId2MemsetData = groupby(
         copyRecords, [](const std::shared_ptr<msptiActivityMemset>& data) -> std::uint32_t { return data->deviceId; });
     std::vector<MemSetMetric> ans;
+    ans.reserve(deviceId2MemsetData.size());
     auto curTimestamp = getCurrentTimestamp64();
     for (auto& pair : deviceId2MemsetData)
     {
         MemSetMetric memSetMetric{};
         auto deviceId = pair.first;
-        auto& memSetDatas = pair.second;
-        memSetMetric.duration = std::accumulate(memSetDatas.begin(), memSetDatas.end(), 0ULL,
-                                                [](uint64_t acc, std::shared_ptr<msptiActivityMemset> memSet)
+        auto& memSetData = pair.second;
+        memSetMetric.duration = std::accumulate(memSetData.begin(), memSetData.end(), 0ULL,
+                                                [](uint64_t acc, const std::shared_ptr<msptiActivityMemset>& memSet)
                                                 { return acc + memSet->end - memSet->start; });
         memSetMetric.deviceId = deviceId;
         memSetMetric.timestamp = curTimestamp;

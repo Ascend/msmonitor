@@ -30,7 +30,7 @@ file(GLOB IPC_RUNTIME_SOURCES
     "${IPC_DIR}/*.cpp"
     "${IPC_DIR}/*/*.cpp"
 )
-list(APPEND IPC_RUNTIME_SOURCES ${SECUREC_SOURCES} ${sqlite3_SOURCES})
+list(APPEND IPC_RUNTIME_SOURCES ${SECUREC_SOURCES} ${sqlite3_SOURCES} ${yyjson_SOURCES})
 set(IPC_UTIL_SOURCES "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp")
 
 function(add_ipc_ut TEST_NAME)
@@ -73,7 +73,6 @@ function(add_ipc_ut TEST_NAME)
         $ENV{MSMONITOR_TOP_DIR}/plugin/ipc_monitor/metric
         $ENV{MSMONITOR_TOP_DIR}/plugin/ipc_monitor/mspti_monitor
         $ENV{MSMONITOR_TOP_DIR}/plugin/third_party/securec/include
-        $ENV{MSMONITOR_TOP_DIR}/plugin/third_party/nlohmann-json/include
     )
 
 endfunction()
@@ -101,10 +100,11 @@ add_ipc_ut(test_DBRunner "${IPC_DIR}/db/DBRunner.cpp" "${IPC_DIR}/db/Connection.
            "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp")
 add_ipc_ut(test_DataBase "${IPC_DIR}/db/DataBase.cpp")
 add_ipc_ut(test_JsonlDataDumper "${IPC_DIR}/jsonl/JsonlDataDumper.cpp" "${IPC_DIR}/jsonl/RotateLogger.cpp"
-           "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp")
+           "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp" ${yyjson_SOURCES})
 target_link_options(test_JsonlDataDumper PRIVATE -Wl,--wrap=pthread_create)
 add_ipc_ut(test_DcmiMetrics "${IPC_DIR}/dcmi/DcmiApiLoader.cpp" "${IPC_DIR}/utils/utils.cpp")
 add_ipc_ut(test_Utils "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp")
+add_ipc_ut(test_YYJsonDoc ${yyjson_SOURCES})
 add_ipc_ut(test_MetricActivity ${IPC_RUNTIME_SOURCES})
 add_ipc_ut(test_DBProcessManager ${IPC_RUNTIME_SOURCES})
 add_ipc_ut(test_JsonlProcessManager ${IPC_RUNTIME_SOURCES})
