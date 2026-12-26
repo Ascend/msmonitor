@@ -26,6 +26,8 @@ namespace
 std::atomic<bool> g_unsubscribed{false};
 std::atomic<int> g_unsubscribeCount{0};
 std::atomic<int> g_flushAfterUnsubscribeCount{0};
+msptiBuffersCallbackRequestFunc g_bufferRequestFunc{nullptr};
+msptiBuffersCallbackCompleteFunc g_bufferCompleteFunc{nullptr};
 }  // namespace
 
 namespace dynolog_npu
@@ -44,6 +46,22 @@ void ResetMsptiCallOrder()
 int GetUnsubscribeCount() { return g_unsubscribeCount.load(); }
 
 int GetFlushAfterUnsubscribeCount() { return g_flushAfterUnsubscribeCount.load(); }
+
+void InvokeBufferRequest(uint8_t **buffer, size_t *size, size_t *maxNumRecords)
+{
+    if (g_bufferRequestFunc != nullptr)
+    {
+        g_bufferRequestFunc(buffer, size, maxNumRecords);
+    }
+}
+
+void InvokeBufferComplete(uint8_t *buffer, size_t size, size_t validSize)
+{
+    if (g_bufferCompleteFunc != nullptr)
+    {
+        g_bufferCompleteFunc(buffer, size, validSize);
+    }
+}
 }  // namespace stub
 }  // namespace ipc_monitor
 }  // namespace dynolog_npu
@@ -63,6 +81,8 @@ msptiResult msptiUnsubscribe(msptiSubscriberHandle subscriber)
 msptiResult msptiActivityRegisterCallbacks(msptiBuffersCallbackRequestFunc funcBufferRequested,
                                            msptiBuffersCallbackCompleteFunc funcBufferCompleted)
 {
+    g_bufferRequestFunc = funcBufferRequested;
+    g_bufferCompleteFunc = funcBufferCompleted;
     return MSPTI_SUCCESS;
 }
 

@@ -104,6 +104,7 @@ add_ipc_ut(test_JsonlDataDumper "${IPC_DIR}/jsonl/JsonlDataDumper.cpp" "${IPC_DI
 target_link_options(test_JsonlDataDumper PRIVATE -Wl,--wrap=pthread_create)
 add_ipc_ut(test_DcmiMetrics "${IPC_DIR}/dcmi/DcmiApiLoader.cpp" "${IPC_DIR}/utils/utils.cpp")
 add_ipc_ut(test_Utils "${IPC_DIR}/utils/utils.cpp" "${IPC_DIR}/dcmi/DcmiApiLoader.cpp")
+add_ipc_ut(test_MsptiBufferPool "${IPC_DIR}/utils/MsptiBufferPool.cpp")
 add_ipc_ut(test_YYJsonDoc ${yyjson_SOURCES})
 add_ipc_ut(test_MetricActivity ${IPC_RUNTIME_SOURCES})
 add_ipc_ut(test_DBProcessManager ${IPC_RUNTIME_SOURCES})

@@ -444,11 +444,12 @@ MsptiMonitor::Run() 线程主循环
 
 **msPTI Buffer 池管理**：
 
-- 单 Buffer 大小：8MB（`DEFAULT_BUFFER_SIZE`），通过 `MsptiMalloc` 按对齐要求分配。
-- 最大并发 Buffer 数：32（`MAX_ALLOC_CNT = 256MB / 8MB`），通过静态原子变量 `allocCnt` 计数控制。
-- Buffer 生命周期：`BufferRequest()` 回调中分配 → msPTI 驱动填充数据 → `BufferComplete()` 回调中消费 → `MsptiFree` 释放，`allocCnt` 对应增减。
-- 限流机制：`allocCnt` 达到上限时 `BufferRequest` 返回 nullptr，msPTI 驱动层自动降速丢弃数据，防止内存无限增长。
-- 退出采集时（Duration 到期或手动 stop）：`Run()` 统一先调用 `msptiUnsubscribe` 取消订阅并禁用所有活动，再调用 `msptiActivityFlushAll` 取走残留 Buffer；Kernel 等记录在该次 flush 中才交付，因此两条退出路径产出的数据一致，`BufferComplete` 继续处理已分配的残留 Buffer 直至全部释放。
+- 单 Buffer 大小：8MB（`DEFAULT_BUFFER_SIZE`），每个槽位使用 `std::vector<uint8_t>` 持有内存，首次按需分配，之后复用池中槽位，避免每次回调重复申请/释放 8MB 内存；归还后直接复用 `data()` 指针，不清空、不重新分配。
+- Buffer 池实现：内存池管理抽象在独立类 `MsptiBufferPool` 中，负责固定槽位分配、复用、在途计数、重复/非法归还校验与统一释放，`MsptiMonitor` 仅通过 `Acquire()` / `Release()` / `Clear()` 使用；空闲槽位栈和 Buffer 指针索引表使申请/归还均为 O(1) 操作。
+- 最大并发 Buffer 数：32（`MAX_ALLOC_CNT = 256MB / 8MB`），采用固定槽位 Buffer 池管理，池总容量不超过 256MB；原子变量 `inUseCount_` 记录在途（已借出未归还）Buffer 数。
+- Buffer 生命周期：`BufferRequest()` 回调中从池获取空闲槽位（无空闲时按需分配）→ msPTI 驱动填充数据 → `BufferComplete()` 回调中消费 → `MsptiBufferPool::Release()` 归还槽位而非 `MsptiFree`；无论 `validSize` 是否为 0，只要归还有效 Buffer 都会释放占用计数并放入空闲槽位。
+- 限流机制：所有槽位均被占用（`inUseCount` 达到 32）时 `BufferRequest` 返回 nullptr，msPTI 驱动层自动降速丢弃数据，防止内存无限增长。
+- 退出采集时（Duration 到期或手动 stop）：`Run()` 统一先调用 `msptiUnsubscribe` 取消订阅并禁用所有活动，再调用 `msptiActivityFlushAll` 取走残留 Buffer；Kernel 等记录在该次 flush 中才交付，因此两条退出路径产出的数据一致，`BufferComplete` 继续处理已分配的残留 Buffer 直至全部归还，最后由 `MsptiBufferPool::Clear()` 统一释放池中内存。
 
 **线程资源管理**：
 
@@ -986,9 +987,9 @@ IPC 客户端 (`IpcClient::SyncSendMessage`) 内置指数退避重试机制：
 
 ### 6.3.1 msPTI Buffer 限流
 
-- 单 Buffer 大小：8MB（`DEFAULT_BUFFER_SIZE`）。
+- 单 Buffer 大小：8MB（`DEFAULT_BUFFER_SIZE`），通过固定槽位 Buffer 池复用，避免高频申请/释放。
 - 最大并发 Buffer 数：32（`MAX_ALLOC_CNT = 256MB / 8MB`）。
-- 限流机制：`allocCnt` 原子计数，达到上限时 `BufferRequest` 返回 nullptr，msPTI 驱动层自动降速。
+- 限流机制：`MsptiBufferPool::inUseCount_` 记录在途 Buffer 数，所有槽位被占用时 `BufferRequest` 返回 nullptr，msPTI 驱动层自动降速。
 
 ### 6.3.2 JSONL RingBuffer 限流
 
