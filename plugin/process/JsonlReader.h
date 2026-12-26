@@ -11,7 +11,9 @@
  */
 #pragma once
 
+#include <chrono>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "ProcessTypes.h"
@@ -28,8 +30,8 @@ class JsonlReader
     explicit JsonlReader(const Options &options) : options_(options), processId_(options.processId) {}
 
     // Snapshot the names first, then read each file up to its observed size in small chunks.
-    // Only a confirmed producer stop seals unterminated records. Keep offsets across collections.
-    ReadBatch Poll(const LineConsumer &consume, bool producerStopped = false);
+    // A flush request may arrive while the writer is still appending the last record.
+    ReadBatch Poll(const LineConsumer &consume, bool flushRequested = false);
     void WarnPartialLines() const;
 
    private:
@@ -38,6 +40,10 @@ class JsonlReader
         std::uintmax_t offset{0};
         std::uintmax_t line{0};
         std::string pending;
+        std::optional<std::chrono::steady_clock::time_point> partialSince;
+        bool tailReported{false};
+
+        bool HasPartialLine() const { return !pending.empty() && !tailReported; }
     };
 
     struct FileSnapshot
@@ -49,7 +55,7 @@ class JsonlReader
     std::vector<FileSnapshot> SnapshotFiles();
     bool ReadAppendedBytes(const FileSnapshot &snapshot, Cursor &cursor, const LineConsumer &consume);
     void EmitCompleteLines(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume);
-    bool EmitTail(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume);
+    void CheckTail(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume, ReadBatch &batch);
 
     Options options_;
     std::optional<std::uint64_t> processId_;

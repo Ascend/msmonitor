@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "JsonlReader.h"
 #include "Processor.h"
 #include "StepDataAnalyser.h"
 #include "metric/StepMetricExporter.h"
@@ -880,13 +881,69 @@ TEST_F(ProcessorTest, CollectStopConsumesUnterminatedJsonOnceAndKeepsReadOffsets
     EXPECT_EQ(trace.steps, metrics.steps);
 }
 
-TEST_F(ProcessorTest, CollectStopReportsTruncatedTailAfterDrainingAndAcceptsNextCollection)
+TEST_F(ProcessorTest, CollectStopWaitsForSplitRecordAndExportsEachLineOnce)
 {
     options.emptyPollGrace = 1h;
+    const std::string file = "msmonitor_10_100_2.jsonl";
+    // Reproduce a 224-byte record split at byte 119, with the suffix starting in the name.
+    const auto prefix = "{\"name\":\"" + std::string(110, 'a');
+    const auto suffix = "6_" + std::string(101, 'b') + "\"}";
+    Append(file, prefix);
+    Processor processor(options, analyser, metrics, trace);
+    processor.RequestOutputFlush(1);
+    unsigned polls = 0;
+    analyser.onBatch = [&](const ReadBatch &batch)
+    {
+        EXPECT_FALSE(batch.incompleteTail);
+        EXPECT_FALSE(analyser.complete.has_value());
+        if (++polls <= 2)
+        {
+            EXPECT_TRUE(batch.hasPartialLine);
+            EXPECT_TRUE(analyser.lines.empty());
+            EXPECT_FALSE(processor.FlushComplete(1));
+            if (polls == 2)
+            {
+                Append(file, suffix + "\n{}\n");
+            }
+            return;
+        }
+        EXPECT_FALSE(batch.hasPartialLine);
+        processor.RequestStop();
+    };
+    processor.Run();
+    EXPECT_TRUE(processor.FlushComplete(1));
+    EXPECT_FALSE(processor.IncompleteTail());
+    EXPECT_EQ(analyser.lines, (std::vector<std::string>{prefix + suffix, "{}"}));
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
+    EXPECT_EQ(trace.steps, metrics.steps);
+}
+
+TEST_F(ProcessorTest, LateAppendCompletesReportedTailAtOriginalLineNumber)
+{
+    const std::string file = "msmonitor_10_100_2.jsonl";
+    Append(file, "{\"id\":");
+    JsonlReader reader(options);
+    std::vector<JsonlLine> lines;
+    const auto consume = [&](const JsonlLine &line) { lines.push_back(line); };
+    EXPECT_TRUE(reader.Poll(consume, true).hasPartialLine);
+    EXPECT_TRUE(reader.Poll(consume, true).incompleteTail);
+    EXPECT_TRUE(lines.empty());
+    Append(file, "42}\n");
+    EXPECT_FALSE(reader.Poll(consume, true).incompleteTail);
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_EQ(lines.front().text, "{\"id\":42}");
+    EXPECT_EQ(lines.front().lineNumber, 1U);
+}
+
+TEST_F(ProcessorTest, CollectStopReportsTruncatedTailAfterDrainingAndAcceptsNextCollection)
+{
     Append("msmonitor_10_100_2.jsonl",
            R"({"kind":"Marker","name":"step 1","sourceKind":"Host","domain":"default","startNs":1,"endNs":2})"
            "\n{\"kind\":");
-    StepDataAnalyser stepAnalyser(options);
+    // Expire the reader's grace on the next poll while the analyser still waits for the step.
+    auto analyserOptions = options;
+    analyserOptions.emptyPollGrace = 1h;
+    StepDataAnalyser stepAnalyser(analyserOptions);
     Processor processor(options, stepAnalyser, metrics, trace);
     metrics.onExport = [](const StepDataOutput &step)
     { EXPECT_EQ(step.completion, step.boundary.stepId == 1 ? StepCompletion::Stopped : StepCompletion::EndOfInput); };
