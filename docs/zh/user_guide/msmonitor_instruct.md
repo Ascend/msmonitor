@@ -8,15 +8,18 @@ msMonitor 支持在生产训练中持续监控作业。训练节点按 Rank 和 
 
 训练节点负责采集、逐 Step 分析和文件导出。需要集中查看指标时，可部署监控中心，通过 VictoriaMetrics 存储指标，由 Grafana 提供作业级查询和可视化。
 
-![集群作业级监控架构图](../figures/msmonitor_job_monitoring.png)
+![集群作业级监控架构及从指标定位到时间线分析的流程](../figures/msmonitor_job_monitoring.png)
 
-<p align="center"><em>图 1　集群作业级监控架构。实线表示数据链路，虚线表示控制链路。</em></p>
+<p align="center"><em>图 1　集群作业级监控架构与快慢卡分析流程</em></p>
 
 图中各组件按以下流程协作：
 
-1. **配置与采集**：`msmonitor` CLI 启动 collector 和 processor。collector 向训练进程提供采集配置，MSPTI 按 rank 将事件写入本地 JSONL。
-2. **节点内处理**：processor 增量读取 JSONL，按各 rank 的 step 区间归集事件，默认将逐 Step 指标和 Chrome Trace 写入作业目录。
-3. **中心查询**：启用指标上报时，processor 通过 Prometheus Remote Write 将指标写入中心的 VictoriaMetrics，由 Grafana 查询并展示。
+1. **配置与采集**：`msmonitor` CLI 启动 collector 和 processor。collector 向训练进程提供采集配置，MSPTI 按 Rank 将事件写入本地 JSONL。
+2. **节点内处理**：processor 增量读取原始 JSONL，按 Rank 和 Step 汇总事件，默认将 Metric JSONL 和 Chrome Trace 写入本地作业目录。
+3. **指标上报（可选）**：指定 `--remote-write-url` 后，processor 通过 Prometheus Remote Write 将指标上报到 VictoriaMetrics，不再生成本地指标文件。
+4. **快慢卡分析**：从 Grafana 看板或[本地指标文件](msmonitor_output.md#5-本地指标文件)中找出可疑的 Rank 和 Step，再对比同一通信域内各 Rank 的[时间线](#22-事件时间线trace)，查看算子下发节奏、设备空闲时长和通信耗时的差异。
+
+图中的共享存储是一种部署示例。可将 `--metric-dir` 和 `--trace-dir` 分别指向已挂载的共享目录。如需将文件同步到 OBS 或使用 Agent 分析数据，请另行配置相应工具。
 
 每个节点的 processor 读到任一 rank 的首个完整 step 后，向本节点的训练进程广播一次通信域采集请求。训练进程在后续 step 处理请求并写入当时的通信域信息；停止采集时仍会按原流程落盘最新的通信域信息。
 
@@ -26,7 +29,7 @@ msMonitor 提供指标看板（Metric）和事件时间线（Trace）。通过 M
 
 > [!IMPORTANT]
 >
-> **逐步指标和 Trace 均依赖完整的 MSTX Step 区间。** 使用 PyTorch 原生优化器或其派生类时，训练前设置 `MSMONITOR_USE_DAEMON=1`，`torch_npu` 即可在 `optimizer.step()` 执行后自动标记 Step 边界。此时无需手动添加 Step 打点或调用 `torch_npu.profiler.dynamic_profile.step()`。
+> **逐步指标和 Trace 均依赖完整的 MSTX Step 区间。** 使用 PyTorch 原生优化器或其派生类时，训练前设置 `MSMONITOR_USE_DAEMON=1`，TorchNPU 即可在 `optimizer.step()` 执行后自动标记 Step 边界。此时无需手动添加 Step 打点或调用 `torch_npu.profiler.dynamic_profile.step()`。
 >
 > 从检查点恢复训练时，步号设置及回滚注意事项见[断点续训](msmonitor_output.md#断点续训)。
 >
@@ -193,11 +196,11 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
 | `-f, --follow` | 可选 | 指定后，`msmonitor start` 执行完不返回，终端实时输出 collector 与 processor 两个子进程的日志；`Ctrl+C` 或在另一终端执行 `msmonitor stop` 都会停止这两个进程。不指定时，`msmonitor start` 执行完立即返回。 |
 | `--trace-dir` | 可选 | Trace 导出根目录。未指定时写入 `<output-dir>/<job-id>/trace`，指定后写入 `<trace-dir>/<job-id>`。 |
-| `--trace-steps-per-file` | 可选 | 每个 Rank 的单个 Chrome Trace 文件最多包含的 Step 数，默认 10。设为 0 或 1 时逐步导出。 |
+| `--trace-steps-per-file` | 可选 | 每个 Rank 的单个 Chrome Trace 文件最多包含的 Step 数，默认 `10`。设为 `1` 时，每个 Step 单独生成一份文件。设为 `0` 与设为 `1` 效果相同。 |
 | `--trace-keep-files` | 可选 | 每个 Rank 在本次运行中保留的 Trace 文件数，默认 100。设为 0 时不自动清理。 |
 | `--metric-dir` | 可选 | [本地指标文件](msmonitor_output.md#5-本地指标文件)的导出根目录。省略时写入 `<output-dir>/<job-id>/metric`，指定后写入 `<metric-dir>/<job-id>`。不能与 `--remote-write-url`、`--token-file` 或 `--ca-file` 同时使用。 |
 | `--metric-step-per-file` | 可选 | 每个 Rank 的单个本地指标文件最多包含的 Step 数，默认 10，取正整数。满一批或停止采集时一次写出，设为 1 可逐步导出。 |
-| `--compress` | 可选 | 仅控制 Trace 压缩。默认 `on`，使用 gzip 级别 1，文件后缀为 `.json.gz`。设为 `off` 时后缀为 `.json`。本地指标始终保存为未压缩的 JSONL。 |
+| `--compress` | 可选 | 仅控制 Trace 是否压缩。默认 `on`，使用 gzip 快速压缩（级别固定为 1），文件后缀为 `.json.gz`。设为 `off` 时后缀为 `.json`。本地指标始终保存为未压缩的 JSONL。 |
 
 命令执行后会打印 msmonitor 的 LOGO 和一张结果表格，给出输出目录、日志目录、进程 pid 等关键信息。
 
@@ -214,11 +217,17 @@ msmonitor start --output-dir /path/to/output --job-id job-1 \
 
 ### 下发采集配置
 
-```bash
-# 默认采集 Marker、Communication 和 Kernel，每份原始 JSONL 最多 100,000 行，每个训练进程保留 10 份
-msmonitor collect start
+以下两种方式任选其一。
 
-# 自定义采集示例：每份 JSONL 最多 5,000 行，保留 5 份
+**默认采集**。采集 `Marker`、`Communication` 和 `Kernel`，每份原始 JSONL 最多 100,000 行，每个训练进程保留最近 10 份。
+
+```bash
+msmonitor collect start
+```
+
+**自定义采集**。以下示例只指定 `Kernel`，msMonitor 会自动补充 `Marker`。每份原始 JSONL 最多 5,000 行，每个训练进程保留最近 5 份。
+
+```bash
 msmonitor collect start --mspti-activity-kind Kernel \
     --json-rotate-log-lines 5000 --json-rotate-log-files 5
 ```
@@ -227,7 +236,7 @@ msmonitor collect start --mspti-activity-kind Kernel \
 
 | 参数名 | 可选/必选 | 说明 |
 | --- | --- | --- |
-| `--mspti-activity-kind` | 可选 | 采集数据类型，多个值以逗号分隔，区分大小写。默认采集 `Marker,Communication,Kernel`；`Marker` 用于识别训练 Step，始终下发，未指定时自动补充。<br>可选值：Marker、Kernel、Communication、API、AclAPI、NodeAPI、RuntimeAPI。 |
+| `--mspti-activity-kind` | 可选 | 默认采集 `Marker`、`Communication` 和 `Kernel`。`Marker` 用于识别训练 Step，始终采集。自定义采集类型时，若未指定 `Marker`，系统会自动补充。多个类型用英文逗号分隔，区分大小写。 |
 | `--json-rotate-log-lines` | 可选 | 每份 JSONL 的最大行数，默认 100,000，取值范围为 100～500,000。 |
 | `--json-rotate-log-files` | 可选 | 每个训练进程默认保留最近 10 份 JSONL（含正在写入的文件），超出后自动删除最早的文件。可设为大于等于 2 的整数，设为 `-1` 则保留全部文件。 |
 

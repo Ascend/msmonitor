@@ -1,4 +1,4 @@
-"""Standalone, deterministic L1 synthetic data in VictoriaMetrics JSON Lines."""
+"""Standalone, deterministic Grafana synthetic data in VictoriaMetrics JSON Lines."""
 
 import argparse
 import json
@@ -6,7 +6,11 @@ import random
 import re
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from urllib.request import urlopen
+
+from workload import LEVELS, groups, step_metrics
 
 METRICS = (
     "step_index",
@@ -21,7 +25,7 @@ IMPORT = "http://127.0.0.1:8480/insert/10/prometheus/api/v1/import"
 
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--level", choices=["l1"], default="l1")
+    p.add_argument("--level", choices=(*LEVELS, "all"), default="l1")
     p.add_argument("--job", default="synthetic")
     p.add_argument("--ranks", type=int, default=16)
     p.add_argument("--steps", type=int, default=100)
@@ -51,10 +55,13 @@ def options(argv=None):
 
 def manifest(a):
     nodes = (a.ranks + a.per_node - 1) // a.per_node
-    step_series = len(METRICS) * a.ranks
+    extra = sum(1 for _ in step_metrics(a.level, 0, a.per_node, [1], [a.period_ms]))
+    step_series = (len(METRICS) + extra) * a.ranks
+    topology = len(groups(0, a.per_node)) * a.ranks if a.steps and extra else 0
     beat_series = nodes + a.ranks
     return dict(
         job=a.job,
+        level=a.level,
         ranks=a.ranks,
         per_node=a.per_node,
         nodes=nodes,
@@ -66,8 +73,8 @@ def manifest(a):
         jitter=a.jitter,
         beats=a.beats,
         beat_ms=a.beat_ms,
-        series=step_series * bool(a.steps) + beat_series * bool(a.beats),
-        samples=step_series * a.steps + beat_series * a.beats,
+        series=step_series * bool(a.steps) + topology + beat_series * bool(a.beats),
+        samples=step_series * a.steps + topology + beat_series * a.beats,
     )
 
 
@@ -75,13 +82,15 @@ def node_ip(node):
     return f"10.{node // 62500}.{node // 250 % 250}.{node % 250 + 1}"
 
 
-def rows(a):
+def rows(a, ranks=None):
     def series(name, labels, ts, values):
         metric = dict(labels, __name__="msmonitor_" + name, job_name=a.job)
         return dict(metric=metric, timestamps=ts, values=values)
 
     origin = a.end - a.steps * a.period_ms
-    for rank in range(a.ranks):
+    if ranks is None:
+        ranks = range(a.ranks)
+    for rank in ranks:
         rng = random.Random(f"{a.seed}/{rank}")
         labels = {"rank": str(rank)}
         # Each Rank starts at the same barrier and waits after finishing.
@@ -101,6 +110,11 @@ def rows(a):
             )
             for name, vs in zip(METRICS, values):
                 yield series(name, labels, ends, vs)
+            if a.level != "l1" and first == 0:
+                for name, group in groups(rank, a.per_node).items():
+                    yield series("comm_group_member", dict(labels, group_name=name, comm_group=group), ends[:1], [1])
+            for name, dimensions, vs in step_metrics(a.level, rank, a.per_node, ids, durations):
+                yield series(name, {**labels, **dimensions}, ends, vs)
         node, local = divmod(rank, a.per_node)
         ip = node_ip(node)
         for first in range(0, a.beats, 500):
@@ -111,7 +125,18 @@ def rows(a):
             yield series("rank_heartbeat", dict(labels, node_ip=ip), ts, vs)
 
 
-def emit(a, output):
+def batches(ranks, process):
+    """Run bounded, disjoint batches in the disposable Center, outside the timers."""
+    size = 256
+    if ranks <= size:
+        yield process(range(ranks))
+        return
+    chunks = [range(start, min(start + size, ranks)) for start in range(0, ranks, size)]
+    with ProcessPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+        yield from pool.map(process, chunks)
+
+
+def write_rows(a, output, ranks):
     def flush():
         if a.import_local:
             with urlopen(IMPORT, bytes(buf), timeout=90) as response:
@@ -123,13 +148,26 @@ def emit(a, output):
 
     buf = bytearray()
     count = 0
-    for row in rows(a):
+    for row in rows(a, ranks):
         count += len(row["values"])
         buf.extend((json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n").encode())
         if len(buf) >= 4000000:
             flush()
     if buf:
         flush()
+    return count
+
+
+def emit(a, output):
+    if a.import_local and a.steps:
+        count = 0
+        expected = manifest(a)["samples"]
+        for i, written in enumerate(batches(a.ranks, partial(write_rows, a, None)), 1):
+            count += written
+            if i % 4 == 0:
+                print(f"{a.job} imported {count:,}/{expected:,} samples", file=sys.stderr, flush=True)
+    else:
+        count = write_rows(a, output, range(a.ranks))
     if count != manifest(a)["samples"]:
         raise ValueError("sample count mismatch")
 

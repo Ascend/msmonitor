@@ -22,16 +22,17 @@
 namespace msmonitor::process_runner
 {
 
-// msmonitor start 透传的参数：由 CLI 的 Python 侧原样交给数据处理组件。
+// Parameters passed through from msmonitor start: handed over as-is by the CLI Python side to the data
+// processing component.
 struct RunnerConfig
 {
-    // 扫描 inputDir 发现 rank 的间隔
+    // Interval for scanning inputDir to discover ranks
     static constexpr std::chrono::milliseconds ScanInterval{2000};
 
     std::filesystem::path inputDir;
     std::filesystem::path traceDir;
     std::string jobId;
-    // trace 产物切分：每个 trace 文件包含的 step 数、保留的 trace 文件数。
+    // Trace output splitting: number of steps per trace file, number of trace files retained.
     int traceStepsPerFile{10};
     int traceKeepFiles{100};
     // Prepare rank-local writers with the PID from the input JSONL filename.
@@ -53,13 +54,13 @@ struct RunnerConfig
     bool ReportsMetrics() const { return enableMetric && !writeMetric; }
 };
 
-// 非阻塞：起 supervisor 线程后立即返回；重复调用返回 false。
+// Non-blocking: starts the supervisor thread and returns immediately; repeated calls return false.
 bool Start(const RunnerConfig &config);
 bool PollGroupRequest();
 void RequestOutputFlush();
 std::string PollOutputFlush();
 
-// 置停止位，等待 supervisor 与各 rank 线程退出；可重复调用。
+// Set the stop flag and wait for the supervisor and each rank thread to exit; may be called repeatedly.
 void Stop();
 
 }  // namespace msmonitor::process_runner

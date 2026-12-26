@@ -10,16 +10,17 @@
 
 """Paged, step-exact comparisons of operator totals for the ranks of one domain."""
 
-import json
 import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from heapq import nsmallest
 from math import inf
+from urllib.parse import quote_plus
 
-from l2 import STEP, ResultCache, cache_ttl, numeric_ranks, rank_match, selection_plan
-from l2_ranks import RANK_BATCH, ordered_page
-from operator_trends import (
+from .execution import ResultCache, cache_ttl
+from .l2 import STEP, numeric_ranks, rank_match, selection_plan
+from .l2_ranks import RANK_BATCH, ordered_page, step_windows
+from .operator_trends import (
     OP_STEP,
     OP_TOTAL,
     OPERATOR_KINDS,
@@ -28,7 +29,7 @@ from operator_trends import (
     rank_id,
     trend_filters,
 )
-from prometheus import selector
+from .prometheus import selector
 
 
 def rank_intervals(text):
@@ -45,6 +46,10 @@ def rank_intervals(text):
         if last < first:
             raise ValueError("Rank 区间结束值必须大于等于起始值")
         intervals.append((first, last))
+    return merge_intervals(intervals)
+
+
+def merge_intervals(intervals):
     merged = []
     for first, last in sorted(intervals):
         if merged and first <= merged[-1][1] + 1:
@@ -61,8 +66,7 @@ def in_range(rank, intervals):
     return pos > 0 and rank <= intervals[pos - 1][1]
 
 
-def selected_operators(raw):
-    by_kind = json.loads(raw)
+def selected_operators(by_kind):
     if not isinstance(by_kind, dict) or set(by_kind) - set(OPERATOR_KINDS):
         raise ValueError("算子类别无效")
     pairs = []
@@ -116,7 +120,8 @@ def page_result(ranks, values, operators, step, sort, desc, page, size):
 
 
 class OperatorRanks:
-    def __init__(self, prom, step_query):
+    def __init__(self, prom, step_query, workers):
+        self.workers = workers
         self.prom = prom
         self.step_query = step_query
         self.metadata = ResultCache(8)
@@ -131,7 +136,7 @@ class OperatorRanks:
             series = selector([STEP], filters)
             stamps = defaultdict(set)
             latest = None
-            for left, right in self.step_query.step_windows(series, start, end, step):
+            for left, right in step_windows(self.prom, series, start, end, step):
                 for _, label, ts, value in self.prom.rows([STEP], filters, left, right):
                     if value == step and (rank := rank_id(label)) is not None:
                         stamps[rank].add(ts)
@@ -187,8 +192,7 @@ class OperatorRanks:
             members = self.member_changes(scope, start, end, view, history) if view.field else None
             operators = {}
             for kind in OPERATOR_KINDS:
-                samples = self.step_samples(scope, start, end, step, members, ranges, kind, ())
-                operators[kind] = sorted({name for _, name, _ in samples})
+                operators[kind] = self.step_types(scope, start, end, step, members, ranges, kind)
             return {"operators": operators}
 
         return self.metadata.get(key, cache_ttl(end), load)
@@ -237,8 +241,7 @@ class OperatorRanks:
                 values[rank][kind, name] += ms
         return sorted(expected), values
 
-    def step_samples(self, scope, start, end, step, members, ranges, kind, names):
-        filters = trend_filters(scope, kind, names)
+    def candidates(self, filters, start, end, members, ranges):
         # Label enumeration is an index lookup. Only an exact in-window operator
         # step/sample pair admits an indexed-only rank to the returned population.
         if members is None:
@@ -246,22 +249,61 @@ class OperatorRanks:
             indexed = numeric_ranks(labels)
         else:
             indexed = members.keys()
-        candidates = sorted(rank for rank in indexed if in_range(rank, ranges))
-        for offset in range(0, len(candidates), RANK_BATCH):
-            batch = candidates[offset : offset + RANK_BATCH]
-            matchers = {**filters, **rank_match(batch)}
-            metric = selector([OP_STEP], matchers)
-            latest = {}
-            for left, right in self.step_query.step_windows(metric, start, end, step):
-                raw = list(self.prom.rows([OP_STEP, OP_TOTAL], matchers, left, right))
-                for number, label, ts, ms in aligned_operator_durations(raw):
-                    if number != step or not label.get("operator_type"):
-                        continue
-                    rank = rank_id(label)
-                    changes = members[rank] if members is not None else None
-                    if changes is not None and not bisect_right(changes, ts) % 2:
-                        continue
-                    key = rank, label["operator_type"], frozenset(label.items())
-                    newer(latest, key, ts, ms)
-            for (rank, name, _), (_, ms) in latest.items():
-                yield rank, name, ms
+        return sorted(rank for rank in indexed if in_range(rank, ranges))
+
+    def step_types(self, scope, start, end, step, members, ranges, kind):
+        filters = trend_filters(scope, kind, ())
+        candidates = self.candidates(filters, start, end, members, ranges)
+        # Common operators occur on many ranks. Once a type has an aligned, in-domain
+        # sample at this step, no other stream of that type needs to be downloaded.
+        found = set()
+        offset = 0
+        while offset < len(candidates):
+            size = 16 if not offset and len(candidates) > RANK_BATCH else RANK_BATCH
+            batch = candidates[offset : offset + size]
+            previous = len(found)
+            for _, name, _ in batch_samples(self.prom, filters, start, end, step, members, batch):
+                found.add(name)
+            offset += len(batch)
+            if offset < len(candidates) and len(found) != previous:
+                pattern = "|".join(map(re.escape, sorted(found)))
+                # Label values are requested with GET. Keep the last safe exclusion
+                # and finish scanning if a very large type list would overflow it.
+                if len(quote_plus(pattern)) > 4096:
+                    continue
+                filters["operator_type!~"] = pattern
+                # The index may cover a wider interval. Only use it to prove absence.
+                if not self.prom.labels(OP_STEP, "operator_type", filters, start, end):
+                    break
+        return sorted(found)
+
+    def step_samples(self, scope, start, end, step, members, ranges, kind, names):
+        filters = trend_filters(scope, kind, names)
+        candidates = self.candidates(filters, start, end, members, ranges)
+
+        def batches():
+            for offset in range(0, len(candidates), RANK_BATCH):
+                batch = candidates[offset : offset + RANK_BATCH]
+                changes = {rank: members[rank] for rank in batch} if members is not None else None
+                yield filters, start, end, step, changes, batch
+
+        for samples in self.workers.map(batch_samples, batches(), parallel=len(candidates) > RANK_BATCH):
+            yield from samples
+
+
+def batch_samples(prom, filters, start, end, step, members, batch):
+    matchers = {**filters, **rank_match(batch)}
+    metric = selector([OP_STEP], matchers)
+    latest = {}
+    for left, right in step_windows(prom, metric, start, end, step):
+        raw = list(prom.rows([OP_STEP, OP_TOTAL], matchers, left, right))
+        for number, label, ts, ms, identity in aligned_operator_durations(raw):
+            if number != step or not label.get("operator_type"):
+                continue
+            rank = rank_id(label)
+            changes = members[rank] if members is not None else None
+            if changes is not None and not bisect_right(changes, ts) % 2:
+                continue
+            key = rank, label["operator_type"], identity
+            newer(latest, key, ts, ms)
+    return [(rank, name, ms) for (rank, name, _), (_, ms) in latest.items()]

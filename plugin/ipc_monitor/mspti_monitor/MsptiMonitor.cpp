@@ -134,6 +134,7 @@ void MsptiMonitor::Uninit()
         return;
     }
     start_.store(false);
+    NotifyStateChange();
     Thread::Stop();
     if (const auto processor = GetDataProcessor())
     {
@@ -226,6 +227,22 @@ void MsptiMonitor::SetFlushInterval(uint32_t interval)
 void MsptiMonitor::SetDuration(float duration) { duration_.store(duration); }
 
 bool MsptiMonitor::IsStarted() { return start_.load(); }
+
+void MsptiMonitor::NotifyStateChange()
+{
+    if (!stateChangeCallback_)
+    {
+        return;
+    }
+    try
+    {
+        stateChangeCallback_();
+    }
+    catch (const std::exception &e)
+    {
+        LOG(WARNING) << "MsptiMonitor state change callback failed: " << e.what();
+    }
+}
 
 std::set<msptiActivityKind> MsptiMonitor::GetEnabledActivities()
 {
@@ -374,6 +391,7 @@ void MsptiMonitor::Run()
     if (isDurationExpired)
     {
         start_.store(false);
+        NotifyStateChange();
         if (const auto processor = GetDataProcessor())
         {
             processor->Stop();

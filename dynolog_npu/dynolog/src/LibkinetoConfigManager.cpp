@@ -28,6 +28,7 @@
 #include <fmt/ranges.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <exception>
@@ -285,6 +286,25 @@ void LibkinetoConfigManager::refreshBaseConfig()
 
 void LibkinetoConfigManager::runGc(std::chrono::system_clock::time_point t)
 {
+    auto gcStatuses = [&t](NpuStatusMap& statuses)
+    {
+        for (auto it = statuses.begin(); it != statuses.end();)
+        {
+            if ((t - it->second.lastUpdate) > kKeepAliveTimeSecs)
+            {
+                LOG(INFO) << fmt::format("Expired NPU status for process ({}) on device {}", it->first.first,
+                                         it->first.second);
+                it = statuses.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    };
+    gcStatuses(npuTraceStatuses_);
+    gcStatuses(npuMonitorStatuses_);
+
     for (auto it = rejected_.begin(); it != rejected_.end();)
     {
         if ((t - it->second) > kKeepAliveTimeSecs)
@@ -387,6 +407,20 @@ int32_t LibkinetoConfigManager::registerLibkinetoContext(const std::string& jobI
         ctx_it->second = now;
         rejected_.erase(rejectedKey);
     }
+    // Registration renews this process's status lease.
+    auto refreshStatusesForPid = [pid, now](NpuStatusMap& statuses)
+    {
+        std::for_each(statuses.begin(), statuses.end(),
+                      [pid, now](auto& entry)
+                      {
+                          if (entry.first.first == pid)
+                          {
+                              entry.second.lastUpdate = now;
+                          }
+                      });
+    };
+    refreshStatusesForPid(npuTraceStatuses_);
+    refreshStatusesForPid(npuMonitorStatuses_);
     int32_t instances = 0;
     for (const auto& entry : tracked_)
     {
@@ -434,6 +468,20 @@ OnDemandBatch LibkinetoConfigManager::obtainOnDemandBatch(const std::string& job
             entry.second = now;
         }
     }
+    // Polling renews status leases so dead workers expire.
+    auto refreshStatuses = [&pids_set, &now](NpuStatusMap& statuses)
+    {
+        std::for_each(statuses.begin(), statuses.end(),
+                      [&pids_set, &now](auto& entry)
+                      {
+                          if (pids_set.count(entry.first.first) != 0)
+                          {
+                              entry.second.lastUpdate = now;
+                          }
+                      });
+    };
+    refreshStatuses(npuTraceStatuses_);
+    refreshStatuses(npuMonitorStatuses_);
 
     auto _emplace_result = jobs_[jobId].emplace(pids_set, LibkinetoProcess{});
     const auto& it = _emplace_result.first;
@@ -669,28 +717,252 @@ int LibkinetoConfigManager::processCount(const std::string& jobId) const
 
 void LibkinetoConfigManager::updateNpuStatus(const NpuStatus& status, const std::string& msgType)
 {
-    // jobId, pid为预留参数，目前无用
-    std::lock_guard<std::mutex> guard(mutex_);
+    NpuStatusMap* statuses = nullptr;
     if (msgType == kLibkinetoTraceStatus)
     {
-        npuTraceStatus_ = status;
+        statuses = &npuTraceStatuses_;
     }
     else if (msgType == kLibkinetoMonitorStatus)
     {
-        npuMonitorStatus_ = status;
+        statuses = &npuMonitorStatuses_;
     }
+    else
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(mutex_);
+    NpuStatus resolved = status;
+    if (resolved.pid < 0)
+    {
+        resolved.pid = 0;
+    }
+    if (resolved.device < 0 && resolved.pid > 0)
+    {
+        // Derive device from ctxt for legacy plugins.
+        auto it = std::find_if(tracked_.begin(), tracked_.end(),
+                               [pid = resolved.pid](const auto& entry) { return std::get<2>(entry.first) == pid; });
+        if (it != tracked_.end())
+        {
+            resolved.device = std::get<1>(it->first);
+        }
+    }
+    const std::pair<int32_t, int32_t> key{resolved.pid, resolved.device};
+    // Drop stale device entries for this pid.
+    for (auto it = statuses->begin(); it != statuses->end();)
+    {
+        if (it->first.first == resolved.pid && it->first.second != resolved.device)
+        {
+            it = statuses->erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    (*statuses)[key] = NpuStatusEntry{resolved, std::chrono::system_clock::now()};
 }
 
 NpuStatus LibkinetoConfigManager::getNpuTraceStatus() const
 {
     std::lock_guard<std::mutex> guard(mutex_);
-    return npuTraceStatus_;
+    const auto now = std::chrono::system_clock::now();
+    auto statusPriority = [](int32_t status)
+    {
+        switch (status)
+        {
+            case PROFILER_STATUS::RUNNING:
+                return 4;
+            case PROFILER_STATUS::READY:
+                return 3;
+            case PROFILER_STATUS::IDLE:
+                return 2;
+            case PROFILER_STATUS::UNINITIALIZED:
+                return 1;
+            default:
+                return 0;
+        }
+    };
+    auto aggregate = [&now, &statusPriority](const NpuStatusMap& statuses) -> NpuStatus
+    {
+        NpuStatus best{};
+        bool found = false;
+        int bestPriority = -1;
+        std::chrono::system_clock::time_point bestTime{};
+        for (const auto& entry : statuses)
+        {
+            if ((now - entry.second.lastUpdate) > kKeepAliveTimeSecs)
+            {
+                continue;
+            }
+            const int priority = statusPriority(entry.second.status.status);
+            if (!found || priority > bestPriority || (priority == bestPriority && entry.second.lastUpdate > bestTime))
+            {
+                best = entry.second.status;
+                bestPriority = priority;
+                bestTime = entry.second.lastUpdate;
+                found = true;
+            }
+        }
+        return best;
+    };
+    return aggregate(npuTraceStatuses_);
 }
 
 NpuStatus LibkinetoConfigManager::getNpuMonitorStatus() const
 {
     std::lock_guard<std::mutex> guard(mutex_);
-    return npuMonitorStatus_;
+    const auto now = std::chrono::system_clock::now();
+    NpuStatus best{};
+    bool found = false;
+    int bestPriority = -1;
+    std::chrono::system_clock::time_point bestTime{};
+    for (const auto& entry : npuMonitorStatuses_)
+    {
+        if ((now - entry.second.lastUpdate) > kKeepAliveTimeSecs)
+        {
+            continue;
+        }
+        const int priority = entry.second.status.status == PROFILER_STATUS::RUNNING         ? 3
+                             : entry.second.status.status == PROFILER_STATUS::IDLE          ? 2
+                             : entry.second.status.status == PROFILER_STATUS::UNINITIALIZED ? 1
+                                                                                            : 0;
+        if (!found || priority > bestPriority || (priority == bestPriority && entry.second.lastUpdate > bestTime))
+        {
+            best = entry.second.status;
+            bestPriority = priority;
+            bestTime = entry.second.lastUpdate;
+            found = true;
+        }
+    }
+    return best;
+}
+
+std::string LibkinetoConfigManager::getNpuCommandStatus(bool monitorStart, const std::string& jobId,
+                                                        const std::set<int32_t>& pids) const
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto now = std::chrono::system_clock::now();
+    std::vector<const NpuStatusEntry*> traceEntries;
+    std::vector<const NpuStatusEntry*> monitorEntries;
+    auto collectAlive = [&now](const NpuStatusMap& statuses, std::vector<const NpuStatusEntry*>& out)
+    {
+        for (const auto& entry : statuses)
+        {
+            if ((now - entry.second.lastUpdate) <= kKeepAliveTimeSecs)
+            {
+                out.push_back(&entry.second);
+            }
+        }
+    };
+    collectAlive(npuTraceStatuses_, traceEntries);
+    collectAlive(npuMonitorStatuses_, monitorEntries);
+
+    const bool traceAll = pids.empty() || (pids.size() == 1 && *pids.begin() == 0);
+    std::set<int32_t> targetPids = pids;
+    if (!traceAll)
+    {
+        // setOnDemandConfig matches any pid in a process's ancestor set.
+        if (auto jobIt = jobs_.find(jobId); jobIt != jobs_.end())
+        {
+            for (const auto& procEntry : jobIt->second)
+            {
+                const bool matched = std::any_of(procEntry.first.begin(), procEntry.first.end(),
+                                                 [&pids](int32_t ancestor) { return pids.count(ancestor) != 0; });
+                if (matched)
+                {
+                    targetPids.insert(procEntry.second.pid);
+                    targetPids.insert(procEntry.first.begin(), procEntry.first.end());
+                }
+            }
+        }
+    }
+    auto matchesTargetPid = [&targetPids, traceAll](int32_t pid)
+    { return traceAll || pid == 0 || targetPids.count(pid) != 0; };
+
+    if (monitorStart)
+    {
+        bool ineffective = false;
+        bool hasTrace = false;
+        bool usableTrace = false;
+        // Running trace on a target blocks monitor start.
+        for (const auto* entry : traceEntries)
+        {
+            if (!matchesTargetPid(entry->status.pid))
+            {
+                continue;
+            }
+            hasTrace = true;
+            if (entry->status.status == PROFILER_STATUS::RUNNING)
+            {
+                ineffective = true;
+            }
+            if (entry->status.status == PROFILER_STATUS::IDLE || entry->status.status == PROFILER_STATUS::READY)
+            {
+                usableTrace = true;
+            }
+        }
+        // Explicitly uninitialized targets are not controllable yet.
+        for (const auto* entry : monitorEntries)
+        {
+            if (matchesTargetPid(entry->status.pid) && entry->status.status == PROFILER_STATUS::UNINITIALIZED)
+            {
+                ineffective = true;
+            }
+        }
+        if (ineffective)
+        {
+            return kCommandStatusIneffective;
+        }
+        if (!hasTrace || usableTrace)
+        {
+            return kCommandStatusEffective;
+        }
+        return kCommandStatusUnknown;
+    }
+
+    bool ineffective = false;
+    bool hasMonitor = false;
+    bool idleMonitor = false;
+    // Running monitor on a target blocks trace start.
+    for (const auto* entry : monitorEntries)
+    {
+        if (!matchesTargetPid(entry->status.pid))
+        {
+            continue;
+        }
+        hasMonitor = true;
+        if (entry->status.status == PROFILER_STATUS::RUNNING)
+        {
+            ineffective = true;
+        }
+        if (entry->status.status == PROFILER_STATUS::IDLE)
+        {
+            idleMonitor = true;
+        }
+    }
+    for (const auto* entry : traceEntries)
+    {
+        if (matchesTargetPid(entry->status.pid) && entry->status.status == PROFILER_STATUS::UNINITIALIZED)
+        {
+            ineffective = true;
+        }
+    }
+    if (ineffective)
+    {
+        return kCommandStatusIneffective;
+    }
+    if (!hasMonitor || idleMonitor)
+    {
+        return kCommandStatusEffective;
+    }
+    return kCommandStatusUnknown;
+}
+
+void LibkinetoConfigManager::clearNpuStatuses()
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    npuTraceStatuses_.clear();
+    npuMonitorStatuses_.clear();
 }
 
 }  // namespace dynolog

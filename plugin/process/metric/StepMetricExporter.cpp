@@ -100,27 +100,26 @@ Json ActivityRatios(const StepMetricData &step)
     { return static_cast<double>(IntervalLength(intervals)) / duration; };
     for (const auto &[device, analysis] : step.analysis->devices)
     {
-        const bool kernel = !analysis.computing.empty();
+        const bool computing = !analysis.computing.empty();
         const bool communication = !analysis.communication.empty();
-        if (!kernel && !communication)
+        if (!computing && !communication)
         {
             continue;
         }
         Json ratios{{"device", device}};
-        if (kernel)
+        if (computing)
         {
-            ratios["kernel"] = ratio(analysis.computing);
+            ratios["computing"] = ratio(analysis.computing);
         }
         if (communication)
         {
             ratios["communication"] = ratio(analysis.communication);
         }
-        // A missing event kind can mean it was disabled. Never infer zero activity from it.
-        if (kernel && communication)
+        if (analysis.CanAnalyseOverlap())
         {
             ratios["overlap"] = ratio(analysis.overlap);
-            ratios["uncovered_communication"] = ratio(analysis.uncoveredCommunication);
-            ratios["observed_free"] = ratio(analysis.free);
+            ratios["communication_not_overlapped"] = ratio(analysis.uncoveredCommunication);
+            ratios["free"] = ratio(analysis.free);
         }
         result.push_back(std::move(ratios));
     }

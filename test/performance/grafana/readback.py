@@ -1,60 +1,86 @@
-"""Verify Step and heartbeat sample counts in an isolated Center."""
+"""Check per-series labels and sample counts in an isolated Center before timing."""
 
 import json
 import sys
 import time
 from collections import Counter
+from functools import partial
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from generate import METRICS, node_ip
+from generate import METRICS, batches, node_ip, rows
 
 
-def expected_counts(job):
+def key(metric):
+    return tuple(sorted(metric.items()))
+
+
+def expected_counts(job, ranks):
+    # One Step and one beat suffice to recover the complete label sets for this batch.
+    args = SimpleNamespace(**job, steps=int(bool(job["last"])), period_ms=job["period"])
+    args.beats = int(bool(job["beats"]))
     counts = {}
-    for rank in range(job["ranks"]):
-        if job["last"]:
-            for name in METRICS:
-                counts["msmonitor_" + name, str(rank), None] = job["last"]
-        if job["beats"]:
-            ip = node_ip(rank // job["per_node"])
-            counts["msmonitor_process_heartbeat", None, ip] = job["beats"]
-            counts["msmonitor_rank_heartbeat", str(rank), ip] = job["beats"]
+    for row in rows(args, ranks):
+        metric = row["metric"]
+        name = metric["__name__"]
+        n = job["beats"] if name.endswith("_heartbeat") else job["last"]
+        counts[key(metric)] = 1 if name == "msmonitor_comm_group_member" else n
     return counts
 
 
-def export_url(job):
+def export_url(job, ranks=None):
     start = job["start"]
     names = list(METRICS) if job["last"] else []
+    if job["last"] and job["level"] != "l1":
+        names.extend(["comm_group_member", "range_.*", "activity_coverage_ratio", "operator_.*"])
     if job["beats"]:
         start = min(start, job["end"] - (job["beats"] - 1) * job["beat_ms"])
         names.extend(["process_heartbeat", "rank_heartbeat"])
-    selector = '{job_name="' + job["job"] + '",__name__=~"msmonitor_(' + "|".join(names) + ')"}'
-    params = urlencode({"match[]": selector, "start": start, "end": job["end"] + 1})
+    batched = ranks is not None and len(ranks) < job["ranks"]
+    filters = [f'job_name="{job["job"]}"', '__name__=~"msmonitor_(' + "|".join(names) + ')"']
+    if batched:
+        filters.append('rank=~"' + "|".join(map(str, ranks)) + '"')
+    selectors = ["{" + ",".join(filters) + "}"]
+    if batched and job["beats"]:
+        nodes = [node_ip(r // job["per_node"]) for r in ranks if r % job["per_node"] == 0]
+        if nodes:
+            ips = "|".join(nodes).replace(".", "[.]")
+            selectors.append(f'msmonitor_process_heartbeat{{{filters[0]},node_ip=~"{ips}"}}')
+    params = urlencode({"match[]": selectors, "start": start, "end": job["end"] + 1}, doseq=True)
     return "http://127.0.0.1:8481/select/10/prometheus/api/v1/export?" + params
 
 
-def readback(job):
-    expected = expected_counts(job)
-    if len(expected) != job["series"] or sum(expected.values()) != job["samples"]:
-        raise ValueError(f"inconsistent manifest for {job['job']}")
-    url = export_url(job)
+def check_batch(job, ranks):
+    expected = expected_counts(job, ranks)
+    url = export_url(job, ranks)
     for attempt in range(15):
         counts = Counter()
         with urlopen(url, timeout=90) as response:
             for row in response:
                 data = json.loads(row)
-                metric = data["metric"]
-                key = metric["__name__"], metric.get("rank"), metric.get("node_ip")
-                counts[key] += len(data["values"])
+                counts[key(data["metric"])] += len(data["values"])
         if counts == expected:
-            return dict(job=job["job"], series=len(counts), samples=sum(counts.values()))
+            return len(counts), sum(counts.values())
         if attempt < 14:
             time.sleep(2)
     raise ValueError(
-        f"incomplete import for {job['job']}: {sum(counts.values())}/{job['samples']} samples, "
-        f"{len(counts)}/{job['series']} series"
+        f"incomplete import for {job['job']} ranks {ranks}: {sum(counts.values())}/{sum(expected.values())} samples, "
+        f"{len(counts)}/{len(expected)} series"
     )
+
+
+def readback(job):
+    series = samples = 0
+    # The full L3 label set for 10k ranks would otherwise occupy several GiB.
+    for i, (n, m) in enumerate(batches(job["ranks"], partial(check_batch, job)), 1):
+        series += n
+        samples += m
+        if i % 4 == 0:
+            print(f"{job['job']} verified {samples:,}/{job['samples']:,} samples", file=sys.stderr, flush=True)
+    if series != job["series"] or samples != job["samples"]:
+        raise ValueError(f"inconsistent manifest for {job['job']}")
+    return dict(job=job["job"], series=series, samples=samples)
 
 
 if __name__ == "__main__":

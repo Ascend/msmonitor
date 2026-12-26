@@ -1060,9 +1060,10 @@ IPC 客户端 (`IpcClient::SyncSendMessage`) 内置指数退避重试机制：
 
 ### 6.6.2 异常检测与上报
 
-- 监控线程状态通过 IPC 实时上报 `NpuStatus`，包含 `status`（0=停止, 1=运行中）。
-- `UpdateNpuStatus()` 在每次启停操作后主动上报状态变更。
-- dynolog daemon 通过状态感知可以及时发现采集异常
+- 监控线程状态通过 IPC 实时上报 `NpuStatus`，包含 `status`（0=停止, 1=运行中）、pid 与设备 id。
+- 插件在启停、`--duration` 到期（由 `Poll()` 的状态同步发现）、`Finalize` 时上报状态；轮询同时续期 daemon 侧状态租约，进程异常退出后状态随注册超时过期。
+- dynolog daemon 记录各存活 worker 状态，并按本次请求目标 pid 判断下发是否生效；`dyno status` 展示存活 worker 的聚合状态。
+- 由于 TorchNPU 动态 Profiler 共享内存（`DynamicProfileNpuShm<YYYYMMDDHH>`）仅按小时命名，不含 rank/pid，同主机多个训练实例共用同一共享内存且仅创建进程上报状态，无法按训练实例隔离配置与 Profiler 状态，因此明确不支持多个训练实例场景。
 
 ### 6.6.3 Buffer 利用率监控
 
@@ -1432,11 +1433,17 @@ Message {
 
 ```cpp
 struct NpuStatus {
-  int32_t status;        // 0=停止, 1=运行中
+  int32_t status;        // -1=未初始化, 0=停止, 1=运行中
   int32_t currentStep;   // 当前迭代步
   int32_t startStep;     // 起始迭代步
   int32_t stopStep;      // 停止迭代步
   int32_t pid;           // 进程 PID
   int32_t jobId;         // 任务 ID
+  // 追加字段（兼容旧版插件）
+  char traceId[40];      // 当前/排队配置的 trace id
+  int32_t queueDepth;    // 模型进程侧待处理配置数
+  int32_t rejected;      // 累计被拒绝配置数
+  int32_t extended;      // 是否携带扩展字段
+  int32_t device;        // NPU 设备 id（仅诊断展示，不用于训练实例隔离）
 };
 ```

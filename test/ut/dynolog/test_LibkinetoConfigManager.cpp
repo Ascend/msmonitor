@@ -380,6 +380,78 @@ class GcTestableManager : public LibkinetoConfigManager
 
 using Clock = std::chrono::system_clock;
 
+TEST(LibkinetoConfigManagerTest, StatusIsScopedByPid)
+{
+    GcTestableManager mgr;
+    NpuStatus monitorA;
+    monitorA.status = PROFILER_STATUS::RUNNING;
+    monitorA.pid = 31001;
+    monitorA.device = 0;
+    mgr.updateNpuStatus(monitorA, kLibkinetoMonitorStatus);
+
+    NpuStatus traceB;
+    traceB.status = PROFILER_STATUS::IDLE;
+    traceB.pid = 31002;
+    traceB.device = 1;
+    mgr.updateNpuStatus(traceB, kLibkinetoTraceStatus);
+
+    EXPECT_EQ("effective", mgr.getNpuCommandStatus(false, "0", {31002}));
+    EXPECT_EQ("ineffective", mgr.getNpuCommandStatus(false, "0", {31001}));
+    EXPECT_EQ("effective", mgr.getNpuCommandStatus(true, "0", {31002}));
+}
+
+TEST(LibkinetoConfigManagerTest, StatusExpiresAndPollRenewsLease)
+{
+    GcTestableManager mgr;
+    NpuStatus monitor;
+    monitor.status = PROFILER_STATUS::RUNNING;
+    monitor.pid = 32001;
+    monitor.device = 0;
+    mgr.updateNpuStatus(monitor, kLibkinetoMonitorStatus);
+
+    // Polling renews the lease.
+    mgr.obtainOnDemandBatch("0", {32001}, kActivities);
+    mgr.runGcAt(Clock::now() + std::chrono::seconds(30));
+    EXPECT_EQ("ineffective", mgr.getNpuCommandStatus(false, "0", {32001}));
+
+    // Without polling the status expires.
+    mgr.runGcAt(Clock::now() + std::chrono::seconds(120));
+    EXPECT_EQ(PROFILER_STATUS::UNINITIALIZED, mgr.getNpuMonitorStatus().status);
+    EXPECT_EQ("effective", mgr.getNpuCommandStatus(false, "0", {32001}));
+}
+
+TEST(LibkinetoConfigManagerTest, MissingStatusAfterDaemonRestartIsTreatedAsIdle)
+{
+    GcTestableManager mgr;
+    // Fresh daemon has no statuses; missing status is idle.
+    EXPECT_EQ("effective", mgr.getNpuCommandStatus(false, "0", {}));
+    EXPECT_EQ("effective", mgr.getNpuCommandStatus(true, "0", {}));
+}
+
+TEST(LibkinetoConfigManagerTest, ParentPidTargetResolvesToChildWorkerStatus)
+{
+    GcTestableManager mgr;
+    constexpr int32_t parentPid = 33001;
+    constexpr int32_t childPid = 33002;
+    // Worker reports ancestry [leaf, parent]; status is reported with leaf pid.
+    (void)mgr.obtainOnDemandBatch("0", {childPid, parentPid}, kActivities);
+
+    NpuStatus monitor;
+    monitor.status = PROFILER_STATUS::RUNNING;
+    monitor.pid = childPid;
+    monitor.device = 0;
+    mgr.updateNpuStatus(monitor, kLibkinetoMonitorStatus);
+    EXPECT_EQ("ineffective", mgr.getNpuCommandStatus(false, "0", {parentPid}));
+
+    mgr.clearNpuStatuses();
+    NpuStatus trace;
+    trace.status = PROFILER_STATUS::RUNNING;
+    trace.pid = childPid;
+    trace.device = 0;
+    mgr.updateNpuStatus(trace, kLibkinetoTraceStatus);
+    EXPECT_EQ("ineffective", mgr.getNpuCommandStatus(true, "0", {parentPid}));
+}
+
 TEST(LibkinetoConfigManagerTest, RepeatedRegistrationCountsOnce)
 {
     GcTestableManager mgr;
@@ -532,6 +604,7 @@ TEST(NpuStatusMessageTest, DecodesLegacyAndFullStatus)
     // Fields appended after the legacy prefix stay at their defaults.
     EXPECT_STREQ("", decoded.traceId);
     EXPECT_EQ(0, decoded.extended);
+    EXPECT_EQ(-1, decoded.device);
 
     NpuStatus full{};
     full.status = 2;
@@ -539,6 +612,7 @@ TEST(NpuStatusMessageTest, DecodesLegacyAndFullStatus)
     full.queueDepth = 4;
     full.rejected = 1;
     full.extended = 1;
+    full.device = 3;
 
     ASSERT_TRUE(decodeNpuStatus(&full, sizeof(full), decoded));
     EXPECT_EQ(2, decoded.status);
@@ -546,6 +620,7 @@ TEST(NpuStatusMessageTest, DecodesLegacyAndFullStatus)
     EXPECT_EQ(4, decoded.queueDepth);
     EXPECT_EQ(1, decoded.rejected);
     EXPECT_EQ(1, decoded.extended);
+    EXPECT_EQ(3, decoded.device);
 }
 
 TEST(NpuStatusMessageTest, RejectsInvalidPayload)

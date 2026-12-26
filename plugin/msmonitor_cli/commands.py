@@ -10,18 +10,20 @@
 
 """Command implementations for the msmonitor CLI.
 
-四个入口，职责按 dynolog daemon / npumonitor 划分：
+Four entry points, divided by responsibility between the dynolog daemon and npumonitor:
 
-* ``start``          拉起 collector（采集控制进程）与数据处理子进程，不下发采集配置
-* ``stop``           下发停止配置后关闭 collector
-* ``collect start``  下发采集配置，collector 不存在时自动拉起
-* ``collect stop``   下发停止配置，collector 保持常驻
+* ``start``           start the collector (collection control process) and data processing child
+                      process, without delivering a collection config
+* ``stop``            deliver the stop config and then shut down the collector
+* ``collect start``   deliver the collection config; start the collector automatically if absent
+* ``collect stop``    deliver the stop config while keeping the collector resident
 
-collector 与训练侧 PTA 监控进程的通信由 ``msmonitor_cli.collector`` 负责。
+Communication between the collector and the training-side PTA monitor process is handled by
+``msmonitor_cli.collector``.
 
-每条命令的结果统一由 ``render.print_result`` 输出为大 LOGO + 字段表格。
-``start --follow`` 在拉起后保持终端附着，实时输出两个子进程的日志，
-Ctrl+C 与 ``msmonitor stop`` 都会停止这两个进程。
+Every command's result is printed by ``render.print_result`` as a large LOGO plus a field
+table. ``start --follow`` keeps the terminal attached after startup and streams the logs of
+both child processes; Ctrl+C and ``msmonitor stop`` both stop the two processes.
 """
 
 from __future__ import annotations
@@ -68,17 +70,17 @@ EXIT_BACKEND = 3
 COLLECTOR_MODULE = "msmonitor_cli.collector"
 PROCESSOR_MODULE = "msmonitor_cli.processor"
 
-# 与 C++ Metadata{size_t size; char type[32];} 保持一致
+# Match C++ Metadata{size_t size; char type[32];}
 METADATA_FMT = "=Q32s"
 METADATA_SIZE = struct.calcsize(METADATA_FMT)
 MAX_IPC_MESSAGE_SIZE = 4096
 CTRL_TIMEOUT_S = 5.0
 COLLECT_STOP_TIMEOUT_S = 300
 STOP_POLL_INTERVAL_S = 0.2
-# --follow 模式下读日志与探活之间的轮询间隔
+# Poll interval between log reads and liveness checks in --follow mode
 FOLLOW_POLL_INTERVAL_S = 0.2
 
-# 同一份启动参数用于状态文件和子进程命令行。
+# The same startup parameters are used for the state file and child process command line.
 PROCESSOR_FIELDS = {
     "output_dir": {"required": True, "help": "root directory for job outputs"},
     "job_id": {"required": True},
@@ -96,7 +98,7 @@ PROCESSOR_FIELDS = {
 
 
 def _cli_values(args) -> Dict[str, Any]:
-    # stop 不带任何参数，其余参数用默认值兜底
+    # stop takes no arguments; other parameters fall back to defaults
     return {
         **{key: getattr(args, key, None) for key in PROCESSOR_FIELDS},
         "activity_kind": getattr(args, "mspti_activity_kind", None),
@@ -107,9 +109,9 @@ def _cli_values(args) -> Dict[str, Any]:
 
 def load_config(args) -> MonitorConfig:
     cfg = resolve(_cli_values(args))
-    # 单实例约束：状态目录固定，stop 无需任何参数即可定位
+    # Single-instance constraint: the state directory is fixed, so stop can locate it without arguments
     cfg.state_dir = os.path.expanduser(DEFAULT_STATE_DIR)
-    # 训练进程按各自的 cwd 解析该路径，必须固化成绝对路径
+    # Training processes resolve this path from their own cwd, so it must be absolute
     cfg.output_dir = os.path.abspath(os.path.expanduser(cfg.output_dir)) if cfg.output_dir else ""
     return cfg
 
@@ -133,23 +135,24 @@ def _read_pid(path: Path) -> Optional[int]:
 
 
 def _proc_state(pid: int) -> Optional[str]:
-    """``/proc/<pid>/stat`` 里的进程状态字符；无 procfs 或读不到时返回 None。"""
+    """Process state character from ``/proc/<pid>/stat``; return None when procfs is unavailable or unreadable."""
     try:
         stat = Path("/proc/{}/stat".format(pid)).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     try:
-        # 第二个字段是 comm，可能含空格和括号，状态取最后一个 ')' 之后
+        # The second field is comm, which may contain spaces and parentheses; the state follows the last ')'
         return stat.rsplit(")", 1)[1].split()[0]
     except IndexError:
         return None
 
 
 def _pid_alive(pid: int) -> bool:
-    """进程是否仍在运行；已退出但尚未被父进程回收的僵尸进程视为已退出。
+    """Whether the process is still running; an exited but unreaped zombie counts as exited.
 
-    ``os.kill(pid, 0)`` 对僵尸进程同样成功。``--follow`` 模式下 msmonitor 自己就是
-    两个子进程的父进程，不区分僵尸态会让停止逻辑一直等待已退出的子进程。
+    ``os.kill(pid, 0)`` also succeeds for zombie processes. In ``--follow`` mode msmonitor
+    itself is the parent of both child processes, so not distinguishing zombies would make
+    the stop logic keep waiting for already exited children.
     """
     if pid <= 0:
         return False
@@ -163,7 +166,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _reap(pid: Optional[int]) -> None:
-    """非阻塞回收已退出的子进程；不是本进程的子进程时静默忽略。"""
+    """Non-blocking reap of exited child processes; silently ignore processes that are not our children."""
     waitpid = getattr(os, "waitpid", None)
     wnohang = getattr(os, "WNOHANG", None)
     if pid is None or waitpid is None or wnohang is None:
@@ -175,19 +178,21 @@ def _reap(pid: Optional[int]) -> None:
 
 
 def _is_module_alive(pid: int, module: str) -> bool:
-    """存活且确实是目标子进程：cmdline 校验，避免 pid 被复用时误判。"""
+    """Alive and actually the target child process: verify cmdline to avoid misjudging a reused pid."""
     if not _pid_alive(pid):
         return False
     try:
         cmdline = Path("/proc/{}/cmdline".format(pid)).read_bytes()
     except OSError:
-        # 无 /proc 的环境退化为存活判断
+        # Environments without /proc degrade to the liveness check
         return True
     return module.encode() in cmdline
 
 
 def _running_pid(cfg: MonitorConfig) -> Optional[int]:
-    """返回存活 collector 的 pid；`.ready` 在 collector 退出时删除，因此不会被陈旧记录误导。"""
+    """Return the pid of a live collector; `.ready` is removed when the collector exits,
+    so stale records are not trusted.
+    """
     pid = _read_pid(_ready_path(cfg))
     if pid and _is_module_alive(pid, COLLECTOR_MODULE):
         return pid
@@ -203,7 +208,7 @@ def _processor_options(cfg: MonitorConfig) -> dict[str, Any]:
 
 
 def _write_started_config(cfg: MonitorConfig) -> None:
-    """把 ``start`` 时的进程级参数落盘，供 ``collect start`` 复用。"""
+    """Persist the process-level parameters of ``start`` for reuse by ``collect start``."""
     doc = _processor_options(cfg)
     state_file(cfg.state_dir, CONFIG_FILE).write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -221,7 +226,7 @@ def _remove_started_config(cfg: MonitorConfig) -> None:
 
 
 def _started_output_dir(cfg: MonitorConfig) -> str:
-    """已落盘的 output_dir，供不带该参数的命令展示；没有时返回 ``-``。"""
+    """Persisted output_dir for commands that omit it; return ``-`` when absent."""
     saved = _read_started_config(cfg) or {}
     return saved.get("output_dir") or "-"
 
@@ -231,24 +236,25 @@ def _purge_runtime_files(cfg: MonitorConfig) -> None:
 
 
 def _send_ctrl(path: Path, doc: Dict[str, Any], timeout: float = CTRL_TIMEOUT_S) -> Tuple[bool, str]:
-    """直连 collector 的 UNIX socket 下发控制消息，等待 ack。
+    """Send a control message directly to the collector's UNIX socket and wait for an ack.
 
-    帧格式与 PTA 侧一致：40 字节 Metadata + payload，type 固定为 ``ctrl``。
-    返回 ``(是否成功, ack 文本)``：成功时 ack 是 collector 应答原文
-    （``"ok"``、``"ok waiting"``、``"ok armed=N"`` 或 ``"ok pending=N"``）；失败时是失败原因，
-    用于区分 socket 不存在、连接被拒、超时等不同修复方向。
+    The frame format matches the PTA side: 40-byte Metadata + payload, with type fixed to ``ctrl``.
+    Returns ``(success, ack text)``: on success ack is the collector's reply text
+    (``"ok"``, ``"ok waiting"``, ``"ok armed=N"`` or ``"ok pending=N"``); on failure it is the failure
+    reason, used to distinguish missing socket, connection refused, timeout, and other repair directions.
     """
     payload = json.dumps(doc, ensure_ascii=False).encode("utf-8")
     if len(payload) > MAX_IPC_MESSAGE_SIZE:
         raise ConfigError("control message exceeds {} bytes".format(MAX_IPC_MESSAGE_SIZE))
     frame = struct.pack(METADATA_FMT, len(payload), b"ctrl") + payload
 
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)  # pylint: disable=no-member
     try:
-        # collector 回包走 C++ SetSocketAdress，其对抽象地址的 addrlen 是
-        # 4 + strlen(name)，比 POSIX 惯例多一个 '\0'。Python bind 默认按
-        # 3 + strlen(name) 注册名字，长度差 1 会导致内核按名字精确匹配失败，
-        # ack 永远到不了。这里显式补一个 '\0' 对齐 C++ 的 addrlen。
+        # The collector replies through C++ SetSocketAdress, whose addrlen for abstract
+        # addresses is 4 + strlen(name), one '\0' more than the POSIX convention. Python
+        # bind registers names with 3 + strlen(name) by default; the 1-byte difference makes
+        # exact name matching in the kernel fail and the ack never arrives. Add an explicit
+        # '\0' here to match the C++ addrlen.
         client.bind(b"\0msmonitorctl" + str(os.getpid()).encode() + b"\0")
         client.settimeout(timeout)
         client.sendto(frame, str(path))
@@ -270,11 +276,12 @@ def _send_ctrl(path: Path, doc: Dict[str, Any], timeout: float = CTRL_TIMEOUT_S)
 
 
 def build_reply(cfg: MonitorConfig) -> str:
-    """构造回给 PTA 监控进程的 KEY=VALUE 文本（MSPTI Monitor 采集）。
+    """Build the KEY=VALUE text returned to the PTA monitor process (MSPTI Monitor collection).
 
-    PTA 侧 ConfigContext 用 ``is_valid`` 判定配置有效、用 ``NPU_MONITOR_START``
-    判定 monitor 分支；C++ InputParser 要求布尔量是 true/false 字面量、
-    REPORT_INTERVAL_S 是 uint32、EXPORT_TYPE 固定为 Jsonl（本 CLI 只落盘 Jsonl）。
+    The PTA-side ConfigContext uses ``is_valid`` to determine config validity and
+    ``NPU_MONITOR_START`` to select the monitor branch; the C++ InputParser requires booleans
+    to be true/false literals, REPORT_INTERVAL_S to be uint32, and EXPORT_TYPE to be Jsonl
+    (this CLI only writes Jsonl).
     """
     return "\n".join(
         [
@@ -293,10 +300,10 @@ def build_reply(cfg: MonitorConfig) -> str:
 
 
 def build_stop_reply(cfg: MonitorConfig) -> str:
-    """构造停止采集的 KEY=VALUE 文本。
+    """Build the KEY=VALUE text for stopping collection.
 
-    与 start 的字段集保持一致：C++ InputParser 要求 7 个必需键齐全，
-    缺任何一个都会被整条丢弃，stop 就静默不生效。
+    The field set matches start: the C++ InputParser requires all 7 mandatory keys; if any is
+    missing, the entire config is discarded and stop silently has no effect.
     """
     return (
         build_reply(cfg)
@@ -306,8 +313,21 @@ def build_stop_reply(cfg: MonitorConfig) -> str:
 
 
 def _validate(cfg: MonitorConfig) -> None:
-    """全量校验，供测试与需要一次性校验两侧参数的场景使用。"""
+    """Full validation for tests and scenarios that need to validate both sides at once."""
     validate(cfg)
+
+
+def _validate_start_options(args, cfg: MonitorConfig) -> None:
+    """Reject trace-only options that would otherwise be silently ignored."""
+    if "trace" in cfg.monitor_target:
+        return
+    for attr, option in (
+        ("compress", "--compress"),
+        ("trace_steps_per_file", "--trace-steps-per-file"),
+        ("trace_keep_files", "--trace-keep-files"),
+    ):
+        if getattr(args, attr, None) is not None:
+            raise ConfigError("{} requires --monitor-target to include trace".format(option))
 
 
 def _user_name() -> str:
@@ -317,21 +337,24 @@ def _user_name() -> str:
     try:
         import pwd
 
-        return pwd.getpwuid(getuid()).pw_name
+        return pwd.getpwuid(getuid()).pw_name  # pylint: disable=not-callable
     except (ImportError, KeyError):
-        return str(getuid())
+        return str(getuid())  # pylint: disable=not-callable
 
 
 def _log_dir(cfg: MonitorConfig) -> Path:
-    """日志目录：默认采集产物目录下的 log 子目录，可用 ``MSMONITOR_LOG_PATH`` 覆盖。"""
+    """Log directory: defaults to the log subdirectory of the collection output directory,
+    overridable by ``MSMONITOR_LOG_PATH``.
+    """
     override = os.environ.get("MSMONITOR_LOG_PATH", "").strip()
     return Path(os.path.expanduser(override)) if override else cfg.job_dir / "log"
 
 
 def _log_path(cfg: MonitorConfig, name: str) -> Path:
-    """本次拉起子进程要写的日志：``msmonitor_<name>.<host>.<user>.log.<时间>``。
+    """Log file for a child process started this time: ``msmonitor_<name>.<host>.<user>.log.<time>``.
 
-    命名对齐训练侧 glog，每次 start 一个文件，避免多用户、多次运行混在同一个文件里。
+    Naming follows the training-side glog, one file per start, so multiple users and runs
+    do not mix in the same file.
     """
     stamp = time.strftime("%Y%m%d-%H%M%S")
     return _log_dir(cfg) / "msmonitor_{}.{}.{}.log.{}".format(name, _host_name(), _user_name(), stamp)
@@ -341,7 +364,7 @@ PRUNE_LOG_FILES = 5
 
 
 def _prune_logs(log_dir: Path, name: str) -> None:
-    """每次拉起都会新建日志，只保留最近 PRUNE_LOG_FILES 份，避免无限堆积。"""
+    """Each start creates a new log; keep only the latest PRUNE_LOG_FILES to avoid unbounded growth."""
     try:
         files = sorted(log_dir.glob("msmonitor_{}.*.log.*".format(name)))
     except OSError:
@@ -374,8 +397,9 @@ def _spawn_detached(argv: List[str], log_path: Path) -> subprocess.Popen:
 
 
 def _ensure_dir(path: str, *, writable: bool = False) -> None:
-    """建目录并复用仓内安全校验（拒绝软链目录）。"""
-    # 延迟导入：IPCMonitor 包访问对外 API 时才加载扩展 .so，避免纯参数解析场景强依赖
+    """Create a directory using the repository's safety checks (reject symlink directories)."""
+    # Lazy import: the IPCMonitor package loads the extension .so only when its public API is
+    # accessed, so pure argument parsing does not depend on it
     from IPCMonitor.file_manager import FileManager
 
     try:
@@ -393,10 +417,11 @@ def _ensure_input_dir(cfg: MonitorConfig) -> None:
 
 
 def _ensure_collector(cfg: MonitorConfig) -> Tuple[int, Optional[Path]]:
-    """确保 collector 存活，返回 ``(pid, 本次拉起用的日志路径)``。
+    """Ensure the collector is alive and return ``(pid, log path used by this start)``.
 
-    collector 已在运行时没有新日志，返回的路径为 None。日志路径必须由拉起方带回：
-    日志文件名里主机名排在时间戳前面，按文件名排序在共享目录下会选到别人的日志。
+    If the collector is already running there is no new log, and the returned path is None. The
+    log path must be returned by the starter: hostname precedes the timestamp in log file names,
+    so sorting by name in a shared directory could select someone else's log.
     """
     pid = _running_pid(cfg)
     if pid:
@@ -444,11 +469,12 @@ def _processor_argv(cfg: MonitorConfig) -> List[str]:
 
 
 def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) -> Tuple[Optional[int], Optional[Path]]:
-    """拉起数据处理子进程；启动失败只告警，不影响采集。
+    """Start the data processing child process; startup failure only warns and does not affect collection.
 
-    返回 ``(pid, 本次拉起用的日志路径)``：processor 已在运行或拉起失败时 pid 为 None
-    或无新日志。告警默认直接打到 stderr；传入 ``warnings`` 时改为追加到列表，由调用方
-    在结果表格之后统一输出，保证 LOGO 始终排在最前面。
+    Returns ``(pid, log path used by this start)``: pid is None when the processor is already
+    running or startup fails, and there is no new log. Warnings go directly to stderr by default;
+    when ``warnings`` is given they are appended so the caller can print them after the result
+    table, keeping the LOGO first.
     """
     pid = _running_processor_pid(cfg)
     if pid:
@@ -483,10 +509,11 @@ STOP_DRAIN_WARN_S = 30.0
 
 
 def _terminate(pid: int) -> None:
-    """SIGTERM 后等待进程把已落盘数据处理完并自行退出，不强杀。
+    """After SIGTERM, wait for the process to finish processing persisted data and exit on its own; do not force kill.
 
-    数据完整性优先于退出速度：排空可能慢（NFS 写、网络阻塞），等待无上限，
-    但先输出等待提示、超时后再告警一次，避免用户面对无输出的挂起无法判断。
+    Data integrity takes precedence over exit speed: draining may be slow (NFS writes, network
+    stalls) and the wait is unbounded, but print a waiting notice and warn once after a timeout
+    so users are not left staring at a silent hang.
     """
     try:
         os.kill(pid, signal.SIGTERM)
@@ -508,7 +535,7 @@ def _terminate(pid: int) -> None:
 
 
 def _stop_processor(cfg: MonitorConfig) -> Optional[int]:
-    """等待数据处理子进程处理完并退出，返回被回收的 pid。"""
+    """Wait for the data processing child process to finish and exit; return the reaped pid."""
     pid = _running_processor_pid(cfg)
     if pid:
         _terminate(pid)
@@ -520,11 +547,12 @@ def _stop_processor(cfg: MonitorConfig) -> Optional[int]:
 
 
 class _LogTail:
-    """增量读取一个子进程日志文件。
+    """Incrementally read a child process log file.
 
-    文件尚未创建时先等待，出现后从头读；只返回完整行，残缺的行留在缓冲区，
-    ``final=True`` 时把残留内容也吐出，保证进程退出后最后一行不丢。
-    日志被截断或被 rename 后重建时，重新打开新文件从头读。
+    Wait until the file exists, then read from the beginning; return only complete lines and
+    keep a partial line in the buffer. With ``final=True`` flush the remaining content too,
+    so the last line is not lost after the process exits. If the log is truncated or renamed
+    and recreated, reopen the new file and read from the start.
     """
 
     def __init__(self, name: str, path: Path) -> None:
@@ -534,12 +562,12 @@ class _LogTail:
         self._pending = b""
 
     def _replaced(self) -> bool:
-        """路径上的文件已不是句柄指向的那个（rename/rotate 后重建）。"""
+        """The file at the path is no longer the one the handle points to (recreated after rename/rotate)."""
         try:
             current = os.stat(self.path)
             opened = os.fstat(self._handle.fileno())
         except OSError:
-            # 路径不存在：文件被删但句柄仍可读，继续读完旧内容
+            # Path missing: the file was deleted but the handle is still readable; finish reading the old content
             return False
         return (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
 
@@ -550,11 +578,11 @@ class _LogTail:
                 self._handle = None
                 self._pending = b""
             if self._handle is None:
-                # 跟随期间保持打开：文件由子进程持续追加，不能用 with
+                # Keep open while following: the child process keeps appending, so do not use with
                 self._handle = open(self.path, "rb")  # noqa: SIM115  # pylint: disable=consider-using-with
             handle = self._handle
             if handle.tell() > os.fstat(handle.fileno()).st_size:
-                # 日志被截断，从头再读
+                # Log was truncated; read from the start again
                 handle.seek(0)
                 self._pending = b""
             self._pending += handle.read()
@@ -582,7 +610,9 @@ def _stream_logs(
     color: bool = False,
     poll_interval_s: float = FOLLOW_POLL_INTERVAL_S,
 ) -> None:
-    """把各来源新增的日志行写到终端；所有进程退出后读完剩余内容再返回。"""
+    """Write new log lines from each source to the terminal; after all processes exit,
+    read remaining content, then return.
+    """
     while True:
         for tail in tails:
             for line in tail.read_lines():
@@ -598,15 +628,15 @@ def _stream_logs(
 
 
 def _install_interrupt_handler() -> Optional[object]:
-    """让 SIGTERM 与 Ctrl+C 走同一条停止路径；返回原 handler 供恢复。"""
+    """Make SIGTERM and Ctrl+C take the same stop path; return the original handler for restoration."""
 
-    def _raise_interrupt(_signum, _frame):  # noqa: ARG001 - signal 签名固定
+    def _raise_interrupt(_signum, _frame):  # noqa: ARG001 - signal signature is fixed
         raise KeyboardInterrupt
 
     try:
         return signal.signal(signal.SIGTERM, _raise_interrupt)
     except ValueError:
-        # 非主线程无法注册信号处理
+        # Signal handlers cannot be registered from a non-main thread
         return None
 
 
@@ -620,7 +650,7 @@ def _restore_interrupt_handler(previous: Optional[object]) -> None:
 
 
 def _silence_stdout() -> None:
-    """管道被下游关闭后把 stdout 指向 /dev/null，避免解释器退出时再次报错。"""
+    """Point stdout to /dev/null after the downstream pipe closes, to avoid another error when the interpreter exits."""
     try:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     except (AttributeError, OSError, ValueError):
@@ -628,9 +658,10 @@ def _silence_stdout() -> None:
 
 
 def _stop_all(cfg: MonitorConfig) -> Tuple[Optional[int], Optional[int], bool]:
-    """停止 collector 后等 processor 处理完退出，并清理运行时状态。
+    """Stop the collector, wait for the processor to finish and exit, and clean up runtime state.
 
-    返回 ``(processor pid, collector pid, 停止配置是否送达)``；对应进程未运行时 pid 为 None。
+    Returns ``(processor pid, collector pid, whether the stop config was delivered)``; the pid is
+    None when the corresponding process is not running.
     """
     pid = _running_pid(cfg)
     delivered = True
@@ -652,9 +683,10 @@ def _stopped_rows(processor_pid: Optional[int], pid: Optional[int]) -> List[Tupl
 
 
 def _follow(cfg: MonitorConfig, collector_log: Path, processor_log: Optional[Path]) -> int:
-    """前台跟随 collector 与 processor 的日志；Ctrl+C 等价于 ``msmonitor stop``。
+    """Follow collector and processor logs in the foreground; Ctrl+C is equivalent to ``msmonitor stop``.
 
-    日志路径由拉起方直接传入，不按文件名挑选：共享目录下按名字排序会跟到别人的日志。
+    Log paths are passed in by the starter rather than selected by name: sorting by name in a
+    shared directory could follow someone else's log.
     """
     tails = [_LogTail("collector", collector_log)]
     if processor_log is not None and processor_log.is_file():
@@ -666,7 +698,7 @@ def _follow(cfg: MonitorConfig, collector_log: Path, processor_log: Optional[Pat
     out.flush()
 
     previous = _install_interrupt_handler()
-    # 本进程是这两个子进程的父进程：跟随期间顺手回收已退出的子进程，避免僵尸态
+    # This process is the parent of both child processes: reap exited children while following to avoid zombies
     child_pids = [pid for pid in (_running_pid(cfg), _running_processor_pid(cfg)) if pid]
 
     def _alive() -> bool:
@@ -677,7 +709,7 @@ def _follow(cfg: MonitorConfig, collector_log: Path, processor_log: Optional[Pat
     try:
         _stream_logs(tails, _alive, out, color)
     except KeyboardInterrupt:
-        # Ctrl+C 只收尾：停掉两个子进程后直接退出，不再打印表格
+        # Ctrl+C only cleans up: stop both child processes and exit directly without printing a table
         out.write("\nstopping msmonitor ...\n")
         out.flush()
         try:
@@ -692,7 +724,7 @@ def _follow(cfg: MonitorConfig, collector_log: Path, processor_log: Optional[Pat
         if pid and not delivered:
             print("warning: stop config not delivered; training processes may keep collecting", file=sys.stderr)
     except BrokenPipeError:
-        # 下游（如 `| head`）关闭了管道：只结束跟随，进程继续在后台运行
+        # Downstream (e.g. `| head`) closed the pipe: stop following only; the processes keep running in the background
         _silence_stdout()
         return EXIT_OK
     else:
@@ -706,9 +738,10 @@ def _follow(cfg: MonitorConfig, collector_log: Path, processor_log: Optional[Pat
 
 
 def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> List[Tuple[str, str]]:
-    """start 结果表格：进程级参数 + 两个子进程的 pid + 日志目录。
+    """Start result table: process-level parameters, both child pids and the log directory.
 
-    日志只给目录，不给具体文件：文件名带主机名、用户名和时间戳，太长会折行，也不便复制。
+    Only the directory is shown, not the file: the file name includes host, user and timestamp,
+    which is too long and wraps, and is not convenient to copy.
     """
     rows = [
         ("Job Id", cfg.job_id or "-"),
@@ -741,20 +774,23 @@ def _start_rows(cfg: MonitorConfig, pid: int, processor_pid: Optional[int]) -> L
 
 
 def cmd_start(args) -> int:
-    """拉起 collector（采集控制进程）与数据处理子进程，不下发采集配置。
+    """Start the collector (collection control process) and data processing child process,
+    without delivering a collection config.
 
-    对应 ``dynolog daemon``：进程起来后对训练侧的 ``req`` 回空配置，
-    PTA 侧解析为空 dict 直接跳过，不会开始采集；``msmonitor collect start``
-    下发配置后才真正采集。首次拉起 collector 时参数落盘到 ``.config.json``，
-    并原样透传给数据处理子进程。带 ``--follow`` 时拉起后转为前台跟随日志。
+    Corresponds to ``dynolog daemon``: once started it replies with an empty config to training-side
+    ``req`` messages, which the PTA side parses as an empty dict and skips, so collection does not
+    begin; collection starts only after ``msmonitor collect start`` delivers a config. The first
+    collector start persists parameters to ``.config.json`` and passes them unchanged to the data
+    processing child process. With ``--follow`` it switches to foreground log following after startup.
     """
     follow = bool(getattr(args, "follow", False))
     cfg = load_config(args)
     validate_output(cfg)
+    _validate_start_options(args, cfg)
 
     if _running_pid(cfg):
-        # start 只负责拉起一次：已有实例时只提示一行，不拉起或补齐任何进程；
-        # 重复 start 不会产生新日志，带 --follow 也不接管，直接返回
+        # start only starts processes once: when an instance already exists, print one line and do
+        # not start or fill in any process; repeated start creates no new log and --follow does not attach
         print("msmonitor is already running")
         return EXIT_OK
 
@@ -783,10 +819,10 @@ def cmd_start(args) -> int:
 
 
 def cmd_collect_start(args) -> int:
-    """下发采集配置，output_dir / job_id 复用 ``msmonitor start`` 的取值。"""
+    """Deliver the collection config; output_dir / job_id reuse the values from ``msmonitor start``."""
     cfg = load_config(args)
     if _running_pid(cfg) is None and _running_processor_pid(cfg) is None:
-        # 与 stop / collect stop 保持一致：服务没起来就只提示一行
+        # Consistent with stop / collect stop: print one line when the service is not running
         print("msmonitor is not running")
         return EXIT_OK
     saved = _read_started_config(cfg)
@@ -894,7 +930,9 @@ def _wait_for_stop(cfg, sock_path, timeout):
 
 
 def cmd_collect_stop(args) -> int:
-    """等待本节点训练进程停止采集，processor 处理并写完尾批。"""
+    """Wait for the node's training processes to stop collecting and for the processor to finish
+    and write the final batch.
+    """
     timeout = getattr(args, "timeout", COLLECT_STOP_TIMEOUT_S)
     if timeout <= 0:
         raise ConfigError("--timeout must be positive")
@@ -921,14 +959,14 @@ def cmd_collect_stop(args) -> int:
 
 
 def cmd_stop(args) -> int:
-    """关闭 collector。
+    """Shut down the collector.
 
-    先下发停止配置让已启动的 monitor 停下，再 SIGTERM 回收进程。各 rank 是否
-    来得及拿到停止配置取决于自己的轮询间隔；要确保各 rank 都拿到，先执行
-    ``msmonitor collect stop``。
+    Deliver the stop config so running monitors stop, then reclaim the process with SIGTERM.
+    Whether each rank receives the stop config depends on its own poll interval; to ensure all
+    ranks receive it, run ``msmonitor collect stop`` first.
     """
     cfg = load_config(args)
-    # stop 会清掉落盘配置，output_dir 要先读
+    # stop clears the persisted config, so read output_dir first
     output_dir = _started_output_dir(cfg)
     processor_pid, pid, delivered = _stop_all(cfg)
     if not pid and not processor_pid:

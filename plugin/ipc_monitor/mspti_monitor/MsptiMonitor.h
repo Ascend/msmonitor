@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <set>
 
@@ -42,6 +43,7 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
     void SetFlushInterval(uint32_t interval);
     void SetDuration(float duration);
     bool IsStarted();
+    void SetStateChangeCallback(std::function<void()> callback) { stateChangeCallback_ = std::move(callback); }
     std::set<msptiActivityKind> GetEnabledActivities();
     void Uninit();
     bool CheckAndSetSavePath(const std::string& path);
@@ -69,9 +71,11 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
 
    private:
     void Run() override;
+    void NotifyStateChange();
 
    private:
     std::atomic<bool> start_{false};
+    std::function<void()> stateChangeCallback_;
     msptiSubscriberHandle subscriber_{nullptr};
     std::mutex activityMtx_;
     std::set<msptiActivityKind> enabledActivities_;

@@ -11,32 +11,14 @@
 """Start the bundled dashboards for one configured center tenant."""
 
 import os
-import sys
 from pathlib import Path
 
-from center_config import READ_ENDPOINTS
+import query_runtime
 
 ASSETS = Path("/opt/msmonitor-visualization")
 GRAFANA_HOME = Path("/usr/share/grafana")
 GRAFANA_DATA = Path("/data/grafana")
-QUERY_ADDRESS = "127.0.0.1:19104"
-SUMMARY_PORT = "19103"
-HEALTH_URLS = {
-    "summary": f"http://127.0.0.1:{SUMMARY_PORT}/health",
-    "grafana": "http://127.0.0.1:3000/api/health",
-}
-
-
-def grafana_tenant(config):
-    tenants = config["tenants"]
-    account = os.environ.get("MSMONITOR_GRAFANA_TENANT")
-    if not account:
-        if len(tenants) != 1:
-            raise ValueError("Set MSMONITOR_GRAFANA_TENANT when center.json defines multiple tenants")
-        account = next(iter(tenants))
-    if account not in tenants:
-        raise ValueError("MSMONITOR_GRAFANA_TENANT must identify a tenant in center.json")
-    return account
+HEALTH_URL = "http://127.0.0.1:3000/api/health"
 
 
 def print_connections(write_url, shared, *, secure, tls):
@@ -53,23 +35,6 @@ def print_connections(write_url, shared, *, secure, tls):
         print(f"CA file: {os.getenv('MSMONITOR_CA_FILE') or ca_file}")
 
 
-def query_proxy(config, auth_address, account):
-    token = config["tenants"][account].get("read_token")
-    header = f'set-header Authorization "Bearer {token}"' if token else "del-header Authorization"
-    paths = " ".join(f"^/api/v1/{endpoint}$" for endpoint in READ_ENDPOINTS)
-    return f"""
-frontend grafana_query
-  bind {QUERY_ADDRESS}
-  http-request deny deny_status 404 unless {{ path_reg {paths} }}
-  http-request {header}
-  http-request set-path /select/{account}/prometheus%[path]
-  default_backend grafana_query_auth
-
-backend grafana_query_auth
-  server vmauth {auth_address}
-"""
-
-
 def start(processes, *, require_password=True):
     password_file = Path("/etc/msmonitor/grafana-admin-password")
     try:
@@ -81,16 +46,8 @@ def start(processes, *, require_password=True):
     if password is not None and len(password) < 12:
         raise ValueError("Grafana administrator password must contain at least 12 characters")
     GRAFANA_DATA.mkdir(exist_ok=True)
-    query_env = {
-        **os.environ,
-        "MSMONITOR_PROMETHEUS_URL": f"http://{QUERY_ADDRESS}",
-        "MSMONITOR_SUMMARY_PORT": SUMMARY_PORT,
-    }
-    processes.start(
-        [sys.executable, str(ASSETS / "backend/server.py")], query_env, readiness_url=HEALTH_URLS["summary"]
-    )
     grafana_env = {
-        **query_env,
+        **query_runtime.environment(),
         "GF_PATHS_DATA": str(GRAFANA_DATA),
         "GF_PATHS_PROVISIONING": str(ASSETS / "provisioning"),
         "GF_PATHS_PLUGINS": str(ASSETS / "plugins"),
@@ -107,5 +64,5 @@ def start(processes, *, require_password=True):
     processes.start(
         [str(GRAFANA_HOME / "bin/grafana"), "server", "--homepath", str(GRAFANA_HOME)],
         grafana_env,
-        readiness_url=HEALTH_URLS["grafana"],
+        readiness_url=HEALTH_URL,
     )

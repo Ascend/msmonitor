@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Step-based aggregations shared by the three dashboards."""
+"""Step-based aggregations shared by dashboards and analysis clients."""
 
 from collections import OrderedDict, defaultdict
 from functools import lru_cache
@@ -17,11 +17,12 @@ from re import escape
 from threading import Lock
 from time import monotonic, time
 
-from l2 import DURATION, STEP, L2Queries, ResultCache, numeric_ranks, rank_match, worker_count
-from l2_ranks import CoverageRanks
-from operator_ranks import OperatorRanks
-from operator_trends import OP_STEP, DomainOperatorTrends, newer, rank_id, step_id
-from prometheus import DAY, HOUR, PREFIX, Prometheus, selector
+from .execution import RankWorkers, ResultCache
+from .l2 import DURATION, STEP, L2Queries, numeric_ranks, rank_match
+from .l2_ranks import CoverageRanks, step_windows
+from .operator_ranks import OperatorRanks
+from .operator_trends import OP_STEP, DomainOperatorTrends, newer, rank_id, step_id
+from .prometheus import DAY, HOUR, PREFIX, selector
 
 STEP_END = PREFIX + "step_end_timestamp_seconds"
 NODE_HEARTBEAT = PREFIX + "process_heartbeat"
@@ -186,12 +187,6 @@ def rank_partition(prom, labels, start, end, received_metric):
     return dict(buckets), received
 
 
-def remote_rank_partition(url, args):
-    prom = Prometheus()
-    prom.url = url
-    return rank_partition(prom, *args)
-
-
 def merge_ranks(buckets, part):
     for step, source in part.items():
         if step not in buckets:
@@ -230,10 +225,11 @@ def reusable_prefix(old, start, since):
 class Summary:
     def __init__(self, prom, expected_metric="", received_metric="", state_metric="", wait_seconds=None):
         self.prom = prom
-        self.l2_queries = L2Queries(prom)
-        self.coverage_ranks = CoverageRanks(prom)
-        self.domain_trends = DomainOperatorTrends(prom)
-        self.operator_ranks = OperatorRanks(prom, self.coverage_ranks)
+        self.workers = RankWorkers(prom)
+        self.l2_queries = L2Queries(prom, self.workers)
+        self.coverage_ranks = CoverageRanks(prom, self.workers)
+        self.domain_trends = DomainOperatorTrends(prom, self.workers)
+        self.operator_ranks = OperatorRanks(prom, self.coverage_ranks, self.workers)
         self.rank_lookup = ResultCache(128)
         self.expected_metric = expected_metric
         self.received_metric = received_metric
@@ -242,6 +238,10 @@ class Summary:
         self.overviews = ResultCache(24)
         self.rolling = OrderedDict()
         self.rolling_lock = Lock()
+
+    def jobs(self, start, end):
+        labels = self.prom.labels((STEP, NODE_HEARTBEAT), "job_name", {}, start, end)
+        return sorted(filter(None, labels))
 
     def partitions(self, scope, start, end):
         ranks = self.prom.labels(STEP, "rank", scope, start, end)
@@ -256,10 +256,7 @@ class Summary:
     def _rank_buckets(self, scope, start, end):
         batches = [(labels, start, end, self.received_metric) for labels in self.partitions(scope, start, end)]
         # Long ranges retain retry state across windows. Do not multiply that memory by the worker count.
-        if end - start < HOUR and isinstance(self.prom, Prometheus) and len(batches) > 1 and worker_count() > 1:
-            parts = self.l2_queries.parallel_partitions(iter(batches), remote_rank_partition)
-        else:
-            parts = (rank_partition(self.prom, *args) for args in batches)
+        parts = self.workers.map(rank_partition, batches, parallel=end - start < HOUR and len(batches) > 1)
         buckets, received = {}, {}
         for part, stamps in parts:
             merge_ranks(buckets, part)
@@ -511,7 +508,7 @@ class Summary:
         def load_stamps():
             matchers = {**scope, "rank": rank}
             series = selector([STEP], matchers)
-            windows = self.coverage_ranks.step_windows(series, start, end, step)
+            windows = step_windows(self.prom, series, start, end, step)
             return sorted(
                 {
                     stamp

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import sys
 import textwrap
+from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from . import render
@@ -42,12 +43,15 @@ from .config import (
     STRING_MAX_LEN,
     ConfigError,
     MonitorConfig,
+    _readable_file_problem,
+    normalize_monitor_target,
+    split_csv,
 )
 from .version import print_version
 
-# 帮助正文的折行宽度：示例命令保持单行，仅描述按此宽度折行
+# Wrap width for help text: example commands stay on one line; only descriptions wrap at this width
 _HELP_WIDTH = 100
-# 默认值只来自 MonitorConfig，避免 help 文案与实现各写一份
+# Defaults come only from MonitorConfig, so help text and implementation do not duplicate them
 _DEFAULTS = MonitorConfig()
 
 
@@ -58,6 +62,20 @@ def _int32(value: str) -> int:
         raise argparse.ArgumentTypeError("expected an integer: {!r}".format(value))
     if not -0x80000000 <= number <= 0x7FFFFFFF:
         raise argparse.ArgumentTypeError("must be within [-2147483648, 2147483647] (int32)")
+    return number
+
+
+def _non_negative_int32(value: str) -> int:
+    number = _int32(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
+def _positive_int32(value: str) -> int:
+    number = _int32(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
     return number
 
 
@@ -93,10 +111,54 @@ def _job_id(value: str) -> str:
     return _bounded_text(value)
 
 
+def _check_directory_path(value: str) -> None:
+    try:
+        path = Path(value).expanduser()
+    except (OSError, RuntimeError):
+        raise argparse.ArgumentTypeError("expected a directory, got an invalid path: {}".format(value))
+    if path.is_symlink():
+        raise argparse.ArgumentTypeError("expected a directory, got a symlink: {}".format(value))
+    if path.exists() and not path.is_dir():
+        raise argparse.ArgumentTypeError("expected a directory, got a file: {}".format(value))
+
+
 def _export_dir(value: str) -> str:
     if not value.strip() or "\n" in value or "\r" in value:
         raise argparse.ArgumentTypeError("expected a non-empty directory without line breaks")
+    _check_directory_path(value)
     return _bounded_text(value)
+
+
+def _output_dir(value: str) -> str:
+    if not value.strip() or any(ch in value for ch in "=\n\r"):
+        raise argparse.ArgumentTypeError("expected a non-empty directory without '=' or line breaks")
+    _check_directory_path(value)
+    return _bounded_text(value)
+
+
+def _monitor_target(value: str) -> str:
+    try:
+        return ",".join(normalize_monitor_target(value))
+    except ConfigError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+def _readable_file(value: str) -> str:
+    _bounded_text(value)
+    problem = _readable_file_problem(value)
+    if problem:
+        raise argparse.ArgumentTypeError(problem)
+    return str(Path(value).expanduser())
+
+
+def _activity_kind(value: str) -> str:
+    kinds = split_csv(value)
+    if not kinds:
+        raise argparse.ArgumentTypeError("must not be empty")
+    unsupported = [kind for kind in kinds if kind not in JSONL_EXPORTABLE_KINDS]
+    if unsupported:
+        raise argparse.ArgumentTypeError("unsupported activity type(s): {}".format(", ".join(unsupported)))
+    return ",".join(kinds)
 
 
 class _VersionAction(argparse.Action):
@@ -122,7 +184,7 @@ class UnifiedHelpParser(argparse.ArgumentParser):
         self.output_lines: Sequence[str] = kwargs.pop("output_lines", ())
         self.hint: str = kwargs.pop("hint", "")
         super().__init__(*args, **kwargs)
-        # -h/--help 照常可用，但不在帮助正文里列出
+        # -h/--help still works, but is not listed in the help text
         for action in self._actions:
             if action.dest == "help":
                 action.hidden_in_help = True
@@ -222,6 +284,10 @@ class UnifiedHelpParser(argparse.ArgumentParser):
         return "\n".join(lines)
 
     # -- argparse overrides ------------------------------------------------
+    def error(self, message):
+        print("Error: {}".format(message), file=sys.stderr)
+        self.exit(2)
+
     def format_usage(self) -> str:
         return "Usage:\n  {}\n".format(self._usage_line())
 
@@ -261,7 +327,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         "--output-dir",
         required=True,
         default=None,
-        type=_bounded_text,
+        type=_output_dir,
         metavar="<DIR>",
         help="output root; each job writes to its own subdirectory",
     )
@@ -284,7 +350,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
     _add_option(
         parser,
         "--trace-steps-per-file",
-        type=_int32,
+        type=_non_negative_int32,
         default=None,
         metavar="<STEPS>",
         help="maximum steps per rank's trace file; 0 writes one step per file",
@@ -293,7 +359,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
     _add_option(
         parser,
         "--trace-keep-files",
-        type=_int32,
+        type=_non_negative_int32,
         default=None,
         metavar="<COUNT>",
         help="trace files to keep per rank; 0 disables automatic removal",
@@ -310,7 +376,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
     _add_option(
         parser,
         "--metric-step-per-file",
-        type=_int32,
+        type=_positive_int32,
         metavar="<STEPS>",
         help="maximum steps per local metric file for each rank",
         default_text=str(_DEFAULTS.metric_step_per_file),
@@ -335,7 +401,7 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         parser,
         "--token-file",
         default=None,
-        type=_bounded_text,
+        type=_readable_file,
         metavar="<FILE>",
         help="path to the authentication token file",
     )
@@ -343,14 +409,14 @@ def _add_collector_arguments(parser: argparse.ArgumentParser) -> None:
         parser,
         "--ca-file",
         default=None,
-        type=_bounded_text,
+        type=_readable_file,
         metavar="<FILE>",
         help="CA certificate for private PKI; defaults to the system trust store",
     )
     _add_option(
         parser,
         "--monitor-target",
-        type=_bounded_text,
+        type=_monitor_target,
         default=None,
         metavar="<TARGET>[,<TARGET>...]",
         help="comma-separated targets (trace, metric). Metrics are local unless --remote-write-url is set",
@@ -362,7 +428,7 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
     _add_option(
         parser,
         "--mspti-activity-kind",
-        type=_bounded_text,
+        type=_activity_kind,
         default=None,
         metavar="<KIND>[,<KIND>...]",
         help="activity kinds, comma separated: {}. Marker marks step boundaries and is always collected: "
@@ -532,7 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_option(
         collect_stop,
         "--timeout",
-        type=_int32,
+        type=_positive_int32,
         default=COLLECT_STOP_TIMEOUT_S,
         metavar="<SECONDS>",
         help="maximum seconds to wait for training clients and local output",
@@ -554,8 +620,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         return args.handler(args)
     except ConfigError as exc:
-        # 失败同样输出 LOGO + 表格，只留一行原因
-        render.print_result([("Error", str(exc))], level="error", stream=sys.stderr)
+        print("Error: {}".format(exc), file=sys.stderr)
         return EXIT_CONFIG
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)

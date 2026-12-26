@@ -21,10 +21,10 @@ namespace dynolog_npu
 namespace ipc_monitor
 {
 
-// IPC 服务端：与 PTA 侧 IpcClient 的收发方向严格对齐。
-//   bind   $HOME/<base>[_<uid>].sock   路径名 SOCK_DGRAM，由本端创建
-//   收包   PTA 发往上述路径名，本端按 Metadata 两段式读取
-//   回包   发往 PTA 绑定的抽象地址 @<src>
+// IPC server: strictly aligned with the send/receive directions of IpcClient on the PTA side.
+//   bind   $HOME/<base>[_<uid>].sock   pathname SOCK_DGRAM, created by this side
+//   recv   PTA sends to the above pathname; this side reads it in two stages via Metadata
+//   reply  sent to the abstract address @<src> bound by PTA
 class NpuIpcServer
 {
    public:
@@ -34,10 +34,10 @@ class NpuIpcServer
     NpuIpcServer(const NpuIpcServer &) = delete;
     NpuIpcServer &operator=(const NpuIpcServer &) = delete;
 
-    // 非阻塞取一条消息，成功时填充 type/payload/src
+    // Non-blocking retrieval of one message; fills type/payload/src on success
     bool PollOnce(std::string &type, std::string &payload, std::string &src);
 
-    // 以 type 把 payload 回给 src（抽象地址）
+    // Send payload back to src (abstract address) with type
     bool Reply(const std::string &src, const std::string &type, const std::string &payload);
 
     const std::string &Name() const { return name_; }

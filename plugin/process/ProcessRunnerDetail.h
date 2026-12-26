@@ -20,16 +20,18 @@
 
 #include "ProcessConstants.h"
 
-// 内部实现细节，仅为单元测试可测而单独成头，不属于对外接口。
+// Internal implementation detail; split into a separate header only to make it unit-testable, not a public
+// interface.
 namespace msmonitor::process_runner::detail
 {
 
-// 一个 rank 当前最新的数据文件
+// The current latest data file for a rank
 struct RankFile
 {
     std::int64_t rank{process::ProcessConstants::Unranked};
     std::uint64_t processId{0};
-    // 文件名里的时间戳是 17 位定宽，可直接比较，省掉逐文件 stat
+    // The timestamp in the filename is fixed-width at 17 digits, so it can be compared directly, avoiding
+    // per-file stat
     std::uint64_t timestamp{0};
     // True when the timestamp segment parsed; on failure timestamp degrades to 0 and the file is still processed,
     // only without startup filtering.
@@ -37,11 +39,11 @@ struct RankFile
     std::filesystem::path path;
 };
 
-// 文件名约定 msmonitor_<pid>_<timestamp>_<rank>.jsonl，rank 取最后一个 '_' 之后。
+// File naming convention msmonitor_<pid>_<timestamp>_<rank>.jsonl; rank is after the last '_'.
 inline bool ParseRankFileName(const std::filesystem::path &path, RankFile &rankFile)
 {
     const std::string name = path.filename().string();
-    // 用 string_view 绑定字符串常量，避免每个目录条目各构造一次 std::string
+    // Bind string constants with string_view to avoid constructing a std::string for each directory entry
     constexpr std::string_view prefix{process::ProcessConstants::FilePrefix};
     constexpr std::string_view suffix{process::ProcessConstants::FileExtension};
     if (name.size() <= prefix.size() + suffix.size() || name.compare(0, prefix.size(), prefix) != 0 ||
@@ -50,7 +52,7 @@ inline bool ParseRankFileName(const std::filesystem::path &path, RankFile &rankF
         return false;
     }
 
-    // 只在 name 上开视图，不再复制文件名主体
+    // Only create a view over name; do not copy the filename body
     const std::string_view body(name.data() + prefix.size(), name.size() - prefix.size() - suffix.size());
     const auto first = body.find('_');
     const auto last = body.rfind('_');
@@ -75,7 +77,8 @@ inline bool ParseRankFileName(const std::filesystem::path &path, RankFile &rankF
     }
     else
     {
-        // 时间戳缺失或非数字时不丢文件，退化为最小值参与比较
+        // Do not drop the file when the timestamp is missing or non-numeric; degrade to the minimum value
+        // for comparison
         timestamp = 0;
     }
 

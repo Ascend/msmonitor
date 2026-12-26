@@ -28,6 +28,7 @@ DynoLogNpuMonitor::DynoLogNpuMonitor()
     // init glog
     InitMsMonitorLog();
     msptiActivityDisableMarkerDomain("communication");  // filter inner communication marker data for now
+    MsptiMonitor::GetInstance()->SetStateChangeCallback([this]() { SyncMonitorStatus(false); });
 }
 
 bool DynoLogNpuMonitor::Init()
@@ -46,9 +47,46 @@ bool DynoLogNpuMonitor::Init()
     if (res)
     {
         isInitialized_ = true;
+        lastRegistrationTime_ = std::chrono::steady_clock::now();
         LOG(INFO) << "DynoLog npu monitor initialized successfully";
     }
     return res;
+}
+
+void DynoLogNpuMonitor::MaybeRefreshRegistration()
+{
+    if (!isInitialized_)
+    {
+        return;
+    }
+    constexpr auto kRegistrationRefreshInterval = std::chrono::seconds(25);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastRegistrationTime_ < kRegistrationRefreshInterval)
+    {
+        return;
+    }
+    lastRegistrationTime_ = now;
+    // Refresh keep-alive and let a restarted daemon rediscover this context.
+    if (!ipcClient_.RegisterInstance(npuId_))
+    {
+        LOG(WARNING) << "Failed to refresh dynolog context registration";
+    }
+}
+
+void DynoLogNpuMonitor::SyncMonitorStatus(bool force)
+{
+    std::lock_guard<std::mutex> guard(statusMutex_);
+    const int32_t current = static_cast<int32_t>(MsptiMonitor::GetInstance()->IsStarted());
+    if (!force && current == lastReportedMonitorStatus_)
+    {
+        return;
+    }
+    NpuStatus status{};
+    status.status = current;
+    if (SendNpuStatusLocked(status, MSG_TYPE_MONITOR_STATUS))
+    {
+        lastReportedMonitorStatus_ = current;
+    }
 }
 
 ErrCode DynoLogNpuMonitor::DealMonitorReq(MsptiMonitorCfg& cmd)
@@ -114,7 +152,10 @@ ErrCode DynoLogNpuMonitor::DealMonitorReq(MsptiMonitorCfg& cmd)
 
 std::string DynoLogNpuMonitor::Poll()
 {
+    MaybeRefreshRegistration();
     std::string res = ipcClient_.IpcClientNpuConfig();
+    // Sync on the training loop so duration expiry reaches dynolog.
+    SyncMonitorStatus(false);
     if (IsRegistrationRejected())
     {
         if (!rejectionReported_)
@@ -152,21 +193,46 @@ void DynoLogNpuMonitor::EnableMsptiMonitor(std::unordered_map<std::string, std::
         {
             LOG(ERROR) << "Deal monitor request failed, because" << IPC_ERROR(ans);
         }
-        NpuStatus npuStatus;
-        npuStatus.status = static_cast<int32_t>(MsptiMonitor::GetInstance()->IsStarted());
-        UpdateNpuStatus(npuStatus, MSG_TYPE_MONITOR_STATUS);
+        SyncMonitorStatus(true);
     }
 }
 
-void DynoLogNpuMonitor::Finalize() const { MsptiMonitor::GetInstance()->Uninit(); }
-
-void DynoLogNpuMonitor::UpdateNpuStatus(const NpuStatus& status, const std::string& msgType)
+void DynoLogNpuMonitor::Finalize()
 {
-    bool res = ipcClient_.SendNpuStatus(status, msgType);
+    MsptiMonitor::GetInstance()->Uninit();
+    // Best-effort terminal state; SIGKILL/OOM is handled by the daemon lease.
+    NpuStatus idle{};
+    idle.status = PROFILER_STATUS::IDLE;
+    UpdateNpuStatus(idle, MSG_TYPE_TRACE_STATUS);
+    if (UpdateNpuStatus(idle, MSG_TYPE_MONITOR_STATUS))
+    {
+        lastReportedMonitorStatus_ = PROFILER_STATUS::IDLE;
+    }
+}
+
+bool DynoLogNpuMonitor::UpdateNpuStatus(const NpuStatus& status, const std::string& msgType)
+{
+    std::lock_guard<std::mutex> guard(statusMutex_);
+    return SendNpuStatusLocked(status, msgType);
+}
+
+bool DynoLogNpuMonitor::SendNpuStatusLocked(const NpuStatus& status, const std::string& msgType)
+{
+    NpuStatus normalized = status;
+    if (normalized.pid <= 0)
+    {
+        normalized.pid = GetProcessId();
+    }
+    if (normalized.device < 0)
+    {
+        normalized.device = npuId_;
+    }
+    bool res = ipcClient_.SendNpuStatus(normalized, msgType);
     if (!res)
     {
         LOG(WARNING) << "Send NPU status failed: msgType=" << msgType;
     }
+    return res;
 }
 }  // namespace ipc_monitor
 }  // namespace dynolog_npu

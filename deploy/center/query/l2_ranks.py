@@ -14,18 +14,18 @@ from bisect import bisect_right
 from collections import defaultdict
 from math import ceil
 
-from l2 import (
+from .execution import ResultCache
+from .l2 import (
     COVERAGE,
     DURATION,
     SCOPES,
     STEP,
-    ResultCache,
     coverage_milliseconds,
     rank_match,
     reduce_rank,
     selection_plan,
 )
-from prometheus import selector
+from .prometheus import selector
 
 FIELDS = tuple(SCOPES.split("|"))
 RANK_BATCH = 1024
@@ -49,9 +49,27 @@ def ordered_page(items, value, descending, page, size):
     return page, reported[offset : offset + size]
 
 
+def step_windows(prom, series, start, end, step):
+    # Return at most 256 coarse time buckets. Only read raw timestamps in a bucket
+    # that contains the requested step, including disjoint retries much later.
+    span = end - start + 1
+    if span <= 5000:
+        return [(start, end)]
+    width = max(1000, ceil(span / 254))
+    first = ceil(start / width) * width
+    last = ceil(end / width) * width
+    metric = f"{series}[{width}ms]"
+    query = f"sum(count_eq_over_time({metric}, {step})) > 0"
+    params = {"query": query, "start": first / 1000, "end": last / 1000, "step": width / 1000}
+    rows = prom.request("query_range", params)["result"]
+    ends = sorted({round(ts * 1000) for row in rows for ts, _ in row["values"]})
+    return [(max(start, ts - width + 1), min(end, ts)) for ts in ends]
+
+
 class CoverageRanks:
-    def __init__(self, prom):
+    def __init__(self, prom, workers):
         self.prom = prom
+        self.workers = workers
         self.cache = ResultCache(8)
 
     def query(self, scope, start, end, step, ranks, views, history, sort, desc, page, size):
@@ -65,22 +83,6 @@ class CoverageRanks:
         # Label endpoints can round the requested interval to a whole day in VictoriaMetrics.
         query = f"group by (rank) (present_over_time({series}[{end - start + 1}ms]))"
         return {int(row["metric"]["rank"]) for row in self.prom.vector(query, end)}
-
-    def step_windows(self, series, start, end, step):
-        # Return at most 256 coarse time buckets. Only read raw timestamps in a bucket
-        # that contains the requested step, including disjoint retries much later.
-        span = end - start + 1
-        if span <= 5000:
-            return [(start, end)]
-        width = max(1000, ceil(span / 254))
-        first = ceil(start / width) * width
-        last = ceil(end / width) * width
-        metric = f"{series}[{width}ms]"
-        query = f"sum(count_eq_over_time({metric}, {step})) > 0"
-        params = {"query": query, "start": first / 1000, "end": last / 1000, "step": width / 1000}
-        rows = self.prom.request("query_range", params)["result"]
-        ends = sorted({round(ts * 1000) for row in rows for ts, _ in row["values"]})
-        return [(max(start, ts - width + 1), min(end, ts)) for ts in ends]
 
     def latest_step(self, series, start, end):
         window = f"{series}[{end - start + 1}ms]"
@@ -105,59 +107,70 @@ class CoverageRanks:
         defaults, members = selection_plan(history() if history_needed else {}, views)
         if not defaults:
             known.intersection_update(members)
-        data = defaultdict(list)
+        # Only send the timestamps of the chosen step to the workers. Keep all
+        # retries for one rank in one batch even when they span distant buckets.
+        stamps = defaultdict(dict)
         last_stamp = None
-        for left, right in self.step_windows(series, start, end, step) if known else ():
-            wanted = defaultdict(set)
+        for bucket, (left, right) in enumerate(step_windows(self.prom, series, start, end, step) if known else ()):
             for item in self.prom.matrix([STEP], filters, left, right):
-                labels = item["metric"]
-                rank = int(labels["rank"])
-                matching = [(ts, value) for ts, value in item["values"] if float(value) == step]
-                if not matching:
-                    continue
-                stamp = max(ts for ts, _ in matching)
-                last_stamp = stamp if last_stamp is None else max(stamp, last_stamp)
-                if rank in known:
-                    wanted[rank].update(ts for ts, _ in matching)
-                    data[rank].append((labels, matching))
-            self.read_activity(scope, wanted, data)
+                rank = int(item["metric"]["rank"])
+                for ts, value in item["values"]:
+                    if float(value) == step:
+                        last_stamp = ts if last_stamp is None else max(ts, last_stamp)
+                        if rank in known:
+                            stamps[rank].setdefault(bucket, set()).add(ts)
         at = end if last_stamp is None else round(last_stamp * 1000)
-        rows = []
+        selected = {}
         for rank in sorted(known):
-            samples = data.get(rank, ())
+            reports = stamps.get(rank, {})
             if not defaults:
-                reports = [ts for labels, values in samples if labels["__name__"] == STEP for ts, _ in values]
                 if reports:
-                    active = {ts for ts in reports if is_member_at(members[rank], round(ts * 1000))}
-                    if not active:
+                    reports = {
+                        bucket: {ts for ts in times if is_member_at(members[rank], round(ts * 1000))}
+                        for bucket, times in reports.items()
+                    }
+                    if not any(reports.values()):
                         continue
-                    samples = [
-                        (labels, [(ts, value) for ts, value in values if ts in active]) for labels, values in samples
-                    ]
                 elif not is_member_at(members[rank], at):
                     continue
-            values = defaultdict(dict)
-            if samples:
-                reduce_rank(coverage_milliseconds(samples), True, {step}, None, values, {})
-            stats = values.get(step, {})
-            rows.append(
-                {"rank": rank, "values": {name: stats[name]["value"] if name in stats else None for name in FIELDS}}
-            )
-        return step, rows
+            selected[rank] = reports
 
-    def read_activity(self, scope, wanted, data):
-        # Trim every batch to the exact first/last matching rank timestamps, and discard
-        # other steps before retaining any data for sorting.
-        candidates = sorted(wanted)
-        for offset in range(0, len(candidates), RANK_BATCH):
-            batch = candidates[offset : offset + RANK_BATCH]
-            stamps = [ts for rank in batch for ts in wanted[rank]]
-            start, end = round(min(stamps) * 1000), round(max(stamps) * 1000)
-            filters = {**scope, **rank_match(batch), "scope=~": SCOPES + "|"}
-            for item in self.prom.matrix([DURATION, COVERAGE], filters, start, end):
-                labels = item["metric"]
-                rank = int(labels["rank"])
-                times = wanted.get(rank, ())
-                matching = [(ts, value) for ts, value in item["values"] if ts in times]
-                if matching:
-                    data[rank].append((labels, matching))
+        def batches():
+            ordered = list(selected)
+            for offset in range(0, len(ordered), RANK_BATCH):
+                batch = ordered[offset : offset + RANK_BATCH]
+                yield scope, step, {rank: selected[rank] for rank in batch}
+
+        parts = self.workers.map(activity_partition, batches(), parallel=len(selected) > RANK_BATCH)
+        return step, [row for part in parts for row in part]
+
+
+def activity_partition(prom, scope, step, selected):
+    data = defaultdict(list)
+    buckets = defaultdict(dict)
+    for rank, reports in selected.items():
+        for bucket, times in reports.items():
+            if times:
+                buckets[bucket][rank] = times
+                data[rank].append(({"__name__": STEP}, [(ts, step) for ts in times]))
+    for wanted in buckets.values():
+        stamps = [ts for times in wanted.values() for ts in times]
+        start, end = round(min(stamps) * 1000), round(max(stamps) * 1000)
+        filters = {**scope, **rank_match(wanted), "scope=~": SCOPES + "|"}
+        for item in prom.matrix([DURATION, COVERAGE], filters, start, end):
+            labels = item["metric"]
+            rank = int(labels["rank"])
+            times = wanted.get(rank, ())
+            matching = [(ts, value) for ts, value in item["values"] if ts in times]
+            if matching:
+                data[rank].append((labels, matching))
+    rows = []
+    for rank in selected:
+        values = defaultdict(dict)
+        if rank in data:
+            reduce_rank(coverage_milliseconds(data[rank]), True, {step}, None, values, {})
+        stats = values.get(step, {})
+        rows.append(
+            {"rank": rank, "values": {name: stats[name]["value"] if name in stats else None for name in FIELDS}}
+        )
+    return rows

@@ -22,6 +22,8 @@ nputrace作为dyno命令的子命令，执行命令时需配置--certs-dir参数
 
 nputrace与npu-monitor共享底层Profiling资源，不支持同时采集，包括两条命令短时间内先后下发、同时处于排队或缓存中的场景。从npu-monitor切换为nputrace时，先执行`dyno npu-monitor --npu-monitor-stop`，待`dyno status`显示`npumonitor`为`Idle`后再发送nputrace。
 
+由于TorchNPU动态Profiler共享内存（`DynamicProfileNpuShm<YYYYMMDDHH>`）仅包含小时级时间戳且同主机多个训练实例共享同一共享内存，msMonitor不支持多个训练实例场景；请仅在一个训练实例中启用nputrace。
+
 **命令格式**
 
 ```bash
