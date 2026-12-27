@@ -109,7 +109,7 @@ std::optional<FileIdentity> ParseFileIdentity(const std::filesystem::path &path)
 }
 }  // namespace
 
-ReadBatch JsonlReader::Poll(const LineConsumer &consume, bool producerStopped)
+ReadBatch JsonlReader::Poll(const LineConsumer &consume, bool flushRequested)
 {
     auto files = SnapshotFiles();
     ReadBatch batch;
@@ -141,9 +141,9 @@ ReadBatch JsonlReader::Poll(const LineConsumer &consume, bool producerStopped)
             batch.hasPartialLine = true;
             cursors_.erase(position);
         }
-        else if (producerStopped && !cursor.pending.empty())
+        else if (flushRequested && cursor.HasPartialLine())
         {
-            batch.incompleteTail |= !EmitTail(snapshot.file, cursor, consume);
+            CheckTail(snapshot.file, cursor, consume, batch);
         }
     }
     auto snapshot = files.begin();
@@ -154,10 +154,10 @@ ReadBatch JsonlReader::Poll(const LineConsumer &consume, bool producerStopped)
         {
             ++snapshot;
         }
-        batch.hasPartialLine |= !state.pending.empty();
+        batch.hasPartialLine |= state.HasPartialLine();
         if ((snapshot == files.end() || snapshot->file != file) && !std::filesystem::exists(file))
         {
-            if (!state.pending.empty())
+            if (state.HasPartialLine())
             {
                 LOG(WARNING) << "Process JSONL removed with a partial line, rank: " << options_.rank
                              << ", file: " << file;
@@ -241,6 +241,8 @@ bool JsonlReader::ReadAppendedBytes(const FileSnapshot &snapshot, Cursor &cursor
     {
         return true;
     }
+    cursor.partialSince.reset();
+    cursor.tailReported = false;
     const InputFile file{OpenInputFile(options_.inputDir, snapshot.file)};
     if (file.fd < 0)
     {
@@ -309,29 +311,39 @@ void JsonlReader::EmitCompleteLines(const std::filesystem::path &file, Cursor &c
     }
 }
 
-bool JsonlReader::EmitTail(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume)
+void JsonlReader::CheckTail(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume,
+                            ReadBatch &batch)
 {
-    auto tail = std::exchange(cursor.pending, {});
-    ++cursor.line;
-    if (tail.back() == '\r')
+    if (!cursor.partialSince)
     {
-        tail.pop_back();
+        if (!nlohmann::json::accept(cursor.pending))
+        {
+            cursor.partialSince = std::chrono::steady_clock::now();
+            return;
+        }
+        auto tail = std::exchange(cursor.pending, {});
+        if (tail.back() == '\r')
+        {
+            tail.pop_back();
+        }
+        consume({file, ++cursor.line, std::move(tail)});
+        return;
     }
-    if (!nlohmann::json::accept(tail))
+    // Let the flush fail after a quiet interval, but keep the prefix for a late append.
+    if (std::chrono::steady_clock::now() - *cursor.partialSince >= options_.emptyPollGrace)
     {
+        cursor.tailReported = true;
+        batch.incompleteTail = true;
         LOG(ERROR) << "Incomplete JSONL tail, rank: " << options_.rank << ", file: " << file
-                   << ", line: " << cursor.line << ", bytes: " << tail.size();
-        return false;
+                   << ", line: " << cursor.line + 1 << ", bytes: " << cursor.pending.size();
     }
-    consume({file, cursor.line, std::move(tail)});
-    return true;
 }
 
 void JsonlReader::WarnPartialLines() const
 {
     for (const auto &[file, cursor] : cursors_)
     {
-        if (!cursor.pending.empty())
+        if (cursor.HasPartialLine())
         {
             LOG(WARNING) << "Process stopped with partial JSONL line, rank: " << options_.rank << ", file: " << file
                          << ", line: " << cursor.line + 1 << ", bytes: " << cursor.pending.size();
