@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "ProcessStages.h"
+#include "StepWindow.h"
 
 namespace msmonitor::process
 {
@@ -46,8 +47,11 @@ class StepTraceExporter final : public TraceExporter
     void Discard() noexcept override { steps_.clear(); }
 
    private:
+    void WriteWindow(std::uint64_t lastStep);
+
     std::map<std::string, std::string> groupNames_;
     TraceOptions options_;
+    StepWindow window_;
     std::vector<StepDataPtr> steps_;
     // Filename timestamp of the last export (serialized on the export thread); keeps names monotonic
     // when two exports land in the same millisecond or the clock regresses.

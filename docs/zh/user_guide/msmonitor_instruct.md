@@ -79,7 +79,7 @@ KDE 在单个 Rank 的单个 Step 内分组计算。每组有效样本少于 12 
 
 ### 2.2 事件时间线（Trace）
 
-先找到包含目标 Step 的目录，再按文件名末尾的全局 Rank 编号查找 Trace。例如，查看作业 `job_1` 中 Rank 0 的 Step 3 时，若该步落在 `step_1_10` 中，默认查找该目录下的 `msmonitor_trace_*_0.json.gz`。
+先按步号找到目录，再按文件名末尾的全局 Rank 编号查找 Trace。以作业 `job_1` 的 Rank 0 为例，若本轮从 Step 1 采到 Step 10，查看 Step 3 时可在 `step_1_10` 中查找 `msmonitor_trace_*_0.json.gz`。
 
 | 启动选项 | Trace 路径 |
 | --- | --- |
@@ -196,10 +196,10 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
 | `-f, --follow` | 可选 | 指定后，`msmonitor start` 执行完不返回，终端实时输出 collector 与 processor 两个子进程的日志；`Ctrl+C` 或在另一终端执行 `msmonitor stop` 都会停止这两个进程。不指定时，`msmonitor start` 执行完立即返回。 |
 | `--trace-dir` | 可选 | Trace 导出根目录。未指定时写入 `<output-dir>/<job-id>/trace`，指定后写入 `<trace-dir>/<job-id>`。 |
-| `--trace-steps-per-file` | 可选 | 每个 Rank 的单个 Chrome Trace 文件最多包含的 Step 数，默认 `10`。设为 `1` 时，每个 Step 单独生成一份文件。设为 `0` 与设为 `1` 效果相同。 |
+| `--trace-steps-per-file` | 可选 | Chrome Trace 默认每 `10` 步一份文件。设为 `1` 或 `0` 时逐步导出。 |
 | `--trace-keep-files` | 可选 | 每个 Rank 在本次运行中保留的 Trace 文件数，默认 100。设为 0 时不自动清理。 |
 | `--metric-dir` | 可选 | [本地指标文件](msmonitor_output.md#5-本地指标文件)的导出根目录。省略时写入 `<output-dir>/<job-id>/metric`，指定后写入 `<metric-dir>/<job-id>`。不能与 `--remote-write-url`、`--token-file` 或 `--ca-file` 同时使用。 |
-| `--metric-step-per-file` | 可选 | 每个 Rank 的单个本地指标文件最多包含的 Step 数，默认 10，取正整数。满一批或停止采集时一次写出，设为 1 可逐步导出。 |
+| `--metric-step-per-file` | 可选 | 本地指标默认每 `10` 步一份文件。取正整数，设为 `1` 时逐步导出。 |
 | `--compress` | 可选 | 仅控制 Trace 是否压缩。默认 `on`，使用 gzip 快速压缩（级别固定为 1），文件后缀为 `.json.gz`。设为 `off` 时后缀为 `.json`。本地指标始终保存为未压缩的 JSONL。 |
 
 命令执行后会打印 msmonitor 的 LOGO 和一张结果表格，给出输出目录、日志目录、进程 pid 等关键信息。
@@ -286,7 +286,9 @@ msmonitor stop
 └── log/
 ```
 
-Metric 与 Trace 按实际 Step 范围分目录，文件名中的 `<pid>` 与原始 JSONL 文件名中的训练进程 PID 一致。`<timestamp>` 为各自导出时的本地时间，格式为 `YYYYMMDDHHMMSSmmm`（17 位，精确到毫秒）。两类文件独立导出，查找同一步时请分别按步号范围和 Rank 定位。
+Metric 与 Trace 默认从各 Rank 本轮采到的首个正步号起，每 10 步一个目录。中途缺步不改变后续区间，停采时最后一个目录只到实际末步。例如，从 Step 3 采到 Step 15，生成 `step_3_12` 和 `step_13_15`。各 Rank 的首末步不同，目录范围也可能不同。
+
+文件名中的 `<pid>` 与原始 JSONL 文件名中的训练进程 PID 一致。`<timestamp>` 为各自导出时的本地时间，格式为 `YYYYMMDDHHMMSSmmm`（17 位，精确到毫秒）。
 
 指定 `--remote-write-url` 时只上报指标，不生成[本地指标文件](msmonitor_output.md#5-本地指标文件)。
 

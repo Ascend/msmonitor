@@ -232,6 +232,39 @@ TEST_F(ProcessorTest, RejectsNullStep)
     EXPECT_THROW(processor.Run(), std::invalid_argument);
 }
 
+TEST_F(ProcessorTest, TraceAndMetricAnchorAtResumeAndStopAtActualLastStep)
+{
+    using Windows = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Windows traces, metrics;
+    TraceOptions config;
+    config.outputDir = options.inputDir;
+    config.stepsPerFile = 10;
+    config.writeTrace = [&](std::int64_t, std::uint64_t first, std::uint64_t last, RenderTrace)
+    { traces.emplace_back(first, last); };
+    StepTraceExporter trace(config);
+    LocalMetricExporter metric("job", 10,
+                               [&](std::int64_t, std::uint64_t first, std::uint64_t last, const std::string &)
+                               { metrics.emplace_back(first, last); });
+    const auto collect = [&](std::initializer_list<std::uint64_t> ids)
+    {
+        for (auto id : ids)
+        {
+            auto step = std::make_shared<StepDataOutput>();
+            step->rank = 2;
+            step->boundary = {id, 100, 200};
+            metric.ExportStep(*step);
+            trace.WriteStep(step);
+        }
+        metric.Flush(2);
+        trace.Flush();
+    };
+    collect({3, 5, 11, 13, 15});  // Missing 12 must not shift the second window.
+    collect({17, 18});
+    const Windows expected{{3, 12}, {13, 15}, {17, 18}};
+    EXPECT_EQ(traces, expected);
+    EXPECT_EQ(metrics, expected);
+}
+
 TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
 {
     options.processId = 10;
@@ -313,13 +346,13 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
     auto worker = std::async(std::launch::async, [&] { processor.Run(); });
     EXPECT_NO_THROW({
         EXPECT_TRUE(waitForTrace("step_38_39"));
-        appendStep(40);
+        appendStep(41);
         processor.RequestOutputFlush(2);
-        EXPECT_TRUE(waitForTrace("step_40"));
+        EXPECT_TRUE(waitForTrace("step_41"));
     });
     processor.RequestStop();
     EXPECT_NO_THROW(worker.get());
-    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{38, 39, 40}));
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{38, 39, 41}));
 }
 
 TEST_F(ProcessorTest, EndsEachCollectionAtItsRankFooterEvenWhenStopPrecedesTheLastSteps)

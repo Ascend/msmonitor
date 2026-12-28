@@ -206,6 +206,12 @@ void LocalMetricExporter::ExportGroups(std::int64_t, const GroupSnapshot &groups
 void LocalMetricExporter::ExportStep(const StepDataOutput &step)
 {
     const auto &[id, start, end] = step.boundary;
+    if (id > window_.last)
+    {
+        WriteWindow(step.rank, window_.last);
+        window_ = window_.Next(id, stepsPerFile_);
+    }
+    lastStep_ = id;
     Json row{{"job_id", job_}, {"rank", step.rank},
              {"step", id},     {"start_ns", start},
              {"end_ns", end},  {"duration_seconds", (end - start) / MetricConstants::NsPerSecond}};
@@ -221,26 +227,26 @@ void LocalMetricExporter::ExportStep(const StepDataOutput &step)
         row["groups"] = groups_.names;
         row["groups_timestamp_ms"] = groups_.timestampMs;
     }
-    if (!count_)
-    {
-        first_ = id;
-    }
-    last_ = id;
     jsonl_ += row.dump();
     jsonl_.push_back('\n');
-    if (++count_ == stepsPerFile_)
+    if (id == window_.last)
     {
-        Flush(step.rank);
+        WriteWindow(step.rank, id);
     }
 }
 
 void LocalMetricExporter::Flush(std::int64_t rank)
 {
-    if (count_)
+    WriteWindow(rank, lastStep_);
+    window_ = {};
+}
+
+void LocalMetricExporter::WriteWindow(std::int64_t rank, std::uint64_t lastStep)
+{
+    if (!jsonl_.empty())
     {
-        write_(rank, first_, last_, jsonl_);
+        write_(rank, window_.first, lastStep, jsonl_);
         jsonl_.clear();
-        count_ = 0;
     }
 }
 }  // namespace msmonitor::process

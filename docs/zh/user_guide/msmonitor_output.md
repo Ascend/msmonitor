@@ -274,14 +274,16 @@ L3 按算子调用起点归属 Step。并发调用的累计耗时可能超过整
 
 ### 4.1 文件组织与查看方式
 
-每个 Step 目录直接存放各个 Rank 的文件。目录名取这批数据的实际首尾步号，如 `step_1_10`。若只包含一个 Step，则只写一个步号，如 `step_3`。
+Trace 和本地 Metric 按步号区间分目录。每轮采集时，各 Rank 从实际采到的第一个正步号起，默认每 10 步一个区间。Step 0 单独存放在 `step_0`，不参与分组。区间首尾步号相同时，目录名只写一个步号，如 `step_3`。
 
-例如，查看作业 `job_1` 中全局 Rank 0 的 Step 3 时，若该步落在 `step_1_10` 中，先进入这个目录，再查找文件名以 `msmonitor_trace_` 开头、以 `_0.json.gz` 或 `_0.json` 结尾的文件。
+中途缺步不改变区间边界，停采时仅最后一个区间缩短到实际末步。例如，作业 `job_1` 的 Rank 0 从 Step 3 采到 Step 15 后停止，即使缺少 Step 12，仍生成 `step_3_12` 和 `step_13_15`。文件只包含实际采到的 Step。各 Rank 的首末步不同，目录范围也可能不同。
+
+要查看上例中的 Step 3，进入 `step_3_12`，按全局 Rank 编号查找以 `_0.json.gz` 或 `_0.json` 结尾的 Trace 文件。
 
 | 压缩选项 | 默认路径 | 查看方式 |
 | --- | --- | --- |
-| `--compress on`（默认） | `<output-dir>/job_1/trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json.gz` | 解压后打开 JSON 文件。 |
-| `--compress off` | `<output-dir>/job_1/trace/step_1_10/msmonitor_trace_<pid>_<timestamp>_0.json` | 直接打开 JSON 文件。 |
+| `--compress on`（默认） | `<output-dir>/job_1/trace/step_3_12/msmonitor_trace_<pid>_<timestamp>_0.json.gz` | 解压后打开 JSON 文件。 |
+| `--compress off` | `<output-dir>/job_1/trace/step_3_12/msmonitor_trace_<pid>_<timestamp>_0.json` | 直接打开 JSON 文件。 |
 
 指定 `--trace-dir` 后，上表中的 `<output-dir>/job_1/trace` 替换为 `<trace-dir>/job_1`。可用 [MindStudio Insight](https://www.hiascend.com/developer/software/mindstudio/document) 或 [Perfetto UI](https://ui.perfetto.dev/) 打开 Chrome Trace JSON。可见的事件和泳道取决于[采集配置](msmonitor_instruct.md#下发采集配置)和实际采集到的数据。
 
@@ -364,21 +366,21 @@ msMonitor 以 Step 标记为界，仅观测到计算或通信时不输出 Free�
 
 默认将指标保存到 `<output-dir>/<job-id>/metric`。指定 `--metric-dir` 后，保存到 `<metric-dir>/<job-id>`。指定 `--remote-write-url` 时只上报指标，不生成本地指标文件。
 
-每个全局 Rank 独立导出指标，每个 Step 对应一行 JSONL。达到 `--metric-step-per-file` 指定的步数或停止采集时，生成一份文件。设为 `1` 可逐步导出。指标始终不压缩，`--compress` 仅控制 Trace。
+每个全局 Rank 独立导出指标，每个 Step 对应一行 JSONL。`--metric-step-per-file` 指定每个区间的步数，设为 `1` 可逐步导出。处理到区间末步、进入下一区间或停止采集时，写出当前区间已有的记录。指标始终不压缩，`--compress` 仅控制 Trace。
 
-目录名取实际首尾步号，只有一步时写作 `step_1`。以作业 `job_1` 的 Rank 0 按默认配置每 10 步一份、采集 23 步后停止为例。
+以作业 `job_1` 的 Rank 0 按默认配置从 Step 1 采集到 Step 23 后停止为例。
 
-| Step 范围 | 指标文件路径 |
+| 实际采集的 Step | 指标文件路径 |
 | --- | --- |
 | 1～10 | `<output-dir>/job_1/metric/step_1_10/msmonitor_metric_<pid>_<timestamp>_0.jsonl` |
 | 11～20 | `<output-dir>/job_1/metric/step_11_20/msmonitor_metric_<pid>_<timestamp>_0.jsonl` |
 | 21～23 | `<output-dir>/job_1/metric/step_21_23/msmonitor_metric_<pid>_<timestamp>_0.jsonl` |
 
-要查看上例中 Rank 0 的 Step 22，请在 `step_21_23` 中查找 `msmonitor_metric_*_0.jsonl`，再读取 `step` 为 `22` 的记录。Metric 和 Trace 独立分批导出，步号范围和导出时间可能不同。
+要查看上例中 Rank 0 的 Step 22，请在 `step_21_23` 中查找 `msmonitor_metric_*_0.jsonl`，再读取 `step` 为 `22` 的记录。若希望 Metric 和 Trace 的目录范围一致，请为两者设置相同的分文件步数。
 
 本地指标文件名中 `<pid>`、`<timestamp>` 和 `<rank>` 的含义及重名处理规则见[文件组织与查看方式](#41-文件组织与查看方式)。
 
-`msmonitor collect stop` 成功返回后即可读取各 Rank 的最后一批指标。各 Rank 实际采集的首末步不同，目录范围也会不同。直接关闭服务时，未确认完成的 Step 标记为 `complete=false`。若 processor 异常退出，内存中尚未写出的指标可能丢失。
+`msmonitor collect stop` 成功返回后即可读取各 Rank 的最后一批指标。直接关闭服务时，未确认完成的 Step 标记为 `complete=false`。若 processor 异常退出，内存中尚未写出的指标可能丢失。
 
 | 字段 | 含义 |
 | --- | --- |

@@ -163,12 +163,13 @@ TEST(ProcessMetrics, WritesOneJsonLineWithExactBoundsCoverageRangesAndClusters)
     EXPECT_FALSE(communication.contains("type"));
 }
 
-TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
+TEST(ProcessMetrics, UsesFixedWindowsAcrossGapsAndFlushesShortTailOnce)
 {
     StepDataOutput step;
     step.rank = 2;
     step.completion = StepCompletion::QuietBatch;
     std::vector<std::vector<std::uint64_t>> files;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> windows;
     LocalMetricExporter exporter(
         "job", 3,
         [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &jsonl)
@@ -183,8 +184,7 @@ TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
                 ids.push_back(nlohmann::json::parse(line).at("step").get<std::uint64_t>());
             }
             ASSERT_FALSE(ids.empty());
-            EXPECT_EQ(first, ids.front());
-            EXPECT_EQ(last, ids.back());
+            windows.emplace_back(first, last);
         });
     const auto emit = [&](std::uint64_t id)
     {
@@ -192,17 +192,18 @@ TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
         exporter.ExportStep(step);
     };
     emit(0);
-    emit(3);
-    EXPECT_TRUE(files.empty());
+    emit(2);
     emit(4);
-    emit(5);
-    emit(6);
-    ASSERT_EQ(files.size(), 1U);
-    EXPECT_EQ(files[0], (std::vector<std::uint64_t>{0, 3, 4}));
-    exporter.Flush(step.rank);
-    exporter.Flush(step.rank);
     ASSERT_EQ(files.size(), 2U);
-    EXPECT_EQ(files[1], (std::vector<std::uint64_t>{5, 6}));
+    emit(5);
+    emit(9);
+    ASSERT_EQ(files.size(), 3U);
+    exporter.Flush(step.rank);
+    exporter.Flush(step.rank);
+    emit(12);
+    exporter.Flush(step.rank);
+    EXPECT_EQ(windows, (decltype(windows){{0, 0}, {2, 4}, {5, 7}, {8, 9}, {12, 12}}));
+    EXPECT_EQ(files, (decltype(files){{0}, {2, 4}, {5}, {9}, {12}}));
 }
 
 TEST(ProcessMetrics, RemoteWriteOmitsMissingScopesButReportsZeroOverlap)

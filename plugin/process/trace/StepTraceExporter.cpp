@@ -49,14 +49,29 @@ void StepTraceExporter::WriteStep(StepDataPtr step)
     {
         throw std::logic_error("invalid step for trace export");
     }
-    steps_.push_back(std::move(step));
-    if (steps_.size() == options_.stepsPerFile)
+    const auto id = step->boundary.stepId;
+    if (id > window_.last)
     {
-        Flush();
+        WriteWindow(window_.last);
+        window_ = window_.Next(id, options_.stepsPerFile);
+    }
+    steps_.push_back(std::move(step));
+    if (id == window_.last)
+    {
+        WriteWindow(id);
     }
 }
 
 void StepTraceExporter::Flush()
+{
+    if (!steps_.empty())
+    {
+        WriteWindow(steps_.back()->boundary.stepId);
+    }
+    window_ = {};
+}
+
+void StepTraceExporter::WriteWindow(std::uint64_t lastStep)
 {
     if (steps_.empty())
     {
@@ -64,8 +79,7 @@ void StepTraceExporter::Flush()
     }
     const auto &first = *steps_.front();
     const auto rank = first.rank;
-    const auto firstStep = first.boundary.stepId;
-    const auto lastStep = steps_.back()->boundary.stepId;
+    const auto firstStep = window_.first;
     const auto stepCount = steps_.size();
     if (options_.writeTrace && options_.format == TraceFormat::ChromeTrace)
     {
@@ -80,7 +94,7 @@ void StepTraceExporter::Flush()
                         [](std::size_t count, const StepDataPtr &step) { return count + step->events.size(); });
     const auto traceStart = std::chrono::steady_clock::now();
     auto directoryName = "step_" + std::to_string(firstStep);
-    if (stepCount > 1)
+    if (firstStep != lastStep)
     {
         directoryName += "_" + std::to_string(lastStep);
     }

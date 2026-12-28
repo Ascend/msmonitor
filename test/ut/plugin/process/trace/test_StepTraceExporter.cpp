@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <sstream>
 
@@ -105,32 +106,49 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
     EXPECT_FALSE(std::filesystem::exists(output / "step_1_2"));
 }
 
+TEST(StepWindowTest, ValidatesWidthAndClampsAtMaximumStep)
+{
+    StepWindow window;
+    EXPECT_THROW(window.Next(3, 0), std::invalid_argument);
+    EXPECT_EQ(window.Next(3, 1).last, 3U);
+    const auto max = std::numeric_limits<std::uint64_t>::max();
+    const auto tail = window.Next(max - 2, 10);
+    EXPECT_EQ(tail.first, max - 2);
+    EXPECT_EQ(tail.last, max);
+}
+
 TEST_F(StepTraceExporterTest, StreamsRankWindowsWithoutIntermediateFiles)
 {
     TraceOptions options;
     options.outputDir = outputDir;
-    options.stepsPerFile = 2;
+    options.stepsPerFile = 10;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> windows;
+    std::vector<std::vector<std::uint64_t>> files;
     options.writeTrace = [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, RenderTrace source)
     {
         std::ostringstream stream;
         source(stream);
         const auto metadata = nlohmann::json::parse(stream.str()).at("metadata");
         EXPECT_EQ(metadata.at("rank"), rank);
-        EXPECT_EQ(metadata.at("steps").front().at("stepId"), first);
-        EXPECT_EQ(metadata.at("steps").back().at("stepId"), last);
+        auto &ids = files.emplace_back();
+        for (const auto &step : metadata.at("steps"))
+        {
+            ids.push_back(step.at("stepId").get<std::uint64_t>());
+        }
         windows.emplace_back(first, last);
     };
     StepTraceExporter exporter(options);
-    for (std::uint64_t id = 1; id <= 3; ++id)
+    for (std::uint64_t id : {3, 5, 8, 12, 20, 37})
     {
         auto step = std::make_shared<StepDataOutput>();
         step->rank = 2;
         step->boundary = {id, id * 1000, (id + 1) * 1000};
         exporter.WriteStep(std::move(step));
     }
+    EXPECT_EQ(windows.size(), 2U);
     exporter.Flush();
-    EXPECT_EQ(windows, (decltype(windows){{1, 2}, {3, 3}}));
+    EXPECT_EQ(windows, (decltype(windows){{3, 12}, {13, 22}, {33, 37}}));
+    EXPECT_EQ(files, (decltype(files){{3, 5, 8, 12}, {20}, {37}}));
     EXPECT_TRUE(std::filesystem::is_empty(outputDir));
 }
 
