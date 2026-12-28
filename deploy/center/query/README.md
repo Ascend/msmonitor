@@ -11,6 +11,12 @@ Grafana 和分析程序都可以使用 `QueryService`。服务通过中心的只
 
 ## 启动和检查
 
+查询服务在首次并行查询时根据 CPU 亲和性、cgroup v2 CPU 配额和内存预算确定聚合进程池上限。内存预算取物理内存和 cgroup 内存配额的较小值，预留 384 MiB 后按每进程 192 MiB 估算，至少保留一个执行槽位。实际内存用量随查询而变。单进程模式在调用线程内执行。
+
+进程数上限会被缓存，调整运行中容器的配额不会自动重建进程池。要应用新配额，需重启查询服务。
+
+每个查询服务实例共享一个进程池。同一个分块查询一次只排队申请一个空闲槽位，按申请顺序分配。已运行的分块完成时释放槽位，结果按提交顺序合并。HTTP 服务同时执行的请求数仍为 12。
+
 [启动独立中心](../../../docs/zh/install_guide/msmonitor_center.md)时，带 Grafana 的镜像自动启动查询服务。若只需查询，可在 `docker run` 的镜像名之前添加 `-e MSMONITOR_VISUALIZATION=0 -e MSMONITOR_QUERY=1`，并省略 Grafana 端口映射。`center` 构建目标也包含此能力，默认关闭。
 
 多租户模式用 `MSMONITOR_QUERY_TENANT` 指定一个已有租户 ID。兼容原有的 `MSMONITOR_GRAFANA_TENANT`，同时设置时两者必须相同。租户由中心启动配置决定，查询参数不能切换租户。

@@ -9,8 +9,11 @@ usage() {
     echo "       [--level l1|l2|l3|all]  (default l1)"
     echo "       [--port 28300] [--ranks '128 1024 ...'] [--steps 100] [--seed 42] [--end UNIX_MS]"
     echo "       [--runs 3] [--pages 1]  (0 pages for API only)"
+    echo "       [--period-ms 12292]  (milliseconds per training Step)"
+    echo "Optional limits: BENCH_CPUS, BENCH_MEMORY"
 }
 steps=100
+period_ms=12292
 runs=3
 pages=1
 backend=current
@@ -28,6 +31,7 @@ while (($#)); do
         --scenario) [[ $2 == scale ]] || exit 2 ;;
         --ranks) ranks=$2 ;;
         --steps) steps=$2 ;;
+        --period-ms) period_ms=$2 ;;
         --end) end=$2 ;;
         --runs) runs=$2 ;;
         --pages) pages=$2 ;;
@@ -45,7 +49,7 @@ else
 fi
 if [[ ! $level =~ ^(l1|l2|l3|all)$ || -z $image || ! $runs =~ ^[1-9][0-9]*$ || ! $pages =~ ^(0|[1-9][0-9]*)$ ||
       ! $GRAFANA_PORT =~ ^[1-9][0-9]*$ || ! $steps =~ ^[1-9][0-9]*$ ||
-      ! $end =~ ^[1-9][0-9]*$ || ! $seed =~ ^-?[0-9]+$ ||
+      ! $end =~ ^[1-9][0-9]*$ || ! $period_ms =~ ^[1-9][0-9]*$ || ! $seed =~ ^-?[0-9]+$ ||
       ! $ranks =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ||
       ( $mode != performance && $mode != demo ) || ( $mode == demo && $ranks == *" "* ) ]]; then
     usage >&2
@@ -73,9 +77,10 @@ if [[ $backend == current ]]; then
            -v "$(realpath "$out/server.py"):/opt/msmonitor-visualization/backend/server.py:ro")
 fi
 host=http://127.0.0.1:$GRAFANA_PORT
-cpus=$(nproc)
-if ((cpus > 12)); then cpus=12; fi
-cid=$(docker run -d --rm --cpus "${BENCH_CPUS:-$cpus}" --memory "${BENCH_MEMORY:-32g}" -p "127.0.0.1:$GRAFANA_PORT:3000" \
+limits=()
+if [[ -n ${BENCH_CPUS:-} ]]; then limits+=(--cpus "$BENCH_CPUS"); fi
+if [[ -n ${BENCH_MEMORY:-} ]]; then limits+=(--memory "$BENCH_MEMORY"); fi
+cid=$(docker run -d --rm "${limits[@]}" -p "127.0.0.1:$GRAFANA_PORT:3000" \
     -e "MSMONITOR_GRAFANA_PUBLIC_ORIGIN=$host" "${mount[@]}" "$image" --remote-write-url http://127.0.0.1:28443)
 trap 'docker stop "$cid" >/dev/null' EXIT
 docker inspect "$cid" --format '{{.Image}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' > "$out/environment.txt"
@@ -91,7 +96,8 @@ for i in {1..90}; do
 done
 curl -fsS "$host/api/health" >/dev/null
 generate() {
-    docker exec "$cid" python /tmp/generate.py --import-local --level "$level" --job "s$1" --ranks "$1" --seed "$seed" "${@:2}"
+    docker exec "$cid" python /tmp/generate.py --import-local --level "$level" --job "s$1" --ranks "$1" \
+        --period-ms "$period_ms" --seed "$seed" "${@:2}"
 }
 for n in "${sizes[@]}"; do
     echo "Importing $level, $n ranks, $steps steps"

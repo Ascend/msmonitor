@@ -46,8 +46,8 @@ def options(argv=None):
         a.steps = 0
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+", a.job):
         p.error("invalid job")
-    if not 1 <= a.ranks <= 64000 or min(a.per_node, a.period_ms, a.beat_ms) <= 0:
-        p.error("expected 1..64000 ranks and positive node size and intervals")
+    if not 1 <= a.ranks <= 100000 or min(a.per_node, a.period_ms, a.beat_ms) <= 0:
+        p.error("expected 1..100000 ranks and positive node size and intervals")
     if not 0 <= a.jitter < 1 or a.beats < 0 or (a.beats == 0 if a.heartbeat_only else a.steps <= 0):
         p.error("invalid jitter or sample count")
     return a

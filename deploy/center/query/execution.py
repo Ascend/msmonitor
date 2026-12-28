@@ -13,14 +13,13 @@
 import logging
 import os
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from functools import lru_cache
-from itertools import islice, repeat
 from multiprocessing import current_process, get_context, parent_process
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 from time import monotonic, time
 
 from .prometheus import Prometheus
@@ -81,13 +80,15 @@ def worker_count():
             cpus = min(cpus, max(1, int(quota) // int(period)))
     except (OSError, ValueError) as error:
         logging.debug("Could not read cgroup cpu limit: %s", error)
+    # Use physical memory as the budget on hosts without a cgroup memory limit.
+    memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     try:
-        # Keep room for the HTTP process and sibling services in small center containers.
-        limit = int(Path("/sys/fs/cgroup/memory.max").read_text(encoding="ascii"))
-        cpus = min(cpus, max(1, (limit // (1024 * 1024) - 384) // 192))
+        limit = Path("/sys/fs/cgroup/memory.max").read_text(encoding="ascii").strip()
+        if limit != "max":
+            memory = min(memory, int(limit))
     except (OSError, ValueError) as error:
         logging.debug("Could not read cgroup memory limit: %s", error)
-    return min(8, cpus)
+    return min(cpus, max(1, (memory // (1024 * 1024) - 384) // 192))
 
 
 def run_partition(worker, url, args):
@@ -104,11 +105,38 @@ def watch_parent():
     Thread(target=exit_with_parent, daemon=True).start()
 
 
+class _FairSlots:
+    """Bound submitted partitions across queries. Each producer queues one ticket at a time."""
+
+    def __init__(self, capacity):
+        self.free = capacity
+        self.waiters = deque()
+        self.condition = Condition()
+
+    def acquire(self):
+        ticket = object()
+        with self.condition:
+            self.waiters.append(ticket)
+            try:
+                self.condition.wait_for(lambda: self.free and self.waiters[0] is ticket)
+                self.free -= 1
+            finally:
+                self.waiters.remove(ticket)
+                if self.free:
+                    self.condition.notify_all()
+
+    def release(self, _future=None):
+        with self.condition:
+            self.free += 1
+            self.condition.notify_all()
+
+
 class RankWorkers:
     def __init__(self, prom):
         self.prom = prom
         self.pool = None
         self.pool_lock = Lock()
+        self.slots = None
 
     def map(self, worker, batches, *, parallel=True):
         batches = iter(batches)
@@ -122,17 +150,33 @@ class RankWorkers:
                 self.pool = ProcessPoolExecutor(
                     max_workers=workers, mp_context=get_context("spawn"), initializer=watch_parent
                 )
-            pool = self.pool
+                self.slots = _FairSlots(workers)
+            pool, slots = self.pool, self.slots
+        pending = deque()
         try:
-            # Executor.map on Python 3.12 submits its whole input eagerly.
-            while window := tuple(islice(batches, 2 * workers)):
-                yield from pool.map(run_partition, repeat(worker), repeat(self.prom.url), window)
+            # Refill on completion, preserving merge order and bounding buffered results.
+            for args in batches:
+                slots.acquire()
+                try:
+                    future = pool.submit(run_partition, worker, self.prom.url, args)
+                except BaseException:
+                    slots.release()
+                    raise
+                future.add_done_callback(slots.release)
+                pending.append(future)
+                while pending and (len(pending) >= 2 * workers or pending[0].done()):
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
         except BrokenProcessPool:
             with self.pool_lock:
                 if self.pool is pool:
                     self.pool = None
                     pool.shutdown(wait=False, cancel_futures=True)
             raise
+        finally:
+            for future in pending:
+                future.cancel()
 
     def close(self):
         with self.pool_lock:

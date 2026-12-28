@@ -399,6 +399,8 @@ docker run -d --name "$NAME" --restart unless-stopped --stop-timeout 45 \
 
 **首次启动只执行以下一条命令。** 默认容器名为 `msmonitor-center`。如需更名，在所选命令前加 `NAME=my-center`，后续执行脚本时也加上该设置，Docker 命令中的容器名相应改为 `my-center`。
 
+查询服务根据可用 CPU 和内存自动确定聚合进程数上限。
+
 - **只创建租户 10**
 
   ```bash
