@@ -27,6 +27,7 @@
 #include <thread>
 #include <utility>
 
+#include "JsonRecord.h"
 #include "ProcessHeartbeat.h"
 #include "ProcessRunnerDetail.h"
 #include "ProcessTimeUtil.h"
@@ -89,7 +90,7 @@ class RankWorker
         options.recursiveInput = false;
         options.onLiveStep = [&firstStepComplete](const process::StepDataOutput &) { firstStepComplete.store(true); };
         analyser_ = std::make_unique<process::StepDataAnalyser>(
-            options, [this](const nlohmann::json &record) { ReadGroups(record); });
+            options, [this](const process::JsonRecord &record) { ReadGroups(record); });
         if (config.enableMetric && config.writeMetric)
         {
             metricExporter_ = std::make_unique<process::LocalMetricExporter>(config.jobId, config.metricStepsPerFile,
@@ -175,42 +176,49 @@ class RankWorker
     }
 
    private:
-    void ReadGroups(const nlohmann::json &record)
+    void ReadGroups(const process::JsonRecord &record)
     {
-        if (record.at("kind") != "parallel_group_info" || rank_ < 0)
+        if (rank_ < 0 || !yyjson_equals_str(record.Get("kind"), process::ProcessConstants::ParallelGroupInfoKind))
         {
             return;
         }
-        const auto value = record.find("value");
-        const auto timestamp = record.find("timestamp_ns");
-        if (value == record.end() || !value->is_string() ||
-            (timestamp != record.end() && !timestamp->is_number_unsigned()))
+        const auto *value = record.Get("value");
+        const auto *timestamp = record.Get("timestamp_ns");
+        if (!yyjson_is_str(value) || (timestamp && !yyjson_is_uint(timestamp)))
         {
             return;
         }
-        auto groups = nlohmann::json::parse(value->get_ref<const std::string &>(), nullptr, false);
-        if (!groups.is_object() || groups.empty())
+        const auto doc = process::JsonRecord::Parse({yyjson_get_str(value), yyjson_get_len(value)});
+        const auto *groups = yyjson_doc_get_root(doc.get());
+        if (yyjson_obj_size(groups) == 0)
         {
             return;
         }
         process::GroupSnapshot snapshot{};
         // Stop records have no capture timestamp. Use the observation time for their membership sample.
-        snapshot.timestampMs = timestamp == record.end() ? std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                               std::chrono::system_clock::now().time_since_epoch())
-                                                               .count()
-                                                         : timestamp->get<std::uint64_t>() / 1000000;
-        for (const auto &[id, group] : groups.items())
+        snapshot.timestampMs = timestamp ? static_cast<std::int64_t>(yyjson_get_uint(timestamp) / 1000000)
+                                         : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::system_clock::now().time_since_epoch())
+                                               .count();
+        auto entries = yyjson_obj_iter_with(groups);
+        while (auto *id = yyjson_obj_iter_next(&entries))
         {
-            if (!group.is_object() || !group.contains("global_ranks") || !group.at("global_ranks").is_array() ||
-                !group.contains("group_name") || !group.at("group_name").is_string() ||
-                group.at("group_name").get_ref<const std::string &>().empty())
+            const auto *group = yyjson_obj_iter_get_val(id);
+            const auto *name = yyjson_obj_get(group, "group_name");
+            const auto *ranks = yyjson_obj_get(group, "global_ranks");
+            if (!yyjson_is_str(name) || yyjson_get_len(name) == 0 || !yyjson_is_arr(ranks))
             {
                 continue;
             }
-            const auto &members = group.at("global_ranks");
-            if (std::find(members.begin(), members.end(), rank_) != members.end())
+            auto members = yyjson_arr_iter_with(ranks);
+            while (const auto *member = yyjson_arr_iter_next(&members))
             {
-                snapshot.names[id] = group.value("group_name", "");
+                if (yyjson_is_uint(member) && yyjson_get_uint(member) == static_cast<std::uint64_t>(rank_))
+                {
+                    const std::string key(yyjson_get_str(id), yyjson_get_len(id));
+                    snapshot.names[key].assign(yyjson_get_str(name), yyjson_get_len(name));
+                    break;
+                }
             }
         }
         if (snapshot.names.empty() || snapshot.timestampMs <= 0 || snapshot.names == knownGroups_)

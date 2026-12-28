@@ -7,6 +7,11 @@ option(MSMONITOR_BUILD_PROCESS_RUNNER "Build the complete process runtime" OFF)
 option(MSMONITOR_BUILD_REMOTE_WRITE "Build the HTTP Remote Write transport" OFF)
 option(MSMONITOR_BUILD_TRACE "Build Chrome Trace and MindStudio DB export" OFF)
 
+# The standalone and UT builds do not inherit the plugin's compile options.
+if(NOT DEFINED MSMONITOR_COMPILE_OPTIONS)
+    set(MSMONITOR_COMPILE_OPTIONS -fstack-protector-all -ftrapv)
+endif()
+
 # Reuse the collector glog target/libraries, or find an installed glog package.
 if(NOT TARGET glog::glog AND NOT glog_LIBRARIES)
     find_package(glog CONFIG REQUIRED)
@@ -14,6 +19,7 @@ endif()
 
 add_library(msmonitor_process_core STATIC Processor.cpp JsonlReader.cpp StepDataAnalyser.cpp StepAnalysis.cpp
     metric/DurationStats.cpp metric/StepMetricExporter.cpp)
+target_compile_options(msmonitor_process_core PRIVATE ${MSMONITOR_COMPILE_OPTIONS})
 target_compile_features(msmonitor_process_core PUBLIC cxx_std_17)
 target_include_directories(msmonitor_process_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(msmonitor_process_core PUBLIC Threads::Threads)
@@ -23,15 +29,17 @@ else()
     target_link_libraries(msmonitor_process_core PUBLIC ${glog_LIBRARIES})
 endif()
 
-if(NOT TARGET nlohmann_json::nlohmann_json AND NOT nlohmannjson_FOUND)
-    find_package(nlohmann_json 3.12.0 CONFIG REQUIRED)
-endif()
-if(TARGET nlohmann_json::nlohmann_json)
-    target_link_libraries(msmonitor_process_core PUBLIC nlohmann_json::nlohmann_json)
+if(yyjson_SOURCES)
+    enable_language(C)
+    target_sources(msmonitor_process_core PRIVATE ${yyjson_SOURCES})
+else()
+    find_package(yyjson CONFIG REQUIRED)
+    target_link_libraries(msmonitor_process_core PUBLIC yyjson::yyjson)
 endif()
 
 if(MSMONITOR_BUILD_PROCESS_RUNNER OR MSMONITOR_BUILD_REMOTE_WRITE)
     add_library(msmonitor_remote_write STATIC metric/PrometheusRemoteWrite.cpp metric/StepMetricReporter.cpp)
+    target_compile_options(msmonitor_remote_write PRIVATE ${MSMONITOR_COMPILE_OPTIONS})
     if(MSMONITOR_BUILD_PROCESS_RUNNER)
         # A standalone runner build also uses the wheel's bundled versions.
         if(NOT TARGET CURL::libcurl OR NOT TARGET snappy)
@@ -56,6 +64,7 @@ if(MSMONITOR_BUILD_PROCESS_RUNNER OR MSMONITOR_BUILD_TRACE)
         CACHE FILEPATH "SQLite amalgamation for the trace exporter")
     add_library(msmonitor_trace STATIC trace/StepTraceExporter.cpp trace/ChromeTraceWriter.cpp
         trace/MindStudioDbWriter.cpp ../ipc_monitor/db/DataBase.cpp)
+    target_compile_options(msmonitor_trace PRIVATE ${MSMONITOR_COMPILE_OPTIONS})
     target_include_directories(msmonitor_trace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../ipc_monitor")
     target_link_libraries(msmonitor_trace PUBLIC msmonitor_process_core)
 
@@ -75,7 +84,7 @@ endif()
 
 if(MSMONITOR_BUILD_PROCESS_RUNNER)
     add_library(msmonitor_process STATIC ProcessRunner.cpp ProcessHeartbeat.cpp)
-    target_compile_options(msmonitor_process PRIVATE -fstack-protector-all -ftrapv)
+    target_compile_options(msmonitor_process PRIVATE ${MSMONITOR_COMPILE_OPTIONS})
     target_link_libraries(msmonitor_process
         PUBLIC msmonitor_process_core
         PRIVATE msmonitor_trace msmonitor_remote_write)

@@ -56,14 +56,14 @@ std::uint64_t IntervalLength(const Intervals &intervals)
 namespace
 {
 // Match msprof's overlap classifier without dropping the original hardware events or operator statistics.
-bool IsCommunicationKernel(const nlohmann::json &data)
+bool IsCommunicationKernel(const JsonRecord &data)
 {
-    const auto it = data.find("name");
-    if (it == data.end() || !it->is_string())
+    const auto value = data.Get("name");
+    if (!yyjson_is_str(value))
     {
         return false;
     }
-    const std::string_view name = it->get_ref<const std::string &>();
+    const std::string_view name(yyjson_get_str(value), yyjson_get_len(value));
     const auto endsWith = [name](std::string_view suffix)
     { return name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix; };
     return endsWith("AicpuKernel") || endsWith("AivKernel");
@@ -136,13 +136,13 @@ std::shared_ptr<const StepAnalysis> AnalyseStepIntervals(const StepDataOutput &s
     auto result = std::make_shared<StepAnalysis>();
     for (const auto &event : step.events)
     {
-        const auto kind = event->data.value("kind", "");
-        if ((kind != "Kernel" && kind != "Communication") || !event->data.contains("deviceId") ||
+        const auto kind = event->data.StringView("kind", "");
+        if ((kind != "Kernel" && kind != "Communication") || !event->data.Get("deviceId") ||
             (kind == "Kernel" && IsCommunicationKernel(event->data)))
         {
             continue;
         }
-        auto &device = result->devices[event->data.at("deviceId").get<std::uint64_t>()];
+        auto &device = result->devices[event->data.Uint("deviceId")];
         const Interval interval{std::max(event->startNs, step.boundary.startNs),
                                 std::min(event->endNs, step.boundary.endNs)};
         // These are observed Kernel/Communication activity scopes, not hardware utilization.

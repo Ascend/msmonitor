@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <nlohmann/json.hpp>
 
 #include "ProcessStages.h"
 
@@ -26,9 +25,9 @@ namespace msmonitor::process
 class StepDataAnalyser final : public StepAnalyser
 {
    public:
-    explicit StepDataAnalyser(Options options, std::function<void(const nlohmann::json &)> metadataSink = {});
+    explicit StepDataAnalyser(Options options, std::function<void(const JsonRecord &)> metadataSink = {});
     StepDataAnalyser(Options options, StepMarkerDecoder decodeStep,
-                     std::function<void(const nlohmann::json &)> metadataSink = {});
+                     std::function<void(const JsonRecord &)> metadataSink = {});
     ~StepDataAnalyser() override;
     StepDataAnalyser(const StepDataAnalyser &) = delete;
     StepDataAnalyser &operator=(const StepDataAnalyser &) = delete;

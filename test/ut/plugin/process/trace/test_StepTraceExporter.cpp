@@ -9,8 +9,10 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <sstream>
 
+#include "../JsonTestUtils.h"
 #include "trace/StepTraceExporter.h"
 #include "trace/TraceWriters.h"
 
@@ -67,8 +69,7 @@ TEST_F(StepTraceExporterTest, PublishesFullTraceBeforeFlushAndRetainsNewestFiles
     StepTraceExporter exporter(traceOptions);
     StepTraceExporter otherRank(traceOptions);
     const auto &output = traceOptions.outputDir;
-    const auto crossing =
-        std::make_shared<StepEvent>(StepEvent{1500, 2500, {{"kind", "Marker"}, {"name", "crossing"}}});
+    const auto crossing = test::MakeEvent(1500, 2500, {{"kind", "Marker"}, {"name", "crossing"}});
     const auto writeStep = [&](std::uint64_t id, std::int64_t rank = 2)
     {
         auto step = std::make_shared<StepDataOutput>();
@@ -152,6 +153,30 @@ TEST_F(StepTraceExporterTest, StreamsRankWindowsWithoutIntermediateFiles)
     EXPECT_TRUE(std::filesystem::is_empty(outputDir));
 }
 
+TEST_F(StepTraceExporterTest, PreservesEscapedNamesNestedArgumentsAndExactIds)
+{
+    auto step = std::make_shared<StepDataOutput>();
+    step->rank = 2;
+    step->boundary = {1, 100, 200};
+    const nlohmann::json record{{"kind", "API"},
+                                {"threadId", 2},
+                                {"name", std::string("a\0b\n\"", 5)},
+                                {"detail", {{"id", 18446744073709551615ULL}, {"flags", {true, false}}}}};
+    step->events.push_back(test::MakeEvent(110, 130, record));
+    auto largeRecord = record;
+    largeRecord["detail"]["payload"] = std::string(8192, 'x');
+    step->events.push_back(test::MakeEvent(135, 145, largeRecord));
+    std::ostringstream out;
+    WriteChromeTrace({step}, out, {});
+    const auto trace = nlohmann::json::parse(out.str());
+    const auto &events = trace.at("traceEvents");
+    ASSERT_GE(events.size(), 2U);
+    EXPECT_EQ(events.back().at("args"), largeRecord);
+    const auto &event = events.at(events.size() - 2);
+    EXPECT_EQ(event.at("name"), record.at("name"));
+    EXPECT_EQ(event.at("args"), record);
+}
+
 TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
 {
     TraceOptions options;
@@ -161,13 +186,13 @@ TEST_F(StepTraceExporterTest, WritesMindStudioDbWithStepAndDeviceEvents)
     auto step = std::make_shared<StepDataOutput>();
     step->rank = 2;
     step->boundary = {7, 100, 200};
-    step->events.push_back(std::make_shared<StepEvent>(StepEvent{115, 125, {{"kind", "FutureActivity"}}}));
-    step->events.push_back(std::make_shared<StepEvent>(
-        StepEvent{120, 180, {{"kind", "Marker"}, {"sourceKind", "Device"}, {"deviceId", 0}, {"streamId", 3}}}));
-    step->events.push_back(std::make_shared<StepEvent>(StepEvent{
-        130, 150, {{"kind", "Kernel"}, {"name", "Add"}, {"type", "KERNEL_AICORE"}, {"deviceId", 0}, {"streamId", 4}}}));
-    step->events.push_back(std::make_shared<StepEvent>(
-        StepEvent{140, 160, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 5}}}));
+    step->events.push_back(test::MakeEvent(115, 125, {{"kind", "FutureActivity"}}));
+    step->events.push_back(
+        test::MakeEvent(120, 180, {{"kind", "Marker"}, {"sourceKind", "Device"}, {"deviceId", 0}, {"streamId", 3}}));
+    step->events.push_back(test::MakeEvent(
+        130, 150, {{"kind", "Kernel"}, {"name", "Add"}, {"type", "KERNEL_AICORE"}, {"deviceId", 0}, {"streamId", 4}}));
+    step->events.push_back(test::MakeEvent(
+        140, 160, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 5}}));
     exporter.WriteStep(step);
 
     const auto path = FindTraceFile(outputDir / "step_7", 2, ".db");
@@ -200,9 +225,8 @@ TEST_F(StepTraceExporterTest, PreservesSingleActivityAndMarkerWithoutOverlapTrac
         auto step = std::make_shared<StepDataOutput>();
         step->rank = 0;
         step->boundary = {7, 100, 200};
-        step->events = {
-            std::make_shared<StepEvent>(StepEvent{100, 200, {{"kind", "Marker"}, {"name", "step 7"}, {"deviceId", 0}}}),
-            std::make_shared<StepEvent>(StepEvent{110, 150, {{"kind", kind}, {"deviceId", 0}, {"streamId", 1}}})};
+        step->events = {test::MakeEvent(100, 200, {{"kind", "Marker"}, {"name", "step 7"}, {"deviceId", 0}}),
+                        test::MakeEvent(110, 150, {{"kind", kind}, {"deviceId", 0}, {"streamId", 1}})};
         std::ostringstream output;
         WriteChromeTrace({step}, output, {});
         const auto trace = nlohmann::json::parse(output.str());
@@ -229,8 +253,7 @@ TEST_F(StepTraceExporterTest, KeepsSameStreamOnDifferentDevicesSeparate)
     step->boundary = {1, 100, 200};
     for (unsigned device : {0, 1, 64})
     {
-        step->events.push_back(std::make_shared<StepEvent>(
-            StepEvent{110, 130, {{"kind", "Kernel"}, {"deviceId", device}, {"streamId", 2}}}));
+        step->events.push_back(test::MakeEvent(110, 130, {{"kind", "Kernel"}, {"deviceId", device}, {"streamId", 2}}));
     }
     std::ostringstream output;
     WriteChromeTrace({step}, output, {});
@@ -260,8 +283,8 @@ TEST_F(StepTraceExporterTest, GroupsChromeTraceByHardwareStreamAndCommunicationG
     auto step = std::make_shared<StepDataOutput>();
     step->rank = 2;
     step->boundary = {7, 100, 200};
-    const auto addEvent = [&](std::uint64_t start, std::uint64_t end, nlohmann::json data)
-    { step->events.push_back(std::make_shared<StepEvent>(StepEvent{start, end, std::move(data)})); };
+    const auto addEvent = [&](std::uint64_t start, std::uint64_t end, const nlohmann::json &data)
+    { step->events.push_back(test::MakeEvent(start, end, data)); };
     exporter.UpdateGroups({{{"a", "tp"}}, 123});
     addEvent(100, 190, {{"kind", "Marker"}, {"name", "host"}, {"processId", 12}, {"threadId", 34}});
     addEvent(100, 200, {{"kind", "Marker"}, {"name", "device"}, {"deviceId", 0}, {"streamId", 64}, {"domain", "test"}});

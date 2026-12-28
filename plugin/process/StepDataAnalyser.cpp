@@ -38,25 +38,25 @@ enum EventSide : std::size_t
     SideCount
 };
 
-EventSide GetEventSide(const nlohmann::json &data)
+EventSide GetEventSide(const JsonRecord &data)
 {
-    const auto source = data.find("sourceKind");
-    if (source == data.end())
+    const auto source = data.Get("sourceKind");
+    if (!source)
     {
-        return data.contains("deviceId") ? Device : Host;
+        return data.Get("deviceId") ? Device : Host;
     }
-    return *source == "Device" ? Device : Host;
+    return yyjson_equals_str(source, "Device") ? Device : Host;
 }
 
 std::optional<StepBoundary> DecodeStepMarker(const StepEvent &event)
 {
     const auto &data = event.data;
-    const auto source = data.value("sourceKind", "");
-    if ((source != "Device" && source != "Host") || data.value("domain", "") != "default")
+    const auto source = data.StringView("sourceKind", "");
+    if ((source != "Device" && source != "Host") || data.StringView("domain", "") != "default")
     {
         return {};
     }
-    const auto name = data.value("name", "");
+    const auto name = data.StringView("name", "");
     constexpr std::string_view prefix{"step "};
     if (name.rfind(prefix, 0) != 0)
     {
@@ -74,18 +74,8 @@ std::optional<StepBoundary> DecodeStepMarker(const StepEvent &event)
 
 std::optional<std::uint64_t> MarkerId(const StepEventPtr &event)
 {
-    const auto id = event->data.find("id");
-    return id != event->data.end() && id->is_number_unsigned() ? std::optional{id->get<std::uint64_t>()} : std::nullopt;
-}
-
-std::uint64_t ReadTimestamp(const nlohmann::json &data, const char *key)
-{
-    const auto &value = data.at(key);
-    if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<std::int64_t>() < 0))
-    {
-        throw std::runtime_error(std::string("invalid timestamp: ") + key);
-    }
-    return value.get<std::uint64_t>();
+    const auto id = event->data.Get("id");
+    return yyjson_is_uint(id) ? std::optional{yyjson_get_uint(id)} : std::nullopt;
 }
 
 // Treat instantaneous markers as points in a half-open step interval.
@@ -149,19 +139,19 @@ struct StepDataAnalyser::Impl
         }
     };
 
-    Impl(Options config, StepMarkerDecoder decoder, std::function<void(const nlohmann::json &)> metadataSink)
+    Impl(Options config, StepMarkerDecoder decoder, std::function<void(const JsonRecord &)> metadataSink)
         : options_(std::move(config)), decodeStep_(std::move(decoder)), metadataSink_(std::move(metadataSink))
     {
     }
 
     bool ProcessLine(const JsonlLine &line)
     {
-        if (line.text.find_first_not_of(" \t\r\n") == std::string::npos)
+        if (line.text.find_first_not_of(" \t\r\n") == std::string_view::npos)
         {
             return false;
         }
-        auto data = nlohmann::json::parse(line.text);
-        const auto kind = data.at(ProcessConstants::KindKey).get<std::string>();
+        JsonRecord data(line.text);
+        const auto kind = data.StringView(ProcessConstants::KindKey);
         if (kind == ProcessConstants::RankDeviceMapKind || kind == ProcessConstants::ParallelGroupInfoKind)
         {
             if (metadataSink_)
@@ -170,11 +160,11 @@ struct StepDataAnalyser::Impl
             }
             VLOG(1) << "Process received non-timed metadata, kind: " << kind << ", rank: " << options_.rank;
             // JsonlProcessManager::RunPostTask writes this after the last activity records.
-            return kind == ProcessConstants::RankDeviceMapKind && data.contains("rank") &&
-                   data.at("rank") == options_.rank && data.contains("device") && data.at("device").is_array();
+            return kind == ProcessConstants::RankDeviceMapKind && yyjson_is_int(data.Get("rank")) &&
+                   yyjson_get_sint(data.Get("rank")) == options_.rank && yyjson_is_arr(data.Get("device"));
         }
-        const auto start = ReadTimestamp(data, ProcessConstants::StartNsKey);
-        const auto end = ReadTimestamp(data, ProcessConstants::EndNsKey);
+        const auto start = data.Uint(ProcessConstants::StartNsKey);
+        const auto end = data.Uint(ProcessConstants::EndNsKey);
         if (end < start)
         {
             throw std::runtime_error("event end precedes start");
@@ -451,7 +441,7 @@ struct StepDataAnalyser::Impl
 
     Options options_;
     StepMarkerDecoder decodeStep_;
-    std::function<void(const nlohmann::json &)> metadataSink_;
+    std::function<void(const JsonRecord &)> metadataSink_;
     std::array<Lane, SideCount> lanes_;
     std::map<std::uint64_t, PendingStep> steps_;
     std::optional<std::uint64_t> publishedStep_;
@@ -460,13 +450,13 @@ struct StepDataAnalyser::Impl
     std::chrono::steady_clock::time_point lastInput_{};
 };
 
-StepDataAnalyser::StepDataAnalyser(Options options, std::function<void(const nlohmann::json &)> metadataSink)
+StepDataAnalyser::StepDataAnalyser(Options options, std::function<void(const JsonRecord &)> metadataSink)
     : StepDataAnalyser(std::move(options), DecodeStepMarker, std::move(metadataSink))
 {
 }
 
 StepDataAnalyser::StepDataAnalyser(Options options, StepMarkerDecoder decodeStep,
-                                   std::function<void(const nlohmann::json &)> metadataSink)
+                                   std::function<void(const JsonRecord &)> metadataSink)
 {
     if (options.rank < ProcessConstants::Unranked || !options.maxBufferedInputBytes || !options.quietBatches ||
         !decodeStep)

@@ -10,6 +10,7 @@
 #include <future>
 #include <iterator>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -60,7 +61,7 @@ class RecordingAnalyser final : public StepAnalyser
     std::int64_t Rank() const override { return rank; }
     bool ProcessLine(const JsonlLine &line) override
     {
-        lines.push_back(line.text);
+        lines.emplace_back(line.text);
         if (onLine)
         {
             onLine();
@@ -216,6 +217,28 @@ TEST_F(ProcessorTest, ReadsSelectedRankInOrderAndDrainsBothExporters)
     EXPECT_EQ(analyser.lines, (std::vector<std::string>{"{\"id\":1}", "{\"id\":2}", "{\"id\":3}"}));
     EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2, 3}));
     EXPECT_EQ(trace.steps, metrics.steps);
+}
+
+TEST(JsonRecordTest, DistinguishesSyntaxErrorsFromNonObjectRecords)
+{
+    try
+    {
+        JsonRecord invalid("{]");
+        FAIL() << "malformed object accepted";
+    }
+    catch (const std::runtime_error &e)
+    {
+        EXPECT_EQ(std::string(e.what()).find("invalid JSON at byte 1: "), 0U);
+    }
+    try
+    {
+        JsonRecord array("[]");
+        FAIL() << "array accepted";
+    }
+    catch (const std::runtime_error &e)
+    {
+        EXPECT_STREQ(e.what(), "expected a JSON object");
+    }
 }
 
 TEST_F(ProcessorTest, RejectsNullStep)
@@ -374,9 +397,9 @@ TEST_F(ProcessorTest, EndsEachCollectionAtItsRankFooterEvenWhenStopPrecedesTheLa
                               "\n");
     StepDataAnalyser stepAnalyser(
         options,
-        [&](const nlohmann::json &metadata)
+        [&](const JsonRecord &metadata)
         {
-            if (metadata.at("kind") == "parallel_group_info")
+            if (metadata.String("kind") == "parallel_group_info")
             {
                 // The current snapshot ends at 42. The writer then appends, rotates and starts a new collection.
                 Append(file, marker(43) + marker(44) + marker(45));
@@ -406,7 +429,7 @@ TEST_F(ProcessorTest, EndsEachCollectionAtItsRankFooterEvenWhenStopPrecedesTheLa
         if (step.boundary.stepId == 45)
         {
             ASSERT_EQ(step.ownedEvents.size(), 1U);
-            EXPECT_EQ(step.ownedEvents.front()->data.at("name"), "late");
+            EXPECT_EQ(step.ownedEvents.front()->data.String("name"), "late");
         }
     };
     processor.RequestOutputFlush(1);
@@ -494,7 +517,7 @@ TEST_F(ProcessorTest, KeepsStepLikeUserRangeWithoutCreatingBoundary)
     EXPECT_EQ(steps.front()->boundary.stepId, 7U);
     ASSERT_EQ(steps.front()->events.size(), 2U);
     EXPECT_TRUE(std::any_of(steps.front()->events.begin(), steps.front()->events.end(),
-                            [](const auto &event) { return event->data.at("name") == "step warmup"; }));
+                            [](const auto &event) { return event->data.String("name") == "step warmup"; }));
 }
 
 TEST_F(ProcessorTest, EmptyPollBetweenWriterFlushesKeepsStepOpen)
@@ -594,8 +617,8 @@ TEST_F(ProcessorTest, UsesSeparateHostAndDeviceWindowsForPairedSteps)
     EXPECT_EQ(steps[1]->hostBoundary->startNs, 180U);
     ASSERT_EQ(steps[0]->ownedEvents.size(), 1U);
     ASSERT_EQ(steps[1]->ownedEvents.size(), 1U);
-    EXPECT_EQ(steps[0]->ownedEvents.front()->data.at("name"), "npu");
-    EXPECT_EQ(steps[1]->ownedEvents.front()->data.at("name"), "cpu");
+    EXPECT_EQ(steps[0]->ownedEvents.front()->data.String("name"), "npu");
+    EXPECT_EQ(steps[1]->ownedEvents.front()->data.String("name"), "cpu");
 }
 
 TEST_F(ProcessorTest, FallsBackToHostWindowWithoutDeviceMarker)
@@ -615,7 +638,7 @@ TEST_F(ProcessorTest, FallsBackToHostWindowWithoutDeviceMarker)
     EXPECT_EQ(steps[0]->boundary.startNs, 80U);
     EXPECT_EQ(steps[0]->boundary.endNs, 180U);
     ASSERT_EQ(steps[0]->ownedEvents.size(), 1U);
-    EXPECT_EQ(steps[0]->ownedEvents.front()->data.at("name"), "cpu");
+    EXPECT_EQ(steps[0]->ownedEvents.front()->data.String("name"), "cpu");
 }
 
 TEST_F(ProcessorTest, DoesNotPairConflictingMarkerIds)
@@ -632,7 +655,7 @@ TEST_F(ProcessorTest, DoesNotPairConflictingMarkerIds)
     EXPECT_FALSE(steps[0]->hostBoundary);
     EXPECT_EQ(steps[0]->boundary.startNs, 100U);
     ASSERT_EQ(steps[0]->events.size(), 1U);
-    EXPECT_EQ(steps[0]->events.front()->data.at("sourceKind"), "Device");
+    EXPECT_EQ(steps[0]->events.front()->data.String("sourceKind"), "Device");
 }
 
 TEST_F(ProcessorTest, FollowsAppendsAndRotatedFilesUntilStopped)
@@ -956,16 +979,19 @@ TEST_F(ProcessorTest, LateAppendCompletesReportedTailAtOriginalLineNumber)
     const std::string file = "msmonitor_10_100_2.jsonl";
     Append(file, "{\"id\":");
     JsonlReader reader(options);
-    std::vector<JsonlLine> lines;
-    const auto consume = [&](const JsonlLine &line) { lines.push_back(line); };
+    std::vector<std::string> lines;
+    const auto consume = [&](const JsonlLine &line)
+    {
+        EXPECT_EQ(line.lineNumber, 1U);
+        lines.emplace_back(line.text);
+    };
     EXPECT_TRUE(reader.Poll(consume, true).hasPartialLine);
     EXPECT_TRUE(reader.Poll(consume, true).incompleteTail);
     EXPECT_TRUE(lines.empty());
     Append(file, "42}\n");
     EXPECT_FALSE(reader.Poll(consume, true).incompleteTail);
     ASSERT_EQ(lines.size(), 1U);
-    EXPECT_EQ(lines.front().text, "{\"id\":42}");
-    EXPECT_EQ(lines.front().lineNumber, 1U);
+    EXPECT_EQ(lines.front(), "{\"id\":42}");
 }
 
 TEST_F(ProcessorTest, CollectStopReportsTruncatedTailAfterDrainingAndAcceptsNextCollection)

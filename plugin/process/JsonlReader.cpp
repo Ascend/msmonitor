@@ -296,12 +296,12 @@ void JsonlReader::EmitCompleteLines(const std::filesystem::path &file, Cursor &c
         {
             throw std::runtime_error("JSONL line too large: " + file.string());
         }
-        auto line = cursor.pending.substr(begin, end - begin);
+        std::string_view line(cursor.pending.data() + begin, end - begin);
         if (!line.empty() && line.back() == '\r')
         {
-            line.pop_back();
+            line.remove_suffix(1);
         }
-        consume({file, ++cursor.line, std::move(line)});
+        consume({file, ++cursor.line, line});
         begin = end + 1;
     }
     cursor.pending.erase(0, begin);
@@ -316,7 +316,7 @@ void JsonlReader::CheckTail(const std::filesystem::path &file, Cursor &cursor, c
 {
     if (!cursor.partialSince)
     {
-        if (!nlohmann::json::accept(cursor.pending))
+        if (!JsonRecord::Parse(cursor.pending))
         {
             cursor.partialSince = std::chrono::steady_clock::now();
             return;
@@ -326,7 +326,7 @@ void JsonlReader::CheckTail(const std::filesystem::path &file, Cursor &cursor, c
         {
             tail.pop_back();
         }
-        consume({file, ++cursor.line, std::move(tail)});
+        consume({file, ++cursor.line, tail});
         return;
     }
     // Let the flush fail after a quiet interval, but keep the prefix for a late append.
