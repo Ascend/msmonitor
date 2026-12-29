@@ -212,13 +212,13 @@ struct StepDataAnalyser::Impl
         }
         catch (const JsonRecord::Invalid &e)
         {
-            ++invalidRecords_;
-            if (invalidRecords_ <= 5 || invalidRecords_ % 1000 == 0)
+            ++stats_.invalid;
+            if (stats_.invalid <= 5 || stats_.invalid % 1000 == 0)
             {
                 kind = kind.substr(0, 64);
                 LOG(ERROR) << "Process skipped invalid record, rank: " << options_.rank << ", file: " << line.file
                            << ", line: " << line.lineNumber << ", kind: " << kind.substr(0, kind.find_first_of("\r\n"))
-                           << ", count: " << invalidRecords_ << ", reason: " << e.what();
+                           << ", count: " << stats_.invalid << ", reason: " << e.what();
             }
             return false;
         }
@@ -232,9 +232,17 @@ struct StepDataAnalyser::Impl
                                    : (lane.publishedEnd && start < *lane.publishedEnd && end <= *lane.publishedEnd);
         if (late)
         {
-            LOG(ERROR) << "Process skipped late record, rank: " << options_.rank << ", file: " << line.file
-                       << ", line: " << line.lineNumber << ", kind: " << kind << ", start_ns: " << start
-                       << ", end_ns: " << end;
+            ++stats_.late;
+            if (boundary)
+            {
+                LOG(ERROR) << "Process skipped late step marker, rank: " << options_.rank
+                           << ", step: " << boundary->stepId << ", last published: " << *publishedStep_;
+            }
+            else if (stats_.late <= 5 || stats_.late % 1000 == 0)
+            {
+                LOG(ERROR) << "Process skipped late record, rank: " << options_.rank << ", file: " << line.file
+                           << ", line: " << line.lineNumber << ", start_ns: " << start << ", end_ns: " << end;
+            }
             return false;
         }
         if (line.text.size() > options_.maxBufferedInputBytes - bufferedInputBytes_)
@@ -266,6 +274,7 @@ struct StepDataAnalyser::Impl
         const auto &boundary = marker.boundary;
         if (boundary.endNs <= boundary.startNs)
         {
+            ++stats_.invalidMarkers;
             LOG(ERROR) << "Process skipped invalid step marker, rank: " << options_.rank
                        << ", step: " << boundary.stepId;
             return false;
@@ -277,6 +286,7 @@ struct StepDataAnalyser::Impl
             if (current->boundary.startNs != boundary.startNs || current->boundary.endNs != boundary.endNs ||
                 MarkerId(current->event) != MarkerId(marker.event))
             {
+                ++stats_.invalidMarkers;
                 LOG(ERROR) << "Process skipped conflicting step marker, rank: " << options_.rank
                            << ", step: " << boundary.stepId << ", side: " << (side == Host ? "Host" : "Device");
             }
@@ -289,6 +299,7 @@ struct StepDataAnalyser::Impl
             const auto otherId = MarkerId(other->event);
             if (markerId && otherId && markerId != otherId)
             {
+                ++stats_.invalidMarkers;
                 LOG(ERROR) << "Process step marker IDs disagree, rank: " << options_.rank
                            << ", step: " << boundary.stepId << ", ignoring Host marker";
                 if (side == Host)
@@ -386,7 +397,19 @@ struct StepDataAnalyser::Impl
         {
             const auto first = steps_.begin();
             BuildAndPublishStep(first->second, boundaries, completion, emit);
-            publishedStep_ = first->first;
+            const auto id = first->first;
+            if (!stats_.published)
+            {
+                stats_.first = id;
+            }
+            else if (id - *publishedStep_ > 1)
+            {
+                stats_.missing += id - *publishedStep_ - 1;
+                LOG(ERROR) << "Process missing steps, rank: " << options_.rank << ", first: " << *publishedStep_ + 1
+                           << ", last: " << id - 1;
+            }
+            ++stats_.published;
+            publishedStep_ = id;
             steps_.erase(first);
         }
     }
@@ -476,11 +499,7 @@ struct StepDataAnalyser::Impl
                 bufferedInputBytes_ -= marker->inputBytes;
             }
         }
-        if (unassigned != 0)
-        {
-            LOG(WARNING) << "Process events outside known steps before sealed boundary, rank: " << options_.rank
-                         << ", step: " << boundary.stepId << ", count: " << unassigned;
-        }
+        stats_.outside += unassigned;
         output->analysis = AnalyseStepIntervals(*output);
         const auto analysisUs =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - analysisStart);
@@ -500,7 +519,16 @@ struct StepDataAnalyser::Impl
     std::map<std::uint64_t, PendingStep> steps_;
     std::optional<std::uint64_t> publishedStep_;
     std::size_t bufferedInputBytes_{0};
-    std::size_t invalidRecords_{0};
+    struct CollectionStats
+    {
+        std::uint64_t first{0};
+        std::uint64_t published{0};
+        std::uint64_t missing{0};
+        std::size_t invalid{0};
+        std::size_t late{0};
+        std::size_t invalidMarkers{0};
+        std::size_t outside{0};
+    } stats_;
     std::uint64_t batchId_{0};
     std::chrono::steady_clock::time_point lastInput_{};
 };
@@ -541,10 +569,17 @@ void StepDataAnalyser::Finish(bool inputComplete, const EmitStepData &emit)
         lane.events.clear();
         lane.batchIntervals.clear();
     }
-    if (unassigned != 0)
+    auto &stats = impl_->stats_;
+    if (stats.published || stats.invalid || stats.late || stats.invalidMarkers || unassigned)
     {
-        LOG(WARNING) << "Process unassigned events at shutdown, rank: " << impl_->options_.rank
-                     << ", count: " << unassigned;
+        // Only gaps between published steps are known. Events outside a step can be legitimate.
+        LOG(INFO) << "Process collection summary, rank: " << impl_->options_.rank
+                  << ", first: " << (stats.published ? std::to_string(stats.first) : "-")
+                  << ", last: " << (stats.published ? std::to_string(*impl_->publishedStep_) : "-")
+                  << ", published: " << stats.published << ", missing: " << stats.missing
+                  << ", invalid: " << stats.invalid << ", invalid_markers: " << stats.invalidMarkers
+                  << ", late: " << stats.late << ", outside_steps: " << stats.outside << ", tail: " << unassigned;
+        stats = {};
     }
     impl_->bufferedInputBytes_ = 0;
 }

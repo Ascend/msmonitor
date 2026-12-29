@@ -151,6 +151,7 @@ class RankWorker
     bool TraceFailed() const { return traceUnavailable_ || processor_->TraceFailed(); }
 
     bool IsRunning() const { return running_.load(); }
+    const char *FailureStage() const { return processor_->FailureStage(); }
 
     void Start()
     {
@@ -528,13 +529,18 @@ class RankSupervisor
     void CheckOutputFlush(std::uint64_t generation, const std::map<std::int64_t, RankFile> &files)
     {
         bool pending = false;
-        std::string result = "ok";
+        std::string errors;
         for (const auto &[rank, file] : files)
         {
-            auto it = workers_.find(rank);
-            if (it == workers_.end() || !it->second->IsRunning())
+            const auto it = workers_.find(rank);
+            const char *stage = nullptr;
+            if (it == workers_.end())
             {
-                result = "processor failed for rank " + std::to_string(rank);
+                stage = "worker startup";
+            }
+            else if (!it->second->IsRunning())
+            {
+                stage = it->second->FailureStage();
             }
             else if (!it->second->RequestAndCheckFlush(generation))
             {
@@ -542,7 +548,15 @@ class RankSupervisor
             }
             else if (it->second->TraceFailed())
             {
-                result = "Trace export failed for rank " + std::to_string(rank);
+                stage = "trace export";
+            }
+            if (stage)
+            {
+                if (!errors.empty())
+                {
+                    errors += "; ";
+                }
+                errors += "processor failed for rank " + std::to_string(rank) + " (" + stage + ")";
             }
         }
         if (pending)
@@ -552,7 +566,7 @@ class RankSupervisor
         std::lock_guard<std::mutex> lock(waitMutex_);
         if (generation == flushGeneration_)
         {
-            flushResult_ = std::move(result);
+            flushResult_ = errors.empty() ? "ok" : std::move(errors);
             completedFlush_ = generation;
         }
     }

@@ -88,6 +88,7 @@ struct Processor::Impl
     }
 
     bool TraceFailed() const { return traceFailed_; }
+    const char *FailureStage() const { return failureStage_; }
 
     // Change scheduling state without accessing stage objects from another thread.
     void RequestStop()
@@ -174,6 +175,8 @@ struct Processor::Impl
             // Without a footer the analyser still enforces its normal quiet period.
             if (pendingFlush && !batch.hasPartialLine && !analyser_.HasPendingSteps())
             {
+                // Also close the collection statistics when the writer supplied no footer.
+                analyser_.Finish(false, publish);
                 EnqueueOutputFlush(pendingFlush);
                 pendingFlush = 0;
             }
@@ -267,6 +270,7 @@ struct Processor::Impl
                 return;
             }
             failure_ = error;
+            failureStage_ = stage;
         }
         CloseQueues();
         RequestStop();
@@ -313,6 +317,7 @@ struct Processor::Impl
     std::mutex waitMutex_;
     std::condition_variable wake_;
     std::exception_ptr failure_;
+    const char *failureStage_{"worker exited"};
 };
 
 Processor::Processor(Options options, StepAnalyser &analyser, MetricExporter &metricExporter,
@@ -337,6 +342,7 @@ void Processor::Run() { impl_->Run(); }
 void Processor::RequestOutputFlush(std::uint64_t generation) { impl_->RequestOutputFlush(generation); }
 bool Processor::FlushComplete(std::uint64_t generation) const { return impl_->FlushComplete(generation); }
 bool Processor::TraceFailed() const { return impl_->TraceFailed(); }
+const char *Processor::FailureStage() const { return impl_->FailureStage(); }
 
 void Processor::RequestStop() { impl_->RequestStop(); }
 }  // namespace msmonitor::process

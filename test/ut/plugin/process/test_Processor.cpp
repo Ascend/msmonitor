@@ -502,6 +502,31 @@ TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
     EXPECT_EQ(steps.back()->boundary.stepId, 8U);
 }
 
+TEST_F(ProcessorTest, ReportsOnlyInternalStepGapsWithinEachCollection)
+{
+    StepDataAnalyser reader(options);
+    std::vector<std::uint64_t> ids;
+    const auto publish = [&](StepDataPtr step) { ids.push_back(step->boundary.stepId); };
+    const auto marker = [&](int id)
+    {
+        const std::string line = nlohmann::json{{"kind", "Marker"},    {"name", "step " + std::to_string(id)},
+                                                {"domain", "default"}, {"sourceKind", "Host"},
+                                                {"startNs", id * 10},  {"endNs", id * 10 + 5}}
+                                     .dump();
+        reader.ProcessLine({{}, 1, line});
+    };
+    testing::internal::CaptureStderr();
+    marker(3);
+    marker(7);
+    reader.Finish(true, publish);
+    marker(12);
+    reader.Finish(true, publish);
+    const auto log = testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("missing steps, rank: 2, first: 4, last: 6"), std::string::npos);
+    EXPECT_EQ(log.find("first: 8, last: 11"), std::string::npos);
+    EXPECT_EQ(ids, (std::vector<std::uint64_t>{3, 7, 12}));
+}
+
 TEST_F(ProcessorTest, InvalidRecordsDoNotStopTheRankOrReachExporters)
 {
     Append("msmonitor_10_100_2.jsonl",
@@ -852,6 +877,7 @@ TEST_F(ProcessorTest, PropagatesTraceFailureWhenMetricsDisabled)
     Processor processor(options, analyser, metrics, trace);
     analyser.onBatch = [&](const ReadBatch &) { processor.RequestStop(); };
     EXPECT_THROW(processor.Run(), std::runtime_error);
+    EXPECT_STREQ(processor.FailureStage(), "trace export");
 }
 
 TEST_F(ProcessorTest, PropagatesExporterFailureWithBoundedQueues)
@@ -868,6 +894,7 @@ TEST_F(ProcessorTest, PropagatesExporterFailureWithBoundedQueues)
     catch (const std::runtime_error &error)
     {
         EXPECT_STREQ(error.what(), "metric sink failed");
+        EXPECT_STREQ(processor.FailureStage(), "metric export");
     }
 }
 

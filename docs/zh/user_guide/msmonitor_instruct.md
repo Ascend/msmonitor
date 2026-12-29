@@ -256,7 +256,9 @@ msmonitor collect stop
 
 默认最多等待 300 秒。训练端轮询间隔较长或导出量较大时，可用 `msmonitor collect stop --timeout 600` 将等待时间设为 600 秒。参数取正整数，单位为秒。超时提示会指出正在等待的阶段。若仍有训练进程未确认停止，提示会列出这些进程的 PID。超时后后台仍在处理，请重试 `msmonitor collect stop`。在本轮停止得到最终确认前，`msmonitor collect start` 会被拒绝。
 
-单条记录解析失败或时间戳异常时，processor 跳过该记录并记录错误，继续处理后续数据。等待超时、processor 异常退出或本地导出失败时，命令返回非零退出码。命令成功仅表示刷新完成，数据完整性请结合日志检查。
+单条记录解析失败或时间戳异常时，processor 跳过该记录并记录错误，继续处理后续数据。等待超时、processor 异常退出或本地导出失败时，命令返回非零退出码。命令成功仅表示刷新完成，数据完整性请结合日志检查。多个 Rank 失败时，命令列出各失败 Rank 及处理阶段。
+
+查看 processor 日志中的 `Process collection summary`，可按 Rank 核对本轮已发布的步数（`published`）和首末步之间的缺步数（`missing`）。`Process missing steps` 指明缺失区间。未归属到 Step 的普通事件分别计入步间或边界外的 `outside_steps` 和收尾时剩余的 `tail`，这两项不代表缺失的 Step 数。
 
 多机作业需要在各节点执行此命令。启用 Remote Write 时，命令等待本节点的上报任务处理完毕，远端是否接收成功请检查 processor 日志。
 
