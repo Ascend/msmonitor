@@ -78,3 +78,66 @@ ${registration}`), {
   plot.props.onClick(inGap);
   assert.deepEqual(picked, [500]);
 });
+
+test('L3 domain changes filter both trends but keep job-wide operator options', () => {
+  const filename = resolve(__dirname, '../../../deploy/center/grafana/plugins/msmonitor-step-panel/module.js');
+  const source = readFileSync(filename, 'utf8');
+  const registration = '\n  return {\n    setters: [';
+  const calls = [];
+  const groups = [{ id: 'tp_0', type: 'tp', ranks: [0, 1] }];
+  const operators = { Kernel: ['MatMulV2', 'Other'], Communication: ['hcom_allReduce_'] };
+  const state = [];
+  let index;
+  let render;
+  runInNewContext(source.replace(registration, `
+  React = testReact;
+  h = React.createElement;
+  useRemote = (endpoint, scope, filters, enabled = true) => {
+    if (!enabled) return {};
+    if (endpoint === 'groups') return { data: { groups } };
+    calls.push(queryTarget(endpoint, scope, filters).url);
+    return endpoint === 'operator-trend-options' ? { data: { operators } } : {};
+  };
+  exports('OperatorTrends', OperatorTrends);
+${registration}`), {
+    System: { register(_dependencies, declare) { declare((_name, view) => { render = view; }); } },
+    URLSearchParams, calls, groups, operators,
+    testReact: {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useMemo: (compute) => compute(),
+      useState(initial) {
+        const i = index++;
+        if (i === state.length) state.push(initial);
+        return [state[i], (next) => { state[i] = typeof next === 'function' ? next(state[i]) : next; }];
+      },
+    },
+  }, { filename });
+
+  const scope = { job: 'demo', from: 1, to: 100 };
+  function draw(selection, kernel = 'MatMulV2') {
+    index = 0;
+    calls.length = 0;
+    const view = render({ scope });
+    const [options, ...trends] = calls.map((url) => new URL(url, 'http://localhost'));
+    assert.ok(options.pathname.endsWith('/operator-trend-options'));
+    assert.deepEqual(Object.fromEntries(options.searchParams), { job: scope.job, from: '1', to: '100' });
+    assert.equal(trends.length, selection ? 2 : 0);
+    for (const url of trends) {
+      assert.ok(url.pathname.endsWith('/operator-trends'));
+      assert.deepEqual(JSON.parse(url.searchParams.get('selections')), [selection]);
+    }
+    if (selection) {
+      assert.deepEqual(trends.map((url) => url.searchParams.get('kind')), ['Kernel', 'Communication']);
+      assert.deepEqual(JSON.parse(trends[0].searchParams.get('operators')), [kernel]);
+    }
+    return view.children[0].children;
+  }
+  const [domain, calculation] = draw({});
+  calculation.props.change(['Other']);
+  domain.props.groups.setTypes(['tp']);
+  draw({ framework: 'tp' }, 'Other');
+  domain.props.groups.setIds(['tp_0']);
+  draw({ group: 'tp_0' }, 'Other');
+  groups.length = 0;
+  draw(null);
+});
