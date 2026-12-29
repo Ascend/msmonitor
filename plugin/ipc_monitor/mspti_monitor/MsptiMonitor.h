@@ -19,6 +19,7 @@
 #include <set>
 
 #include "InputParser.h"
+#include "MsptiBufferPool.h"
 #include "MsptiDataProcessBase.h"
 #include "mspti.h"
 #include "singleton.h"
@@ -63,11 +64,13 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
     const std::unordered_map<std::string, std::string>& GetClusterConfigData() const { return clusterConfigData_; }
 
    private:
+    static constexpr size_t DEFAULT_BUFFER_SIZE = 8 * 1024 * 1024;
+    static constexpr size_t MAX_BUFFER_SIZE = 256 * 1024 * 1024;
+    static constexpr uint32_t MAX_ALLOC_CNT = static_cast<uint32_t>(MAX_BUFFER_SIZE / DEFAULT_BUFFER_SIZE);
     static void BufferRequest(uint8_t** buffer, size_t* size, size_t* maxNumRecords);
     static void BufferComplete(uint8_t* buffer, size_t size, size_t validSize);
     static void BufferConsume(msptiActivity* record);
     std::shared_ptr<MsptiDataProcessBase> GetDataProcessor() const { return std::atomic_load(&dataProcessor_); }
-    static std::atomic<uint32_t> allocCnt;
 
    private:
     void Run() override;
@@ -87,6 +90,7 @@ class MsptiMonitor : public Singleton<MsptiMonitor>, public Thread
     msptiFilterItems filterItems_;
     std::shared_ptr<MsptiDataProcessBase> dataProcessor_{nullptr};
     std::unordered_map<std::string, std::string> clusterConfigData_;
+    MsptiBufferPool bufferPool_{DEFAULT_BUFFER_SIZE, MAX_ALLOC_CNT};
 };
 }  // namespace ipc_monitor
 }  // namespace dynolog_npu

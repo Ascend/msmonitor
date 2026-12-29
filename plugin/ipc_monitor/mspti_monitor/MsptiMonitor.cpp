@@ -27,9 +27,6 @@
 
 namespace
 {
-constexpr size_t DEFAULT_BUFFER_SIZE = 8 * 1024 * 1024;
-constexpr size_t MAX_BUFFER_SIZE = 256 * 1024 * 1024;
-constexpr uint32_t MAX_ALLOC_CNT = MAX_BUFFER_SIZE / DEFAULT_BUFFER_SIZE;
 const std::unordered_set<msptiActivityKind> FILTER_WHITE_LIST = {MSPTI_ACTIVITY_KIND_MEMORY, MSPTI_ACTIVITY_KIND_MEMSET,
                                                                  MSPTI_ACTIVITY_KIND_MEMCPY};
 const std::unordered_set<msptiActivityFlag> FLAGS_WITH_VALID_NAME = {
@@ -41,7 +38,11 @@ namespace dynolog_npu
 {
 namespace ipc_monitor
 {
-MsptiMonitor::~MsptiMonitor() { Uninit(); }
+MsptiMonitor::~MsptiMonitor()
+{
+    Uninit();
+    bufferPool_.Clear();
+}
 
 void MsptiMonitor::Start()
 {
@@ -109,6 +110,7 @@ void MsptiMonitor::Start(const MsptiMonitorCfg &cmd)
         return;
     }
     start_.store(true);
+    bufferPool_.CancelPendingClear();
     processor->SetReportInterval(flushInterval_);
     processor->Run();
     LOG(INFO) << "MsptiMonitor start successfully";
@@ -387,6 +389,7 @@ void MsptiMonitor::Run()
     {
         LOG(WARNING) << "MsptiMonitor stop msptiActivityFlushAll failed";
     }
+    bufferPool_.Clear();
     if (isDurationExpired)
     {
         start_.store(false);
@@ -407,8 +410,6 @@ void MsptiMonitor::Run()
     }
 }
 
-std::atomic<uint32_t> MsptiMonitor::allocCnt{0};
-
 void MsptiMonitor::BufferRequest(uint8_t **buffer, size_t *size, size_t *maxNumRecords)
 {
     if (buffer == nullptr || size == nullptr || maxNumRecords == nullptr)
@@ -416,26 +417,18 @@ void MsptiMonitor::BufferRequest(uint8_t **buffer, size_t *size, size_t *maxNumR
         return;
     }
     *maxNumRecords = 0;
-    if (allocCnt.load() >= MAX_ALLOC_CNT)
-    {
-        *buffer = nullptr;
-        *size = 0;
-        LOG(ERROR) << "MsptiMonitor BufferRequest failed, allocCnt: " << allocCnt.load();
-        return;
-    }
-    uint8_t *pBuffer = ReinterpretConvert<uint8_t *>(MsptiMalloc(DEFAULT_BUFFER_SIZE, ALIGN_SIZE));
+    auto *monitor = GetInstance();
+    uint8_t *pBuffer = monitor->bufferPool_.Acquire();
     if (pBuffer == nullptr)
     {
         *buffer = nullptr;
         *size = 0;
+        LOG(ERROR) << "MsptiMonitor BufferRequest failed, allocCnt: " << monitor->bufferPool_.InUseCount();
+        return;
     }
-    else
-    {
-        *buffer = pBuffer;
-        *size = DEFAULT_BUFFER_SIZE;
-        allocCnt++;
-        LOG(INFO) << "MsptiMonitor BufferRequest, size: " << *size;
-    }
+    *buffer = pBuffer;
+    *size = DEFAULT_BUFFER_SIZE;
+    LOG(INFO) << "MsptiMonitor BufferRequest, size: " << *size;
 }
 
 void MsptiMonitor::BufferComplete(uint8_t *buffer, size_t size, size_t validSize)
@@ -465,9 +458,8 @@ void MsptiMonitor::BufferComplete(uint8_t *buffer, size_t size, size_t validSize
                 break;
             }
         } while (true);
-        allocCnt--;
     }
-    MsptiFree(buffer);
+    GetInstance()->bufferPool_.Release(buffer);
 }
 
 void MsptiMonitor::BufferConsume(msptiActivity *record)

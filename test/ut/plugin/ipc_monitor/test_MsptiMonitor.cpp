@@ -43,6 +43,8 @@ namespace stub
 void ResetMsptiCallOrder();
 int GetUnsubscribeCount();
 int GetFlushAfterUnsubscribeCount();
+void InvokeBufferRequest(uint8_t **buffer, size_t *size, size_t *maxNumRecords);
+void InvokeBufferComplete(uint8_t *buffer, size_t size, size_t validSize);
 }  // namespace stub
 }  // namespace ipc_monitor
 }  // namespace dynolog_npu
@@ -266,6 +268,38 @@ TEST(MsptiMonitorTest, ManualStopFlushesAfterUnsubscribe)
     // Manual stop must flush after unsubscribe, same as the duration path.
     EXPECT_GT(stub::GetUnsubscribeCount(), 0);
     EXPECT_GT(stub::GetFlushAfterUnsubscribeCount(), 0);
+}
+
+TEST(MsptiMonitorTest, BufferPoolReusesBuffersAndHandlesEmptyComplete)
+{
+    auto *monitor = MsptiMonitor::GetInstance();
+    auto proc = std::make_shared<FakeProcessor>();
+    monitor->SetDataProcessor(proc);
+    monitor->Start();
+    ASSERT_TRUE(monitor->IsStarted());
+
+    uint8_t *first = nullptr;
+    size_t size = 0;
+    size_t maxNumRecords = 0;
+    stub::InvokeBufferRequest(&first, &size, &maxNumRecords);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(size, 8 * 1024 * 1024u);
+    EXPECT_EQ(maxNumRecords, 0u);
+
+    // validSize 为 0 时也必须归还 Buffer，且重复申请复用到同一块内存
+    stub::InvokeBufferComplete(first, size, 0);
+    for (int i = 0; i < 64; i++)
+    {
+        uint8_t *reused = nullptr;
+        size_t reusedSize = 0;
+        stub::InvokeBufferRequest(&reused, &reusedSize, &maxNumRecords);
+        ASSERT_NE(reused, nullptr);
+        EXPECT_EQ(reused, first);
+        EXPECT_EQ(reusedSize, size);
+        stub::InvokeBufferComplete(reused, reusedSize, 0);
+    }
+
+    monitor->Stop();
 }
 
 TEST(MsptiMonitorTest, SavePathCheckAndExportType)
