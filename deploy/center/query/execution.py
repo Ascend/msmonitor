@@ -13,14 +13,13 @@
 import logging
 import os
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from functools import lru_cache
-from itertools import islice, repeat
 from multiprocessing import current_process, get_context, parent_process
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 from time import monotonic, time
 
 from .prometheus import Prometheus
@@ -69,25 +68,92 @@ def cache_ttl(end, live_ttl=10):
     return 120 if end < time() * 1000 - 120_000 else live_ttl
 
 
+_CGROUP = Path("/sys/fs/cgroup")
+_FALLBACK_WORKERS = 8
+
+
+def _cgroup_dirs():
+    # Containers often expose their own cgroup at the mount root. On hosts,
+    # controllers can instead be enabled only on an ancestor of our process.
+    paths = {}
+    try:
+        for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines():
+            _, controllers, path = line.split(":", 2)
+            relative = Path(path.lstrip("/"))
+            if ".." not in relative.parts:
+                paths.update(dict.fromkeys(controllers.split(","), relative))
+    except (OSError, ValueError):
+        pass
+    return paths
+
+
+def _limits(paths, controller, reader):
+    roots = ("", "memory") if controller == "memory" else ("", "cpu", "cpu,cpuacct", "cpuacct,cpu")
+    for root in roots:
+        relative = paths.get(controller if root else "", Path())
+        for path in (relative, *relative.parents):
+            try:
+                yield reader(_CGROUP / root / path, not root)
+            except (OSError, ValueError):
+                continue
+
+
+def _cpu_limit(directory, unified):
+    if unified:
+        quota, period = (directory / "cpu.max").read_text(encoding="ascii").split()
+        if quota == "max":
+            return None
+    else:
+        quota = (directory / "cpu.cfs_quota_us").read_text(encoding="ascii").strip()
+        if quota == "-1":
+            return None
+        period = (directory / "cpu.cfs_period_us").read_text(encoding="ascii")
+    if int(period) <= 0 or int(quota) <= 0:
+        raise ValueError("Invalid CPU quota")
+    return max(1, int(quota) // int(period))
+
+
+def _memory_limit(directory, unified):
+    filename = "memory.max" if unified else "memory.limit_in_bytes"
+    value = (directory / filename).read_text(encoding="ascii").strip()
+    if unified and value == "max":
+        return None
+    limit = int(value)
+    if limit < 0:
+        raise ValueError("Invalid memory limit")
+    # The v1 unlimited sentinel is LONG_MAX rounded down to a page boundary.
+    return None if not unified and limit >= 2**62 else limit
+
+
+def _physical_memory():
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and size > 0:
+            return pages * size
+    except (AttributeError, OSError, ValueError) as error:
+        logging.debug("Could not read physical memory: %s", error)
+    return None
+
+
 @lru_cache(maxsize=1)
 def worker_count():
     # Interactive scripts and daemon processes cannot spawn an importable child.
     if current_process().daemon or getattr(sys.modules["__main__"], "__file__", None) == "<stdin>":
         return 1
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    try:
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="ascii").split()
-        if quota != "max":
-            cpus = min(cpus, max(1, int(quota) // int(period)))
-    except (OSError, ValueError) as error:
-        logging.debug("Could not read cgroup cpu limit: %s", error)
-    try:
-        # Keep room for the HTTP process and sibling services in small center containers.
-        limit = int(Path("/sys/fs/cgroup/memory.max").read_text(encoding="ascii"))
-        cpus = min(cpus, max(1, (limit // (1024 * 1024) - 384) // 192))
-    except (OSError, ValueError) as error:
-        logging.debug("Could not read cgroup memory limit: %s", error)
-    return min(8, cpus)
+    paths = _cgroup_dirs()
+    cpu_limits = list(_limits(paths, "cpu", _cpu_limit))
+    memory_limits = list(_limits(paths, "memory", _memory_limit))
+    # An explicit unlimited value (None) is different from an unreadable controller.
+    capacity = min([cpus, *(limit for limit in cpu_limits if limit is not None)])
+    budgets = [size for size in [_physical_memory(), *memory_limits] if size is not None]
+    if budgets:
+        capacity = min(capacity, max(1, (min(budgets) // (1024 * 1024) - 384) // 192))
+    if not cpu_limits or not memory_limits or not budgets:
+        logging.warning("Incomplete CPU or memory limits, limiting query workers to at most %d", _FALLBACK_WORKERS)
+        capacity = min(capacity, _FALLBACK_WORKERS)
+    return capacity
 
 
 def run_partition(worker, url, args):
@@ -104,11 +170,38 @@ def watch_parent():
     Thread(target=exit_with_parent, daemon=True).start()
 
 
+class _FairSlots:
+    """Bound submitted partitions across queries. Each producer queues one ticket at a time."""
+
+    def __init__(self, capacity):
+        self.free = capacity
+        self.waiters = deque()
+        self.condition = Condition()
+
+    def acquire(self):
+        ticket = object()
+        with self.condition:
+            self.waiters.append(ticket)
+            try:
+                self.condition.wait_for(lambda: self.free and self.waiters[0] is ticket)
+                self.free -= 1
+            finally:
+                self.waiters.remove(ticket)
+                if self.free:
+                    self.condition.notify_all()
+
+    def release(self, _future=None):
+        with self.condition:
+            self.free += 1
+            self.condition.notify_all()
+
+
 class RankWorkers:
     def __init__(self, prom):
         self.prom = prom
         self.pool = None
         self.pool_lock = Lock()
+        self.slots = None
 
     def map(self, worker, batches, *, parallel=True):
         batches = iter(batches)
@@ -122,17 +215,33 @@ class RankWorkers:
                 self.pool = ProcessPoolExecutor(
                     max_workers=workers, mp_context=get_context("spawn"), initializer=watch_parent
                 )
-            pool = self.pool
+                self.slots = _FairSlots(workers)
+            pool, slots = self.pool, self.slots
+        pending = deque()
         try:
-            # Executor.map on Python 3.12 submits its whole input eagerly.
-            while window := tuple(islice(batches, 2 * workers)):
-                yield from pool.map(run_partition, repeat(worker), repeat(self.prom.url), window)
+            # Refill on completion, preserving merge order and bounding buffered results.
+            for args in batches:
+                slots.acquire()
+                try:
+                    future = pool.submit(run_partition, worker, self.prom.url, args)
+                except BaseException:
+                    slots.release()
+                    raise
+                future.add_done_callback(slots.release)
+                pending.append(future)
+                while pending and (len(pending) >= 2 * workers or pending[0].done()):
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
         except BrokenProcessPool:
             with self.pool_lock:
                 if self.pool is pool:
                     self.pool = None
                     pool.shutdown(wait=False, cancel_futures=True)
             raise
+        finally:
+            for future in pending:
+                future.cancel()
 
     def close(self):
         with self.pool_lock:

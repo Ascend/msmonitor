@@ -100,22 +100,29 @@ def valid(job, path, options, result):
     return True
 
 
+def grafana_request(path):
+    url = f"http://127.0.0.1:{os.environ['GRAFANA_PORT']}/api/{path}"
+    auth = base64.b64encode(b"admin:admin").decode()
+    return Request(url, headers={"Authorization": "Basic " + auth})
+
+
+def proxy_timeout():
+    # Only expose the effective timeout from Grafana's admin settings.
+    with urlopen(grafana_request("admin/settings"), timeout=10) as response:
+        return int(json.load(response)["dataproxy"]["timeout"])
+
+
 def query(job, run, path, options, root):
     name = case_name(path, options)
     end = job["end"] + 1 + run
     params = {"job": job["job"], "from": job["start"], "to": end}
     for key, value in options.items():
         params[key] = json.dumps(value) if isinstance(value, (list, dict)) else value
-    url = (
-        f"http://127.0.0.1:{os.environ['GRAFANA_PORT']}/api/datasources/proxy/"
-        f"uid/msmonitor-summary/summary/{path}?{urlencode(params)}"
-    )
-    auth = base64.b64encode(b"admin:admin").decode()
-    req = Request(url, headers={"Authorization": "Basic " + auth})
+    req = grafana_request(f"datasources/proxy/uid/msmonitor-summary/summary/{path}?{urlencode(params)}")
     record = dict(run=run, job=job["job"], case=name, ranks=job["ranks"], start=job["start"], end=end)
     t = time.monotonic()
     try:
-        with urlopen(req, timeout=90) as response:
+        with urlopen(req, timeout=int(os.environ.get("BENCH_API_TIMEOUT", "210"))) as response:
             body = response.read()
         record["seconds"] = round(time.monotonic() - t, 4)
         data = json.loads(body)

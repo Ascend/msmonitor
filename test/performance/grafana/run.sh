@@ -9,14 +9,20 @@ usage() {
     echo "       [--level l1|l2|l3|all]  (default l1)"
     echo "       [--port 28300] [--ranks '128 1024 ...'] [--steps 100] [--seed 42] [--end UNIX_MS]"
     echo "       [--runs 3] [--pages 1]  (0 pages for API only)"
+    echo "       [--period-ms 12292]  (milliseconds per training Step)"
+    echo "Client timeouts in seconds: BENCH_API_TIMEOUT (210), BENCH_PAGE_TIMEOUT (300)"
+    echo "Optional limits: BENCH_CPUS, BENCH_MEMORY"
 }
 steps=100
+period_ms=12292
 runs=3
 pages=1
 backend=current
 mode=performance
 end=$(($(date +%s%3N) - 120000))
 seed=42
+export BENCH_API_TIMEOUT=${BENCH_API_TIMEOUT:-210}
+export BENCH_PAGE_TIMEOUT=${BENCH_PAGE_TIMEOUT:-300}
 export GRAFANA_PORT=${GRAFANA_PORT:-28300}
 while (($#)); do
     if [[ $1 == --help ]]; then usage; exit 0; fi
@@ -28,6 +34,7 @@ while (($#)); do
         --scenario) [[ $2 == scale ]] || exit 2 ;;
         --ranks) ranks=$2 ;;
         --steps) steps=$2 ;;
+        --period-ms) period_ms=$2 ;;
         --end) end=$2 ;;
         --runs) runs=$2 ;;
         --pages) pages=$2 ;;
@@ -45,12 +52,19 @@ else
 fi
 if [[ ! $level =~ ^(l1|l2|l3|all)$ || -z $image || ! $runs =~ ^[1-9][0-9]*$ || ! $pages =~ ^(0|[1-9][0-9]*)$ ||
       ! $GRAFANA_PORT =~ ^[1-9][0-9]*$ || ! $steps =~ ^[1-9][0-9]*$ ||
-      ! $end =~ ^[1-9][0-9]*$ || ! $seed =~ ^-?[0-9]+$ ||
+      ! $end =~ ^[1-9][0-9]*$ || ! $period_ms =~ ^[1-9][0-9]*$ || ! $seed =~ ^-?[0-9]+$ ||
       ! $ranks =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ||
       ( $mode != performance && $mode != demo ) || ( $mode == demo && $ranks == *" "* ) ]]; then
     usage >&2
     exit 2
 fi
+for name in BENCH_API_TIMEOUT BENCH_PAGE_TIMEOUT; do
+    # Playwright timers use signed 32-bit milliseconds.
+    if [[ ! ${!name} =~ ^[1-9][0-9]{0,6}$ ]] || (( ${!name} > 2147483 )); then
+        echo "$name must be an integer between 1 and 2147483 seconds" >&2
+        exit 2
+    fi
+done
 levels=("$level")
 if [[ $level == all ]]; then levels=(l1 l2 l3); fi
 read -ra sizes <<< "$ranks"
@@ -73,15 +87,19 @@ if [[ $backend == current ]]; then
            -v "$(realpath "$out/server.py"):/opt/msmonitor-visualization/backend/server.py:ro")
 fi
 host=http://127.0.0.1:$GRAFANA_PORT
-cpus=$(nproc)
-if ((cpus > 12)); then cpus=12; fi
-cid=$(docker run -d --rm --cpus "${BENCH_CPUS:-$cpus}" --memory "${BENCH_MEMORY:-32g}" -p "127.0.0.1:$GRAFANA_PORT:3000" \
+limits=()
+if [[ -n ${BENCH_CPUS:-} ]]; then limits+=(--cpus "$BENCH_CPUS"); fi
+if [[ -n ${BENCH_MEMORY:-} ]]; then limits+=(--memory "$BENCH_MEMORY"); fi
+cid=$(docker run -d --rm "${limits[@]}" -p "127.0.0.1:$GRAFANA_PORT:3000" \
     -e "MSMONITOR_GRAFANA_PUBLIC_ORIGIN=$host" "${mount[@]}" "$image" --remote-write-url http://127.0.0.1:28443)
 trap 'docker stop "$cid" >/dev/null' EXIT
 docker inspect "$cid" --format '{{.Image}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' > "$out/environment.txt"
 docker exec "$cid" sh -ec '
     cd /app/query 2>/dev/null || cd /opt/msmonitor-visualization/backend
     sha256sum ./*.py
+    for file in /opt/msmonitor-visualization/plugins/msmonitor-step-panel/module.js /app/visualization.py; do
+        if [ -r "$file" ]; then sha256sum "$file"; else echo "unavailable  $file"; fi
+    done
 ' >> "$out/environment.txt"
 docker cp workload.py "$cid:/tmp/workload.py"
 docker cp generate.py "$cid:/tmp/generate.py"
@@ -90,8 +108,19 @@ for i in {1..90}; do
     sleep 1
 done
 curl -fsS "$host/api/health" >/dev/null
+proxy_timeout=$(python3 -c 'from scale import proxy_timeout; print(proxy_timeout())') || {
+    echo "Warning: could not verify Grafana data proxy timeout" >&2
+    proxy_timeout=unknown
+}
+{
+    echo "backend=$backend"
+    echo "grafana_dataproxy_timeout_seconds=$proxy_timeout"
+    echo "api_timeout_seconds=$BENCH_API_TIMEOUT"
+    echo "page_timeout_seconds=$BENCH_PAGE_TIMEOUT"
+} >> "$out/environment.txt"
 generate() {
-    docker exec "$cid" python /tmp/generate.py --import-local --level "$level" --job "s$1" --ranks "$1" --seed "$seed" "${@:2}"
+    docker exec "$cid" python /tmp/generate.py --import-local --level "$level" --job "s$1" --ranks "$1" \
+        --period-ms "$period_ms" --seed "$seed" "${@:2}"
 }
 for n in "${sizes[@]}"; do
     echo "Importing $level, $n ranks, $steps steps"

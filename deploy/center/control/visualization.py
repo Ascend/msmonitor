@@ -53,6 +53,7 @@ def start(processes, *, require_password=True):
         "GF_PATHS_PLUGINS": str(ASSETS / "plugins"),
         "GF_PATHS_LOGS": str(GRAFANA_DATA / "log"),
         "GF_SERVER_HTTP_PORT": "3000",
+        "GF_DATAPROXY_TIMEOUT": "180",
         "GF_USERS_DEFAULT_THEME": os.getenv("GF_USERS_DEFAULT_THEME", "light"),
         "GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH": "/etc/grafana/dashboards/l1.json",
         "GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS": "msmonitor-step-panel,msmonitor-summary-datasource",

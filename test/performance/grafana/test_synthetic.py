@@ -50,6 +50,12 @@ class SyntheticTest(unittest.TestCase):
     def test_scale(self):
         self.assertEqual(manifest(options(["--ranks", "10240"]))["samples"], 6178560)
 
+    def test_100k_15_minute_window(self):
+        args = options("--ranks 100000 --steps 180 --period-ms 5000 --level all --beats 0".split())
+        job = manifest(args)
+        self.assertEqual(job["end"] - job["start"], 900000)
+        self.assertEqual(job["samples"], 2412200000)
+
     def test_invalid(self):
         for arg in ("--ranks 0", "--jitter 1", "--steps -1", "--per-node 0", "--job a/b"):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

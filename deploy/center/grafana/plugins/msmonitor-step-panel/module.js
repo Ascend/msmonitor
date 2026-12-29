@@ -1089,7 +1089,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
   function useOperatorTrend(scope, selections, kind, names, preferred) {
     const { selected, change } = useOperatorNames(names, preferred);
     const query = useRemote('operator-trends', scope,
-      { kind, selections, operators: JSON.stringify(selected) }, selected.length > 0);
+      { kind, selections, operators: JSON.stringify(selected) }, selections !== null && selected.length > 0);
     return { names, selected, change, query };
   }
 
@@ -1097,8 +1097,9 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
     const groups = useGroupSelections(scope);
     const [aggregates, setAggregates] = React.useState(['mean']);
     const [hoverStep, setHoverStep] = React.useState(null);
-    const selections = JSON.stringify(groups.cohorts.map((cohort) => cohort.match));
-    const typesQuery = useRemote('operator-trend-options', scope, { selections }, groups.ready);
+    // Keep the operator list stable across domain changes. Only the trends need membership.
+    const typesQuery = useRemote('operator-trend-options', scope);
+    const selections = groups.ready ? JSON.stringify(groups.cohorts.map((cohort) => cohort.match)) : null;
     const types = typesQuery.data?.operators;
     const kernel = useOperatorTrend(scope, selections, 'Kernel', types?.Kernel ?? [], 'MatMulV2');
     const communication = useOperatorTrend(scope, selections, 'Communication',
@@ -1132,7 +1133,7 @@ System.register(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], f
         h(OperatorTypeSelect, { label: '通信算子类型', names: communication.names, value: communication.selected, change: communication.change })),
       groups.error && h(Hint, { error: true }, groups.error),
       groups.missingTopology && h(Hint, null, '当前时间范围未找到通信域成员，趋势按全部实报 Rank 聚合。'),
-      h(State, { query: typesQuery }, () => h('div', { className: 'msm-operator-trends' },
+      groups.ready && h(State, { query: typesQuery }, () => h('div', { className: 'msm-operator-trends' },
         chart('计算算子耗时', kernel, aligned[0], 0),
         chart('通信算子耗时', communication, aligned[1], 2))));
   }

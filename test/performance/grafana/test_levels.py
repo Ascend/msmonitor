@@ -12,6 +12,7 @@
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ from unittest.mock import patch
 from compare import compare
 from generate import manifest, options, rows
 from readback import readback
-from scale import case_name, cases, snapshot, valid
+from scale import case_name, cases, proxy_timeout, query, snapshot, valid
 from scale_report import page_times
 
 
@@ -31,6 +32,23 @@ def inputs(level, steps=2, ranks=1):
 
 
 class WorkloadTest(unittest.TestCase):
+    def test_effective_proxy_timeout_comes_from_grafana(self):
+        with patch.dict(os.environ, GRAFANA_PORT="28300"), patch("scale.urlopen") as request:
+            request.return_value = io.BytesIO(b'{"dataproxy":{"timeout":"30"}}')
+            self.assertEqual(proxy_timeout(), 30)
+            self.assertEqual(request.call_args.args[0].full_url, "http://127.0.0.1:28300/api/admin/settings")
+
+    def test_client_timeout_default_and_override(self):
+        job = manifest(inputs("l1"))
+        for setting, expected in ((None, 210), ("240", 240)):
+            env = {"GRAFANA_PORT": "28300"}
+            if setting:
+                env["BENCH_API_TIMEOUT"] = setting
+            with patch.dict(os.environ, env, clear=True), patch("scale.urlopen", side_effect=TimeoutError()) as request:
+                record = query(job, 1, "overview", {}, Path("."))
+                self.assertFalse(record["valid"])
+                self.assertEqual(request.call_args.kwargs["timeout"], expected)
+
     def test_dimensions_and_counts(self):
         for level, per_step in (("l1", 6), ("l2", 20), ("l3", 120), ("all", 134)):
             with self.subTest(level=level):

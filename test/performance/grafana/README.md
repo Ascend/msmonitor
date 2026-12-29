@@ -1,6 +1,6 @@
 # Grafana 查询性能测试
 
-在本目录执行命令。`run.sh` 支持演示、独立接口计时、Chromium 首屏测试和新旧后端对照。每次运行会创建一个隔离的 Center 容器，自动生成并导入数据，无需训练作业或已有数据卷。默认后端为工作区的 `deploy/center/query`，修改查询代码后可以复用已有镜像。
+在本目录执行命令。`run.sh` 支持演示、独立接口计时、Chromium 首屏测试和新旧后端对照。每次运行会创建一个隔离的 Center 容器，自动生成并导入数据，无需训练作业或已有数据卷。默认的 `--backend current` 只挂载工作区的查询后端和入口脚本，面板插件及 Grafana 启动配置仍来自镜像。只改查询后端时可以复用旧镜像。验证 L3 通信域切换或代理超时时，请先用当前代码构建带 Grafana 的 Center 镜像，再用 `--backend image` 测试。
 
 ## 一键运行
 
@@ -24,6 +24,14 @@ node "$NODE_PATH/playwright-core/cli.js" install chromium --only-shell
 
 # 同一作业依次测三个看板，每档 1 轮独立接口，每个看板 1 轮首屏
 bash run.sh --mode performance --level all --ranks '16 10240' --steps 100 --runs 1 --pages 1
+
+# 从当前代码构建完整镜像，包含面板插件和代理配置
+image="msmonitor-center:bench-$(git rev-parse --short HEAD)"
+bash ../../../deploy/center/build_image.sh "$image" visualization
+
+# 从头生成 10 万卡数据，5 秒一步，180 步，接口和看板各测 1 轮
+bash run.sh --image "$image" --backend image --level all --ranks 100000 \
+    --period-ms 5000 --steps 180 --runs 1 --pages 1
 ```
 
 | `--level` | 生成的数据 | 通过 Grafana 代理独立计时的接口 |
@@ -35,7 +43,11 @@ bash run.sh --mode performance --level all --ranks '16 10240' --steps 100 --runs
 
 每个 Rank 属于一个节点内的 TP 组和一个跨节点的 DP 组。L2 生成 dataloader、forward 和 backward。L3 生成 MatMulV2、FlashAttentionScore、hcom_allReduce_ 和 hcom_reduceScatter_，合计 6 个算子与流的组合，每个组合有两个分簇。Rank 表使用最后一步，趋势覆盖所有步骤，KDE 使用最后一步的 Rank 0。合成数据便于复现，不同于下文保留 59 种算子的历史作业回放，两者耗时不可直接对比。
 
-默认端口 28300，可用 `--port` 修改。CPU 配额取本机可用核数和 12 的较小值，内存上限 32 GiB，可通过 `BENCH_CPUS`、`BENCH_MEMORY` 覆盖。性能模式默认依次生成 128、1024、2048、2049、4096、8192、10240 卡作业，每档一个作业，共用本轮空容器。建议先用 `--ranks 16` 试跑。10,240 卡、100 步的 `all` 作业含 1,392,640 条时序和 137,236,480 个样本，导入和回读需要几分钟。
+默认端口 28300，可用 `--port` 修改。脚本默认不设置 Docker CPU 或内存配额。可单独设置 `BENCH_CPUS` 和 `BENCH_MEMORY`。旧版脚本默认将 CPU 配额设为 `nproc` 与 12 的较小值，内存限制为 32 GiB。当 `nproc` 不小于 12 时，可用 `BENCH_CPUS=12 BENCH_MEMORY=32g` 复现旧版默认限制。当前查询后端根据可用 CPU 和内存自动确定聚合进程数上限。
+
+独立接口的网络超时 `BENCH_API_TIMEOUT` 默认为 210 秒，浏览器的单页等待预算 `BENCH_PAGE_TIMEOUT` 默认为 300 秒。两者均以正整数秒设置，可在命令前加 `BENCH_API_TIMEOUT=240 BENCH_PAGE_TIMEOUT=360` 覆盖。当前镜像的 Grafana 代理默认等待响应头 180 秒。客户端超时只控制等待时间，性能是否达标需根据报告中的实际耗时另行判断。
+
+默认每步 12292 毫秒，可用 `--period-ms` 修改。性能模式默认依次生成 128、1024、2048、2049、4096、8192、10240 卡作业，每档一个作业，共用本轮空容器。建议先用 `--ranks 16` 试跑。10,240 卡、100 步的 `all` 作业含 1,392,640 条时序和 137,236,480 个样本，导入和回读需要几分钟。
 
 ### 如何看结果
 
@@ -45,7 +57,7 @@ bash run.sh --mode performance --level all --ranks '16 10240' --steps 100 --runs
 - L2 等待两张图、Rank 表和渐进查询完成。渐进查询从首次请求计至最终完整响应，检查每步的 Range 名称、覆盖字段和实报 Rank 数。
 - L3 记录 Step 选择器和默认 Rank 的查询耗时，等待两张算子趋势图、Rank 图和两类 KDE 组件，检查计算与通信算子、实报 Rank 数、流、簇数量和调用次数。L2 和 L3 均等待通信域响应完整返回后再结束首屏计时，并校验通信域成员和 Rank 表首页的各项耗时。
 
-输出目录为 `runs/<版本>-<随机编号>/`。查看 `report.md` 中各项的有效轮次和耗时中位数。请求失败、缺失或数据不完整时脚本返回非零，失败样本不计入中位数。`api.jsonl` 和 `pages.jsonl` 保留请求与页面明细，`jobs.jsonl`、`readback.jsonl` 和 `environment.txt` 分别记录造数清单、回读数量及镜像和后端校验和。退出时脚本停止并删除本轮容器。
+输出目录为 `runs/<版本>-<随机编号>/`。查看 `report.md` 中各项的有效轮次和耗时中位数。请求失败、缺失或数据不完整时脚本返回非零，失败样本不计入中位数。`api.jsonl` 和 `pages.jsonl` 保留请求与页面明细，`jobs.jsonl` 和 `readback.jsonl` 分别记录造数清单和回读数量。`environment.txt` 记录镜像 ID、资源配额、后端模式、查询代码及容器内 `module.js` 和 `visualization.py` 的 SHA-256、客户端等待时间和 Grafana 实际代理超时。旧镜像中无法读取的文件标记为 `unavailable`，无法获取的代理超时标记为 `unknown`。退出时脚本停止并删除本轮容器。
 
 ## 新旧后端对比
 
