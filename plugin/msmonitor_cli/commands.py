@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -363,15 +364,24 @@ def _log_path(cfg: MonitorConfig, name: str) -> Path:
 PRUNE_LOG_FILES = 5
 
 
-def _prune_logs(log_dir: Path, name: str) -> None:
-    """Each start creates a new log; keep only the latest PRUNE_LOG_FILES to avoid unbounded growth."""
+def _prune_logs(log_path: Path) -> None:
+    """Keep the current log and its newest siblings for this child, host and user."""
+    pattern = re.compile(re.escape(log_path.stem) + r"\.[0-9]{8}-[0-9]{6}")
     try:
-        files = sorted(log_dir.glob("msmonitor_{}.*.log.*".format(name)))
+        with os.scandir(log_path.parent) as entries:
+            files = [
+                entry.name
+                for entry in entries
+                if pattern.fullmatch(entry.name)
+                and entry.name != log_path.name
+                and entry.is_file(follow_symlinks=False)
+            ]
     except OSError:
         return
-    for old_file in files[:-PRUNE_LOG_FILES]:
+    files.sort(reverse=True)
+    for name in files[PRUNE_LOG_FILES - 1 :]:
         try:
-            old_file.unlink()
+            (log_path.parent / name).unlink()
         except OSError:
             pass
 
@@ -385,6 +395,7 @@ def _spawn_detached(argv: List[str], log_path: Path) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, MSMONITOR_LOG_PATH=str(log_path.parent))
     with open(log_path, "ab") as log:
+        _prune_logs(log_path)
         return subprocess.Popen(  # nosec B603
             argv,
             stdin=subprocess.DEVNULL,
@@ -429,7 +440,6 @@ def _ensure_collector(cfg: MonitorConfig) -> Tuple[int, Optional[Path]]:
 
     _purge_runtime_files(cfg)
     log_path = _collector_log_path(cfg)
-    _prune_logs(log_path.parent, "collector")
     proc = _spawn_detached([sys.executable, "-m", COLLECTOR_MODULE], log_path)
 
     deadline = time.time() + 10.0
@@ -481,7 +491,6 @@ def _ensure_processor(cfg: MonitorConfig, warnings: Optional[List[str]] = None) 
         return pid, None
 
     log_path = _processor_log_path(cfg)
-    _prune_logs(log_path.parent, "processor")
     # Keep bearer credentials out of argv and state files.
     proc = _spawn_detached(_processor_argv(cfg), log_path)
     _processor_pid_path(cfg).write_text(str(proc.pid), encoding="utf-8")
