@@ -2,6 +2,9 @@
 const { chromium } = require("playwright-core");
 const fs = require("fs");
 const host = "http://127.0.0.1:" + (process.env.GRAFANA_PORT || "28300");
+const pageTimeout = Number(process.env.BENCH_PAGE_TIMEOUT ?? 300) * 1000;
+if (!Number.isSafeInteger(pageTimeout / 1000) || pageTimeout <= 0 || pageTimeout > 2147483647)
+  throw Error("BENCH_PAGE_TIMEOUT must be an integer between 1 and 2147483 seconds");
 const [file, cases] = process.argv.slice(2);
 const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
 (async () => {
@@ -106,7 +109,8 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
       }
       page.on("response", onResponse);
       try {
-        page.setDefaultTimeout(65000);
+        const remaining = () => Math.max(1, pageTimeout - (Date.now() - start));
+        page.setDefaultTimeout(pageTimeout);
         await page.goto(url, { waitUntil: "domcontentloaded" });
         await page.waitForFunction((level) => {
           const has = (s) => document.querySelector(s);
@@ -129,7 +133,7 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
             has(".msm-rank-plot") &&
             document.querySelectorAll(".msm-kde").length >= 2
           );
-        }, level);
+        }, level, { timeout: remaining() });
         // With cached trends the plots can render before the communication
         // group selector receives its data. Keep the page open through the body.
         if (level !== "l1" && !(await page.locator(".msm-error").count())) {
@@ -137,7 +141,7 @@ const jobs = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
             await page.waitForResponse((resp) => {
               const u = new URL(resp.url());
               return u.pathname.endsWith("/summary/groups") && u.searchParams.get("job") === job;
-            }, { timeout: Math.max(1, 65000 - (Date.now() - start)) });
+            }, { timeout: remaining() });
           }
           await Promise.all(pending);
         }
