@@ -1,0 +1,93 @@
+# msMonitor 监控中心（beta）
+
+## 快速参考
+
+| 项目 | 说明 |
+| --- | --- |
+| 镜像 | `msmonitor-center`，完整构建目标为 `visualization` |
+| 主机 | 安装 Docker 的 Linux CPU 主机，无需 NPU、CANN 或 TorchNPU |
+| 端口 | 8443 接收指标和控制请求，3000 提供 Grafana 看板 |
+| 数据 | 为 `/data` 挂载独立数据卷。容器进程使用 UID 和 GID 10001。 |
+| 下载 | [渠道及历史标签](../supported_tags.md) |
+
+## 镜像介绍
+
+监控中心接收训练指标，处理节点注册和心跳。VictoriaMetrics $VM_VERSION 存储时序数据，PostgreSQL $PG_VERSION 保存控制数据，HAProxy 转发请求。镜像从 `$GRAFANA_IMAGE` 引入 Grafana 并预置看板。训练采集端需单独部署。
+
+控制服务沿用 `deploy/center/control/requirements.txt`。
+
+## 镜像标签及 Dockerfile
+
+下表展示季度版标签示例。主发布渠道为 AscendHub。实际可拉取版本见[下载渠道及历史标签](../supported_tags.md)。
+
+| 基础镜像 | Python | 季度版示例 | 构建文件 |
+| --- | --- | --- | --- |
+| `$BASE_IMAGE` | $PYTHON_VERSION | `$release-$suffix-master` | [docker/center/Dockerfile.ubuntu](Dockerfile.ubuntu) |
+| `$oe_base` | $oe_py | `$release-$oe_suffix-master` | [docker/center/Dockerfile.openEuler](Dockerfile.openEuler) |
+
+标签格式为 `版本或时间戳-操作系统及版本-Python版本[-架构]-来源`。Python 字段为 `py` 加主次版本号。日构建使用 UTC 时间戳，例如 `20261228080000-$suffix-poc`。季度版使用组件版本号。按架构构建时可传完整标签，例如 `$release-$suffix-arm64-master`。中心不依赖特定芯片、CANN 或 TorchNPU。
+
+脚本将分支 `monitor_poc` 标记为 `poc`，将 `master` 标记为 `master`，其他分支标记为 `dev`。流水线以游离 HEAD 检出时，可用 `MSMONITOR_BRANCH` 传入真实来源分支，未指定时标记为 `dev`。
+
+## 快速开始
+
+### 日构建和季度版
+
+从仓库根目录执行。日构建不指定标签或使用 `:daily`，季度版将示例版本号替换为本季度确定的版本。脚本打印完整镜像名，版本号或时间戳同时写入镜像版本标签和启动信息。
+
+```sh
+# 日构建
+bash deploy/center/build_image.sh msmonitor-center:daily visualization both
+# 季度版示例
+bash deploy/center/build_image.sh msmonitor-center:$release visualization both
+```
+
+`both` 依次构建 Ubuntu 和 openEuler 镜像，两者共用同一 UTC 时间戳或季度版本号。单独构建时将第三个参数改为 `ubuntu` 或 `openEuler`。自定义本地标签和带架构的完整标签仅用于单系统构建。省略第三个参数时沿用原有 Debian 构建流程。镜像名不带标签时，默认按日构建，也可通过 `MSMONITOR_VERSION` 指定 14 位 UTC 时间戳或季度版本号。
+
+Ubuntu 构建默认使用主机网络，设置 `BUILD_NETWORK=default` 可改用 Docker 默认构建网络。Python 依赖优先使用华为云，备用源为 PyPI。PostgreSQL 优先使用腾讯云，备用源为官方仓库，两个源均使用官方签名密钥校验。可通过环境变量 `PIP_INDEX_URL`、`PIP_FALLBACK_INDEX_URL`、`PGDG_MIRROR_URL` 和 `PGDG_FALLBACK_MIRROR_URL` 覆盖相应配置。将备用源变量设为空字符串可禁用对应的备用源。
+
+启动时显示组件版本、版权和许可提示。发布构建应将确认过的容器协议 HTTPS 链接通过环境变量 `CONTAINER_LICENSE_URL` 传入。未设置时仅展示源码许可证及第三方软件提示。
+
+### 本机运行
+
+本地验证可以继续指定固定标签。运行日构建或季度版时，跳过以下构建步骤，将 `IMAGE` 设为上一步打印的完整名称。
+
+```sh
+IMAGE=msmonitor-center:ubuntu
+bash deploy/center/build_image.sh "$$IMAGE" visualization ubuntu
+```
+
+以下示例仅在本机回环地址开放免鉴权 HTTP 接口，请使用新数据卷。跨主机或多租户部署前，请按[中心部署指南](../../docs/zh/install_guide/msmonitor_center.md)配置 TLS、租户凭据和 Grafana 密码。
+
+```sh
+docker run -d --name msmonitor-center \
+  -p 127.0.0.1:8443:8443 -p 127.0.0.1:3000:3000 \
+  -v msmonitor-center-data:/data "$$IMAGE" \
+  --remote-write-url http://127.0.0.1:8443
+docker logs -f msmonitor-center
+```
+
+日志输出看板地址后，按 Ctrl+C 退出日志查看。打开 `http://127.0.0.1:3000/d/msmonitor-l1`，使用初始账号和密码 `admin` / `admin` 登录并立即修改密码。本机训练客户端使用日志中打印的上报地址。
+
+```sh
+docker exec msmonitor-center python /app/center.py healthcheck
+docker exec msmonitor-center python /app/center.py visualization-healthcheck
+docker stop -t 60 msmonitor-center
+docker rm msmonitor-center
+```
+
+删除容器后数据卷仍保留。仅在版本兼容时复用，升级前请先备份。
+
+### 本地构建与二次开发
+
+修改 `deploy/center/control` 控制服务、`deploy/center/query` 查询服务或 `deploy/center/grafana` 看板资源后，以独立标签构建并使用新卷验证。在纯 CPU 主机的仓库根目录执行以下命令。
+
+```sh
+bash deploy/center/build_image.sh msmonitor-center:local visualization ubuntu
+python3 docker/images.py
+python3 docker/images.py --check
+```
+
+## 许可证与免责声明
+
+msMonitor 源码采用木兰宽松许可证第 2 版（Mulan PSL v2）。镜像中的第三方软件适用各自的许可证。使用前请查看分发渠道适用的容器许可协议。软件按现状提供，不作任何担保。部署前请验证兼容性并备份数据。

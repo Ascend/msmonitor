@@ -1,0 +1,93 @@
+# msMonitor Center (beta)
+
+## Quick Reference
+
+| Item | Value |
+| --- | --- |
+| Image | `msmonitor-center`, full `visualization` target |
+| Host | Linux CPU with Docker. No NPU, CANN or TorchNPU required. |
+| Ports | 8443 for metrics and control, 3000 for Grafana |
+| State | Mount a dedicated volume at `/data`. The process runs as UID and GID 10001. |
+| Downloads | [Channels and historical tags](../supported_tags.md) |
+
+## What the image does
+
+The center receives training metrics, registers nodes and tracks heartbeats. VictoriaMetrics $VM_VERSION stores time series, PostgreSQL $PG_VERSION stores control data, and HAProxy routes requests. Grafana from `$GRAFANA_IMAGE` provides dashboards. The training collector runs separately.
+
+The control service uses `deploy/center/control/requirements.txt`.
+
+## Image tags and Dockerfiles
+
+The table shows quarterly tags for both systems. Check [download channels and historical tags](../supported_tags.md) for published images. AscendHub is the primary release channel.
+
+| Base image | Python | Quarterly example | Build file |
+| --- | --- | --- | --- |
+| `$BASE_IMAGE` | $PYTHON_VERSION | `$release-$suffix-master` | [docker/center/Dockerfile.ubuntu](Dockerfile.ubuntu) |
+| `$oe_base` | $oe_py | `$release-$oe_suffix-master` | [docker/center/Dockerfile.openEuler](Dockerfile.openEuler) |
+
+Tags follow `version-OS-Python[-architecture]-source`. The OS field includes the distribution name and version. The Python field uses `py` followed by the major and minor version. Daily builds use UTC timestamps, for example `20261228080000-$suffix-poc`. Quarterly releases use the component version. To select an architecture, pass a full tag such as `$release-$suffix-arm64-master`. No chip, CANN or TorchNPU field applies.
+
+The script maps `monitor_poc` to `poc`, `master` to `master` and other branches to `dev`. For a detached checkout, CI can set `MSMONITOR_BRANCH` to the actual source branch. Detached builds default to `dev`.
+
+## Quick Start
+
+### Daily and quarterly builds
+
+Run from the repository root. For daily builds, omit the tag or use `:daily`. For quarterly builds, replace the example version with the assigned release version. The script prints the full image name. The OCI version label and startup banner use the same version or timestamp.
+
+```sh
+# Daily build
+bash deploy/center/build_image.sh msmonitor-center:daily visualization both
+# Quarterly example
+bash deploy/center/build_image.sh msmonitor-center:$release visualization both
+```
+
+Use `both` to build Ubuntu and openEuler in sequence with the same UTC timestamp or quarterly version. Use `ubuntu` or `openEuler` to build one system. Custom local tags and full architecture tags require a single system. Omitting the third argument keeps the original Debian build. For an untagged image name, set `MSMONITOR_VERSION` to a 14-digit UTC timestamp or a quarterly version to override the default daily build.
+
+The Ubuntu script uses host networking for the build. Set `BUILD_NETWORK=default` to use Docker's default build network. For Python it tries Huawei Cloud and then PyPI. For PostgreSQL it tries Tencent Cloud and then the official repository, using the official signing key for both. Override these settings with `PIP_INDEX_URL`, `PIP_FALLBACK_INDEX_URL`, `PGDG_MIRROR_URL` and `PGDG_FALLBACK_MIRROR_URL`. Set a fallback variable to an empty string to disable it.
+
+Startup displays the component version, copyright and license notice. For release builds, set `CONTAINER_LICENSE_URL` to the approved HTTPS agreement URL. When unset, the notice covers the source license and third-party software only.
+
+### Run a local instance
+
+For a local test you can still use a fixed tag. To run a daily or quarterly build, skip this build step and set `IMAGE` to the full name printed above.
+
+```sh
+IMAGE=msmonitor-center:ubuntu
+bash deploy/center/build_image.sh "$$IMAGE" visualization ubuntu
+```
+
+This example uses unauthenticated HTTP on loopback only. Use a fresh volume. For shared deployments, configure TLS, tenant credentials and a Grafana password before exposing any service.
+
+```sh
+docker run -d --name msmonitor-center \
+  -p 127.0.0.1:8443:8443 -p 127.0.0.1:3000:3000 \
+  -v msmonitor-center-data:/data "$$IMAGE" \
+  --remote-write-url http://127.0.0.1:8443
+docker logs -f msmonitor-center
+```
+
+Wait for the Grafana dashboard address, then press Ctrl+C to leave the log view. Open `http://127.0.0.1:3000/d/msmonitor-l1` and change the initial `admin` / `admin` credentials. Use the training address printed by the center for local clients.
+
+```sh
+docker exec msmonitor-center python /app/center.py healthcheck
+docker exec msmonitor-center python /app/center.py visualization-healthcheck
+docker stop -t 60 msmonitor-center
+docker rm msmonitor-center
+```
+
+The volume survives removal. Reuse it only with a compatible build. Back up existing data before an upgrade.
+
+### Local development
+
+Edit `deploy/center/control`, `deploy/center/query` or `deploy/center/grafana`. Rebuild with a separate tag and test with a new volume. Run these commands from the repository root on a CPU host.
+
+```sh
+bash deploy/center/build_image.sh msmonitor-center:local visualization ubuntu
+python3 docker/images.py
+python3 docker/images.py --check
+```
+
+## License and disclaimer
+
+msMonitor source code is licensed under Mulan PSL v2. Bundled third-party software retains its respective licenses. Review the distribution channel's applicable container agreement before use. The software is provided as is, without warranty. Validate compatibility and back up your data before deployment.

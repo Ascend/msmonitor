@@ -1,0 +1,16 @@
+# Release builds use the repository root. Include only center image inputs.
+**
+!docker/center/Dockerfile.*
+!docker/center/install_deps.sh
+!docker/center/entrypoint.sh
+!deploy/center/control/*.py
+!deploy/center/control/standalone-haproxy.cfg
+!deploy/center/control/requirements.txt
+!deploy/center/control/wheelhouse/*.whl
+!deploy/center/query/*.py
+!deploy/center/grafana/provisioning/**/*.yaml
+!deploy/center/grafana/dashboards/*.json
+!deploy/center/grafana/plugins/**
+!deploy/center/prototype/index.html
+!deploy/center/prototype/topology.js
+!deploy/center/prototype/monitor.js

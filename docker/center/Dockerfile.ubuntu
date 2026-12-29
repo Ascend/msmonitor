@@ -1,0 +1,110 @@
+# Build from the repository root with the release Dockerfile selected via -f.
+ARG MSMONITOR_VERSION=dev
+ARG BASE_IMAGE=ubuntu:24.04
+ARG PYTHON_VERSION=3.12
+ARG PG_VERSION=15
+ARG VM_VERSION=v1.155.0
+ARG GRAFANA_IMAGE=grafana/grafana:12.2.0-ubuntu
+FROM victoriametrics/vmstorage:${VM_VERSION}-cluster AS vmstorage
+FROM victoriametrics/vminsert:${VM_VERSION}-cluster AS vminsert
+FROM victoriametrics/vmselect:${VM_VERSION}-cluster AS vmselect
+FROM victoriametrics/vmauth:${VM_VERSION} AS vmauth
+
+FROM ${BASE_IMAGE} AS runtime
+ARG PYTHON_VERSION
+RUN apt-get -o Acquire::Retries=2 update --error-on=any \
+    && apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+    ca-certificates haproxy python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+RUN python3 -c 'import sys; assert sys.version_info[:2] == tuple(map(int, sys.argv[1].split(".")))' "$PYTHON_VERSION" \
+    && mkdir -p /usr/local/bin \
+    && ln -sf /usr/bin/python3 /usr/local/bin/python \
+    && groupadd --gid 10001 msmonitor \
+    && useradd --uid 10001 --gid 10001 --no-create-home msmonitor \
+    && install -d -m 0700 -o 10001 -g 10001 /data \
+    && install -m 0600 -o 10001 -g 10001 /dev/null /data/.center.lock
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 UVICORN_HOST=0.0.0.0 \
+    PYTHONPATH=/opt/python PATH="/opt/python/bin:${PATH}"
+
+FROM runtime AS dependencies
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_FALLBACK_INDEX_URL=
+COPY docker/center/install_deps.sh /build/install_deps.sh
+RUN --mount=type=bind,source=deploy/center/control,target=/build/control \
+    cd /build/control && sh /build/install_deps.sh
+
+FROM runtime AS i8-service
+COPY --from=dependencies /opt/python /opt/python
+WORKDIR /app
+COPY deploy/center/control/app.py deploy/center/control/registry.py ./
+RUN python -c 'import app, psycopg_pool' && uvicorn --version
+USER 10001:10001
+EXPOSE 8080
+CMD ["uvicorn", "app:app", "--port", "8080", "--no-access-log", "--no-proxy-headers", "--ws", "none", "--limit-concurrency", "256", "--timeout-keep-alive", "5", "--timeout-graceful-shutdown", "15"]
+
+FROM runtime AS center
+ARG MSMONITOR_VERSION
+ARG CONTAINER_LICENSE_URL
+ENV MSMONITOR_VERSION=${MSMONITOR_VERSION}
+LABEL org.opencontainers.image.title="msmonitor-center" \
+      org.opencontainers.image.version="${MSMONITOR_VERSION}"
+COPY --from=dependencies /opt/python /opt/python
+RUN apt-get -o Acquire::Retries=2 update --error-on=any \
+    && apt-get -o Acquire::Retries=2 install -y --no-install-recommends postgresql-common curl tini \
+    && printf '\ncreate_main_cluster = false\n' >> /etc/postgresql-common/createcluster.conf \
+    && curl -fsS --retry 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/pgdg.asc \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG PG_VERSION
+ENV PG_BIN_DIR=/usr/lib/postgresql/${PG_VERSION}/bin
+ARG PGDG_MIRROR_URL=https://apt.postgresql.org/pub/repos/apt
+ARG PGDG_FALLBACK_MIRROR_URL=
+RUN set -eu; \
+    . /etc/os-release; \
+    download_pg() { \
+        printf 'deb [signed-by=/etc/apt/keyrings/pgdg.asc] %s %s-pgdg main\n' "$1" "${VERSION_CODENAME:?Missing Ubuntu codename}" > /etc/apt/sources.list.d/pgdg.list \
+        && apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=20 update --error-on=any \
+        && apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=20 install -y --download-only --no-install-recommends "postgresql-${PG_VERSION}"; \
+    }; \
+    if ! download_pg "$PGDG_MIRROR_URL"; then \
+        if [ -z "${PGDG_FALLBACK_MIRROR_URL:-}" ] || [ "$PGDG_MIRROR_URL" = "$PGDG_FALLBACK_MIRROR_URL" ]; then \
+            exit 1; \
+        fi; \
+        echo "Retrying PostgreSQL download with the fallback mirror." >&2; \
+        download_pg "$PGDG_FALLBACK_MIRROR_URL"; \
+    fi; \
+    apt-get install -y --no-download --no-install-recommends "postgresql-${PG_VERSION}"; \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=vmstorage /vmstorage-prod /usr/local/bin/vmstorage
+COPY --from=vminsert /vminsert-prod /usr/local/bin/vminsert
+COPY --from=vmselect /vmselect-prod /usr/local/bin/vmselect
+COPY --from=vmauth /vmauth-prod /usr/local/bin/vmauth
+WORKDIR /app
+COPY docker/center/entrypoint.sh deploy/center/control/app.py deploy/center/control/registry.py ./
+COPY deploy/center/control/center.py deploy/center/control/center_config.py deploy/center/control/enrollment.py ./
+COPY deploy/center/control/visualization.py deploy/center/control/query_runtime.py deploy/center/control/standalone-haproxy.cfg ./
+COPY deploy/center/query/*.py /app/query/
+RUN if [ -n "$CONTAINER_LICENSE_URL" ]; then \
+        printf '%s\n' "$CONTAINER_LICENSE_URL" | grep -Eq '^https://[^[:space:]]+$' \
+        && printf '%s\n' "$CONTAINER_LICENSE_URL" > /app/container-license-url; \
+    fi
+USER 10001:10001
+RUN /usr/bin/tini --version && /usr/sbin/haproxy -v \
+    && "$PG_BIN_DIR/postgres" --version \
+    && "$PG_BIN_DIR/initdb" --version \
+    && python -c 'import app, center, query.server, psycopg_pool' && uvicorn --version
+EXPOSE 8443
+HEALTHCHECK --interval=10s --timeout=15s --start-period=120s CMD ["python", "/app/center.py", "healthcheck"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/bin/sh", "/app/entrypoint.sh"]
+
+FROM ${GRAFANA_IMAGE} AS grafana
+FROM center AS visualization
+
+COPY --from=grafana /usr/share/grafana /usr/share/grafana
+COPY deploy/center/grafana/provisioning /opt/msmonitor-visualization/provisioning
+COPY deploy/center/grafana/dashboards /etc/grafana/dashboards
+COPY deploy/center/grafana/plugins /opt/msmonitor-visualization/plugins
+
+RUN /usr/share/grafana/bin/grafana --version
+ENV MSMONITOR_VISUALIZATION=1
+EXPOSE 3000
