@@ -293,6 +293,7 @@ TEST_F(ProcessorTest, GroupsTracesAndFlushesTailWhileExportingEachMetric)
     options.processId = 10;
     Append("msmonitor_10_100_2.jsonl", "{}\n{}\n{}\n{}\n{}\n");
     TraceOptions traceOptions;
+    options.recursiveInput = false;  // The live reader must not scan transient export directories.
     traceOptions.outputDir = options.inputDir / "traces";
     traceOptions.stepsPerFile = 2;
     StepTraceExporter traceExporter(traceOptions);
@@ -343,6 +344,7 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
     appendStep(39);
     StepDataAnalyser stepAnalyser(options);
     TraceOptions traceOptions;
+    options.recursiveInput = false;  // The live reader must not scan transient export directories.
     traceOptions.outputDir = options.inputDir / "trace";
     traceOptions.stepsPerFile = 5;
     StepTraceExporter traceExporter(traceOptions);
@@ -403,7 +405,7 @@ TEST_F(ProcessorTest, EndsEachCollectionAtItsRankFooterEvenWhenStopPrecedesTheLa
             {
                 // The current snapshot ends at 42. The writer then appends, rotates and starts a new collection.
                 Append(file, marker(43) + marker(44) + marker(45));
-                Append(next, R"({"kind":"Kernel","name":"late","startNs":4501,"endNs":4510,"deviceId":0})"
+                Append(next, R"({"kind":"Kernel","name":"late","startNs":4501,"endNs":4510,"deviceId":0,"streamId":1})"
                              "\n" +
                                  footer + marker(46) + footer);
             }
@@ -500,6 +502,40 @@ TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
     EXPECT_EQ(steps.back()->boundary.stepId, 8U);
 }
 
+TEST_F(ProcessorTest, InvalidRecordsDoNotStopTheRankOrReachExporters)
+{
+    Append("msmonitor_10_100_2.jsonl",
+           R"({"kind":"Marker","sourceKind":"Host","domain":"default","name":"step 1","startNs":1,"endNs":10}
+{"kind":"API","startNs":2,"endNs":2}
+{"kind":]
+[]
+{}
+{"kind":"Kernel","startNs":3,"endNs":4,"streamId":0}
+{"kind":"Communication","startNs":3,"endNs":4,"deviceId":0}
+{"kind":"Kernel","startNs":3,"endNs":4,"deviceId":0,"streamId":1,"name":false}
+{"kind":"API","startNs":4,"endNs":3}
+{"kind":"API","startNs":4,"endNs":5,"threadId":-1}
+{"kind":"rank_device_map","rank":2,"device":"bad"}
+{"kind":"Marker","sourceKind":"Host","domain":"default","name":"step 2","startNs":10,"endNs":20}
+{"kind":"Kernel","deviceId":0,"streamId":1,"startNs":11,"endNs":12}
+{"kind":"rank_device_map","rank":2,"device":[0]}
+)");
+    StepDataAnalyser stepAnalyser(options);
+    Processor processor(options, stepAnalyser, metrics, trace);
+    metrics.onExport = [&](const StepDataOutput &step)
+    {
+        ASSERT_EQ(step.ownedEvents.size(), 1U);
+        EXPECT_EQ(step.ownedEvents.front()->data.String("kind"), step.boundary.stepId == 1 ? "API" : "Kernel");
+    };
+    processor.RequestOutputFlush(1);
+    auto task = std::async(std::launch::async, [&] { processor.Run(); });
+    EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(1); }));
+    processor.RequestStop();
+    EXPECT_NO_THROW(task.get());
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
+    EXPECT_EQ(trace.steps, metrics.steps);
+}
+
 TEST_F(ProcessorTest, KeepsStepLikeUserRangeWithoutCreatingBoundary)
 {
     StepDataAnalyser stepAnalyser(options);
@@ -533,7 +569,7 @@ TEST_F(ProcessorTest, EmptyPollBetweenWriterFlushesKeepsStepOpen)
     analyser.EndBatch({true, false}, emit);
     analyser.EndBatch({false, false}, emit);
     EXPECT_TRUE(steps.empty());
-    analyser.ProcessLine({{}, 2, R"({"kind":"Kernel","deviceId":0,"startNs":120,"endNs":150})"});
+    analyser.ProcessLine({{}, 2, R"({"kind":"Kernel","deviceId":0,"streamId":1,"startNs":120,"endNs":150})"});
     analyser.EndBatch({true, false}, emit);
     analyser.Finish(true, emit);
     ASSERT_EQ(steps.size(), 1U);
@@ -931,7 +967,6 @@ TEST_F(ProcessorTest, CollectStopConsumesUnterminatedJsonOnceAndKeepsReadOffsets
     processor.Run();
 
     EXPECT_TRUE(processor.FlushComplete(1));
-    EXPECT_FALSE(processor.IncompleteTail());
     EXPECT_EQ(analyser.lines, (std::vector<std::string>{"{\"id\":1}", "{\"id\":2}", "{\"id\":3}"}));
     EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2, 3}));
     EXPECT_EQ(trace.steps, metrics.steps);
@@ -968,10 +1003,28 @@ TEST_F(ProcessorTest, CollectStopWaitsForSplitRecordAndExportsEachLineOnce)
     };
     processor.Run();
     EXPECT_TRUE(processor.FlushComplete(1));
-    EXPECT_FALSE(processor.IncompleteTail());
     EXPECT_EQ(analyser.lines, (std::vector<std::string>{prefix + suffix, "{}"}));
     EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
     EXPECT_EQ(trace.steps, metrics.steps);
+}
+
+TEST_F(ProcessorTest, SkipsOversizedLinesAcrossReadsAndKeepsLineNumbers)
+{
+    options.maxLineBytes = 8;
+    options.readChunkBytes = 16;
+    JsonlReader reader(options);
+    const std::string file = "msmonitor_10_100_2.jsonl";
+    Append(file, "0123456789\n0123456789");
+    std::vector<std::uintmax_t> lines;
+    const auto consume = [&](const JsonlLine &line)
+    {
+        EXPECT_EQ(line.text, "{}");
+        lines.push_back(line.lineNumber);
+    };
+    EXPECT_FALSE(reader.Poll(consume, true).hasPartialLine);
+    Append(file, "{}\n{}\n");
+    EXPECT_FALSE(reader.Poll(consume, true).hasPartialLine);
+    EXPECT_EQ(lines, (std::vector<std::uintmax_t>{3}));
 }
 
 TEST_F(ProcessorTest, LateAppendCompletesReportedTailAtOriginalLineNumber)
@@ -994,7 +1047,7 @@ TEST_F(ProcessorTest, LateAppendCompletesReportedTailAtOriginalLineNumber)
     EXPECT_EQ(lines.front(), "{\"id\":42}");
 }
 
-TEST_F(ProcessorTest, CollectStopReportsTruncatedTailAfterDrainingAndAcceptsNextCollection)
+TEST_F(ProcessorTest, CollectStopDrainsDespiteTruncatedTailAndAcceptsNextCollection)
 {
     Append("msmonitor_10_100_2.jsonl",
            R"({"kind":"Marker","name":"step 1","sourceKind":"Host","domain":"default","startNs":1,"endNs":2})"
@@ -1009,10 +1062,8 @@ TEST_F(ProcessorTest, CollectStopReportsTruncatedTailAfterDrainingAndAcceptsNext
     processor.RequestOutputFlush(1);
     auto worker = std::async(std::launch::async, [&] { processor.Run(); });
     EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(1); }));
-    EXPECT_TRUE(processor.IncompleteTail());
     processor.RequestOutputFlush(2);
     EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(2); }));
-    EXPECT_TRUE(processor.IncompleteTail());
     Append("msmonitor_10_200_2.jsonl",
            R"({"kind":"Marker","name":"step 2","sourceKind":"Host","domain":"default","startNs":2,"endNs":3})"
            "\n"
@@ -1022,7 +1073,6 @@ TEST_F(ProcessorTest, CollectStopReportsTruncatedTailAfterDrainingAndAcceptsNext
     processor.RequestStop();
     worker.get();
 
-    EXPECT_FALSE(processor.IncompleteTail());
     EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{1, 2}));
     EXPECT_EQ(trace.steps, metrics.steps);
 }

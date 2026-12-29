@@ -148,7 +148,6 @@ class RankWorker
         return processor_->FlushComplete(generation);
     }
 
-    bool IncompleteTail() const { return processor_->IncompleteTail(); }
     bool TraceFailed() const { return traceUnavailable_ || processor_->TraceFailed(); }
 
     bool IsRunning() const { return running_.load(); }
@@ -182,21 +181,16 @@ class RankWorker
         {
             return;
         }
-        const auto *value = record.Get("value");
         const auto *timestamp = record.Get("timestamp_ns");
-        if (!yyjson_is_str(value) || (timestamp && !yyjson_is_uint(timestamp)))
-        {
-            return;
-        }
-        const auto doc = process::JsonRecord::Parse({yyjson_get_str(value), yyjson_get_len(value)});
-        const auto *groups = yyjson_doc_get_root(doc.get());
+        const process::JsonRecord mapping(record.StringView("value"));
+        const auto *groups = mapping.Root();
         if (yyjson_obj_size(groups) == 0)
         {
             return;
         }
         process::GroupSnapshot snapshot{};
         // Stop records have no capture timestamp. Use the observation time for their membership sample.
-        snapshot.timestampMs = timestamp ? static_cast<std::int64_t>(yyjson_get_uint(timestamp) / 1000000)
+        snapshot.timestampMs = timestamp ? static_cast<std::int64_t>(record.Uint("timestamp_ns") / 1000000)
                                          : std::chrono::duration_cast<std::chrono::milliseconds>(
                                                std::chrono::system_clock::now().time_since_epoch())
                                                .count();
@@ -545,10 +539,6 @@ class RankSupervisor
             else if (!it->second->RequestAndCheckFlush(generation))
             {
                 pending = true;
-            }
-            else if (it->second->IncompleteTail())
-            {
-                result = "incomplete JSONL tail for rank " + std::to_string(rank);
             }
             else if (it->second->TraceFailed())
             {

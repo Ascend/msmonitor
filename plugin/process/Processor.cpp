@@ -87,7 +87,6 @@ struct Processor::Impl
         return metricFlushed_ >= generation && (traceFlushed_ >= generation || traceFailed_);
     }
 
-    bool IncompleteTail() const { return incompleteTail_; }
     bool TraceFailed() const { return traceFailed_; }
 
     // Change scheduling state without accessing stage objects from another thread.
@@ -167,11 +166,6 @@ struct Processor::Impl
                 pendingFlush = requested;
             }
             const auto batch = reader_.Poll(analyseLine, pendingFlush != 0);
-            // A stop retry must report the same corruption until the next collection supplies new input.
-            if (batch.incompleteTail || batch.hasData)
-            {
-                incompleteTail_ = batch.incompleteTail;
-            }
             if (batch.incompleteTail)
             {
                 analyser_.Finish(false, publish);
@@ -312,7 +306,6 @@ struct Processor::Impl
     std::atomic<std::uint64_t> flushRequested_{0};
     std::atomic<std::uint64_t> metricFlushed_{0};
     std::atomic<std::uint64_t> traceFlushed_{0};
-    std::atomic<bool> incompleteTail_{false};
     std::atomic<bool> traceFailed_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> used_{false};
@@ -343,7 +336,6 @@ void Processor::Run() { impl_->Run(); }
 
 void Processor::RequestOutputFlush(std::uint64_t generation) { impl_->RequestOutputFlush(generation); }
 bool Processor::FlushComplete(std::uint64_t generation) const { return impl_->FlushComplete(generation); }
-bool Processor::IncompleteTail() const { return impl_->IncompleteTail(); }
 bool Processor::TraceFailed() const { return impl_->TraceFailed(); }
 
 void Processor::RequestStop() { impl_->RequestStop(); }

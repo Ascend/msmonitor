@@ -304,7 +304,7 @@ Trace 和本地 Metric 按步号区间分目录。每轮采集时，各 Rank 从
 
 执行 `msmonitor collect stop` 后，命令会等待本节点各 Rank 完成解析和文件写入。成功返回后即可读取、复制或上传本地文件。若由训练平台或外部工具将导出文件同步到 OBS 等存储，请在同步完成后再读取远端文件。若命令超时，请按[停止采集](msmonitor_instruct.md#停止采集)中的说明重试。
 
-确认训练端停写后，processor 会解析末尾缺少换行符的完整 JSON。若尾行残缺，processor 会记录文件名和行号，导出已经读到的有效数据，并将尚未确认完成的 Step 标记为 `complete=false`。命令会报告出错的 Rank。
+确认训练端停写后，processor 会解析末尾缺少换行符的完整 JSON。尾行残缺时，processor 等待补写。若静默期结束后仍不完整，processor 记录错误并导出已读到的有效数据，将尚未确认完成的 Step 标记为 `complete=false`。单条记录损坏不会导致 `msmonitor collect stop` 失败。
 
 </details>
 

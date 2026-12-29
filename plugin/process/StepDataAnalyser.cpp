@@ -38,14 +38,38 @@ enum EventSide : std::size_t
     SideCount
 };
 
-EventSide GetEventSide(const JsonRecord &data)
+// Check fields used by analysis and the asynchronous exporters before publishing a record.
+EventSide ValidateEvent(const JsonRecord &data, std::string_view kind)
 {
-    const auto source = data.Get("sourceKind");
-    if (!source)
+    data.StringView("name", "");
+    data.Uint("processId", 0);
+    const auto source = data.StringView("sourceKind", "");
+    const bool isOp = kind == "Kernel" || kind == "Communication";
+    const bool onDevice = isOp || data.Get("deviceId");
+    if (onDevice)
     {
-        return data.Get("deviceId") ? Device : Host;
+        data.Uint("deviceId");
+        if (isOp)
+        {
+            data.Uint("streamId");
+            data.StringView("type", "");
+            data.StringView("commName", "");
+        }
+        else
+        {
+            data.Uint("streamId", 0);
+        }
     }
-    return yyjson_equals_str(source, "Device") ? Device : Host;
+    if (!onDevice || source == "Host")
+    {
+        data.Uint("threadId", 0);
+    }
+    if (kind == ProcessConstants::MarkerKind)
+    {
+        data.Uint("id", 0);
+        data.StringView("domain", "");
+    }
+    return source == "Device" || (source.empty() && onDevice) ? Device : Host;
 }
 
 std::optional<StepBoundary> DecodeStepMarker(const StepEvent &event)
@@ -150,28 +174,58 @@ struct StepDataAnalyser::Impl
         {
             return false;
         }
-        JsonRecord data(line.text);
-        const auto kind = data.StringView(ProcessConstants::KindKey);
-        if (kind == ProcessConstants::RankDeviceMapKind || kind == ProcessConstants::ParallelGroupInfoKind)
+        std::optional<StepEvent> parsed;
+        EventSide side;
+        std::string_view kind{"unknown"};
+        try
         {
-            if (metadataSink_)
+            auto &event = parsed.emplace(StepEvent{0, 0, JsonRecord(line.text)});
+            const auto &data = event.data;
+            kind = data.StringView(ProcessConstants::KindKey);
+            if (kind.empty())
             {
-                metadataSink_(data);
+                throw JsonRecord::Invalid("empty event kind");
             }
-            VLOG(1) << "Process received non-timed metadata, kind: " << kind << ", rank: " << options_.rank;
-            // JsonlProcessManager::RunPostTask writes this after the last activity records.
-            return kind == ProcessConstants::RankDeviceMapKind && yyjson_is_int(data.Get("rank")) &&
-                   yyjson_get_sint(data.Get("rank")) == options_.rank && yyjson_is_arr(data.Get("device"));
+            const bool footer = kind == ProcessConstants::RankDeviceMapKind;
+            if (footer || kind == ProcessConstants::ParallelGroupInfoKind)
+            {
+                if (footer && (!yyjson_is_int(data.Get("rank")) || !yyjson_is_arr(data.Get("device"))))
+                {
+                    throw JsonRecord::Invalid("invalid rank or device list");
+                }
+                if (metadataSink_)
+                {
+                    metadataSink_(data);
+                }
+                VLOG(1) << "Process received non-timed metadata, kind: " << kind << ", rank: " << options_.rank;
+                // JsonlProcessManager::RunPostTask writes this after the last activity records.
+                return footer && yyjson_get_sint(data.Get("rank")) == options_.rank;
+            }
+            event.startNs = data.Uint(ProcessConstants::StartNsKey);
+            event.endNs = data.Uint(ProcessConstants::EndNsKey);
+            if (event.endNs < event.startNs)
+            {
+                throw JsonRecord::Invalid("event end precedes start, start_ns: " + std::to_string(event.startNs) +
+                                          ", end_ns: " + std::to_string(event.endNs));
+            }
+            side = ValidateEvent(data, kind);
         }
-        const auto start = data.Uint(ProcessConstants::StartNsKey);
-        const auto end = data.Uint(ProcessConstants::EndNsKey);
-        if (end < start)
+        catch (const JsonRecord::Invalid &e)
         {
-            throw std::runtime_error("event end precedes start");
+            ++invalidRecords_;
+            if (invalidRecords_ <= 5 || invalidRecords_ % 1000 == 0)
+            {
+                kind = kind.substr(0, 64);
+                LOG(ERROR) << "Process skipped invalid record, rank: " << options_.rank << ", file: " << line.file
+                           << ", line: " << line.lineNumber << ", kind: " << kind.substr(0, kind.find_first_of("\r\n"))
+                           << ", count: " << invalidRecords_ << ", reason: " << e.what();
+            }
+            return false;
         }
-        StepEvent event{start, end, std::move(data)};
+        auto &event = *parsed;
+        const auto start = event.startNs;
+        const auto end = event.endNs;
         const auto boundary = kind == ProcessConstants::MarkerKind ? decodeStep_(event) : std::nullopt;
-        const auto side = GetEventSide(event.data);
         auto &lane = lanes_[side];
         // Step markers identify their own step. Other ranges may cross a sealed interval.
         const bool late = boundary ? (publishedStep_ && boundary->stepId <= *publishedStep_)
@@ -446,6 +500,7 @@ struct StepDataAnalyser::Impl
     std::map<std::uint64_t, PendingStep> steps_;
     std::optional<std::uint64_t> publishedStep_;
     std::size_t bufferedInputBytes_{0};
+    std::size_t invalidRecords_{0};
     std::uint64_t batchId_{0};
     std::chrono::steady_clock::time_point lastInput_{};
 };

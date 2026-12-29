@@ -26,26 +26,31 @@ namespace msmonitor::process
 class JsonRecord
 {
    public:
+    struct Invalid final : std::runtime_error
+    {
+        using std::runtime_error::runtime_error;
+    };
+
     using Document = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
 
     static Document Parse(std::string_view text)
     {
-        return Document(yyjson_read(text.data(), text.size(), 0), yyjson_doc_free);
+        yyjson_read_err error{};
+        return Read(text, error);
     }
 
     explicit JsonRecord(std::string_view text) : doc_(nullptr, yyjson_doc_free)
     {
         yyjson_read_err error{};
-        // yyjson leaves the input unchanged without YYJSON_READ_INSITU.
-        doc_.reset(yyjson_read_opts(const_cast<char *>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr, &error));
+        doc_ = Read(text, error);
         if (!doc_)
         {
-            throw std::runtime_error("invalid JSON at byte " + std::to_string(error.pos) + ": " +
-                                     (error.msg ? error.msg : "unknown error"));
+            throw Invalid("invalid JSON at byte " + std::to_string(error.pos) + ": " +
+                          (error.msg ? error.msg : "unknown error"));
         }
         if (!yyjson_is_obj(Root()))
         {
-            throw std::runtime_error("expected a JSON object");
+            throw Invalid("expected a JSON object");
         }
     }
 
@@ -61,7 +66,7 @@ class JsonRecord
         }
         if (!yyjson_is_str(value))
         {
-            throw std::runtime_error(std::string("missing or invalid string: ") + key);
+            throw Invalid(std::string("missing or invalid string: ") + key);
         }
         return {yyjson_get_str(value), yyjson_get_len(value)};
     }
@@ -80,12 +85,23 @@ class JsonRecord
         }
         if (!yyjson_is_uint(value))
         {
-            throw std::runtime_error(std::string("missing or invalid unsigned integer: ") + key);
+            throw Invalid(std::string("missing or invalid unsigned integer: ") + key);
         }
         return yyjson_get_uint(value);
     }
 
    private:
+    static Document Read(std::string_view text, yyjson_read_err &error)
+    {
+        // yyjson leaves the input unchanged without YYJSON_READ_INSITU.
+        auto *doc = yyjson_read_opts(const_cast<char *>(text.data()), text.size(), YYJSON_READ_NOFLAG, nullptr, &error);
+        if (!doc && error.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION)
+        {
+            throw std::bad_alloc();
+        }
+        return Document(doc, yyjson_doc_free);
+    }
+
     Document doc_;
 };
 }  // namespace msmonitor::process
