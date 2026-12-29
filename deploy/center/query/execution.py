@@ -68,27 +68,92 @@ def cache_ttl(end, live_ttl=10):
     return 120 if end < time() * 1000 - 120_000 else live_ttl
 
 
+_CGROUP = Path("/sys/fs/cgroup")
+_FALLBACK_WORKERS = 8
+
+
+def _cgroup_dirs():
+    # Containers often expose their own cgroup at the mount root. On hosts,
+    # controllers can instead be enabled only on an ancestor of our process.
+    paths = {}
+    try:
+        for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines():
+            _, controllers, path = line.split(":", 2)
+            relative = Path(path.lstrip("/"))
+            if ".." not in relative.parts:
+                paths.update(dict.fromkeys(controllers.split(","), relative))
+    except (OSError, ValueError):
+        pass
+    return paths
+
+
+def _limits(paths, controller, reader):
+    roots = ("", "memory") if controller == "memory" else ("", "cpu", "cpu,cpuacct", "cpuacct,cpu")
+    for root in roots:
+        relative = paths.get(controller if root else "", Path())
+        for path in (relative, *relative.parents):
+            try:
+                yield reader(_CGROUP / root / path, not root)
+            except (OSError, ValueError):
+                continue
+
+
+def _cpu_limit(directory, unified):
+    if unified:
+        quota, period = (directory / "cpu.max").read_text(encoding="ascii").split()
+        if quota == "max":
+            return None
+    else:
+        quota = (directory / "cpu.cfs_quota_us").read_text(encoding="ascii").strip()
+        if quota == "-1":
+            return None
+        period = (directory / "cpu.cfs_period_us").read_text(encoding="ascii")
+    if int(period) <= 0 or int(quota) <= 0:
+        raise ValueError("Invalid CPU quota")
+    return max(1, int(quota) // int(period))
+
+
+def _memory_limit(directory, unified):
+    filename = "memory.max" if unified else "memory.limit_in_bytes"
+    value = (directory / filename).read_text(encoding="ascii").strip()
+    if unified and value == "max":
+        return None
+    limit = int(value)
+    if limit < 0:
+        raise ValueError("Invalid memory limit")
+    # The v1 unlimited sentinel is LONG_MAX rounded down to a page boundary.
+    return None if not unified and limit >= 2**62 else limit
+
+
+def _physical_memory():
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and size > 0:
+            return pages * size
+    except (AttributeError, OSError, ValueError) as error:
+        logging.debug("Could not read physical memory: %s", error)
+    return None
+
+
 @lru_cache(maxsize=1)
 def worker_count():
     # Interactive scripts and daemon processes cannot spawn an importable child.
     if current_process().daemon or getattr(sys.modules["__main__"], "__file__", None) == "<stdin>":
         return 1
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    try:
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="ascii").split()
-        if quota != "max":
-            cpus = min(cpus, max(1, int(quota) // int(period)))
-    except (OSError, ValueError) as error:
-        logging.debug("Could not read cgroup cpu limit: %s", error)
-    # Use physical memory as the budget on hosts without a cgroup memory limit.
-    memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    try:
-        limit = Path("/sys/fs/cgroup/memory.max").read_text(encoding="ascii").strip()
-        if limit != "max":
-            memory = min(memory, int(limit))
-    except (OSError, ValueError) as error:
-        logging.debug("Could not read cgroup memory limit: %s", error)
-    return min(cpus, max(1, (memory // (1024 * 1024) - 384) // 192))
+    paths = _cgroup_dirs()
+    cpu_limits = list(_limits(paths, "cpu", _cpu_limit))
+    memory_limits = list(_limits(paths, "memory", _memory_limit))
+    # An explicit unlimited value (None) is different from an unreadable controller.
+    capacity = min([cpus, *(limit for limit in cpu_limits if limit is not None)])
+    budgets = [size for size in [_physical_memory(), *memory_limits] if size is not None]
+    if budgets:
+        capacity = min(capacity, max(1, (min(budgets) // (1024 * 1024) - 384) // 192))
+    if not cpu_limits or not memory_limits or not budgets:
+        logging.warning("Incomplete CPU or memory limits, limiting query workers to at most %d", _FALLBACK_WORKERS)
+        capacity = min(capacity, _FALLBACK_WORKERS)
+    return capacity
 
 
 def run_partition(worker, url, args):

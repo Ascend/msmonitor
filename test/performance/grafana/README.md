@@ -39,7 +39,7 @@ bash run.sh --level all --ranks 100000 \
 
 每个 Rank 属于一个节点内的 TP 组和一个跨节点的 DP 组。L2 生成 dataloader、forward 和 backward。L3 生成 MatMulV2、FlashAttentionScore、hcom_allReduce_ 和 hcom_reduceScatter_，合计 6 个算子与流的组合，每个组合有两个分簇。Rank 表使用最后一步，趋势覆盖所有步骤，KDE 使用最后一步的 Rank 0。合成数据便于复现，不同于下文保留 59 种算子的历史作业回放，两者耗时不可直接对比。
 
-默认端口 28300，可用 `--port` 修改。脚本默认不设置 Docker CPU 或内存配额。可单独设置 `BENCH_CPUS` 和 `BENCH_MEMORY`，例如 `BENCH_CPUS=12 BENCH_MEMORY=32g` 可复现旧的资源限制。当前查询后端根据可用 CPU 和内存自动确定聚合进程数上限。
+默认端口 28300，可用 `--port` 修改。脚本默认不设置 Docker CPU 或内存配额。可单独设置 `BENCH_CPUS` 和 `BENCH_MEMORY`。旧版脚本默认将 CPU 配额设为 `nproc` 与 12 的较小值，内存限制为 32 GiB。当 `nproc` 不小于 12 时，可用 `BENCH_CPUS=12 BENCH_MEMORY=32g` 复现旧版默认限制。当前查询后端根据可用 CPU 和内存自动确定聚合进程数上限。
 
 默认每步 12292 毫秒，可用 `--period-ms` 修改。性能模式默认依次生成 128、1024、2048、2049、4096、8192、10240 卡作业，每档一个作业，共用本轮空容器。建议先用 `--ranks 16` 试跑。10,240 卡、100 步的 `all` 作业含 1,392,640 条时序和 137,236,480 个样本，导入和回读需要几分钟。
 
