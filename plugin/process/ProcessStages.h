@@ -23,7 +23,7 @@ class StepAnalyser
     virtual ~StepAnalyser() = default;
     virtual std::int64_t Rank() const = 0;
     // True marks the last record of a collection, even if another starts in this batch.
-    virtual bool ProcessLine(const JsonlLine &line) = 0;
+    virtual bool ProcessLine(const JsonlLine &line, const EmitStepData &emit) = 0;
     virtual void EndBatch(const ReadBatch &batch, const EmitStepData &emit) = 0;
     virtual bool HasPendingSteps() const { return false; }
     virtual void Finish(bool inputComplete, const EmitStepData &emit) = 0;

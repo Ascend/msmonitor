@@ -32,8 +32,8 @@ class StepDataAnalyser final : public StepAnalyser
     StepDataAnalyser(const StepDataAnalyser &) = delete;
     StepDataAnalyser &operator=(const StepDataAnalyser &) = delete;
 
-    // Buffer timed records without publishing from inside a read batch.
-    bool ProcessLine(const JsonlLine &line) override;
+    // A large snapshot may need to release older steps before the next poll.
+    bool ProcessLine(const JsonlLine &line, const EmitStepData &emit) override;
     // A step needs a later, nonempty, partial-free batch with no intersecting event.
     // Records arriving after publication are logged and skipped if they cannot enter a pending step.
     void EndBatch(const ReadBatch &batch, const EmitStepData &emit) override;

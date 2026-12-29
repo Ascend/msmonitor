@@ -260,6 +260,8 @@ msmonitor collect stop
 
 查看 processor 日志中的 `Process collection summary`，可按 Rank 核对本轮已发布的步数（`published`）和首末步之间的缺步数（`missing`）。`Process missing steps` 指明缺失区间。未归属到 Step 的普通事件分别计入步间或边界外的 `outside_steps` 和收尾时剩余的 `tail`，这两项不代表缺失的 Step 数。
 
+单个 Rank 待分析的原始记录超过 512 MiB 时，processor 优先导出较早的 Step 并保留最近两步。若单步过大或缺少 Step 标记，仍无法释放足够空间，processor 会记录 ERROR，标记受影响的 Step 为不完整，并继续处理后续数据。汇总中的 `reclaims`、`discarded` 和 `incomplete` 分别表示回收次数、丢弃的未归属事件数和不完整的 Step 数。
+
 多机作业需要在各节点执行此命令。启用 Remote Write 时，命令等待本节点的上报任务处理完毕，远端是否接收成功请检查 processor 日志。
 
 ### 停止服务

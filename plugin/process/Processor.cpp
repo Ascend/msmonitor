@@ -148,7 +148,7 @@ struct Processor::Impl
             }
             try
             {
-                if (analyser_.ProcessLine(line))
+                if (analyser_.ProcessLine(line, publish))
                 {
                     analyser_.Finish(true, publish);
                     EnqueueOutputFlush();

@@ -27,6 +27,14 @@ namespace
 {
 using namespace std::chrono_literals;
 
+std::string MarkerLine(int id, const char *side = "Device")
+{
+    const nlohmann::json marker = {{"kind", "Marker"},    {"name", "step " + std::to_string(id)},
+                                   {"sourceKind", side},  {"domain", "default"},
+                                   {"startNs", id * 100}, {"endNs", (id + 1) * 100}};
+    return marker.dump() + "\n";
+}
+
 // Trace filenames carry the export moment and the rank; match by prefix and by rank suffix to locate a file.
 std::filesystem::path FindTraceFile(const std::filesystem::path &dir, int rank)
 {
@@ -59,7 +67,7 @@ class RecordingAnalyser final : public StepAnalyser
 {
    public:
     std::int64_t Rank() const override { return rank; }
-    bool ProcessLine(const JsonlLine &line) override
+    bool ProcessLine(const JsonlLine &line, const EmitStepData &) override
     {
         lines.emplace_back(line.text);
         if (onLine)
@@ -247,7 +255,7 @@ TEST_F(ProcessorTest, RejectsNullStep)
     {
        public:
         std::int64_t Rank() const override { return 2; }
-        bool ProcessLine(const JsonlLine &) override { return false; }
+        bool ProcessLine(const JsonlLine &, const EmitStepData &) override { return false; }
         void EndBatch(const ReadBatch &, const EmitStepData &emit) override { emit({}); }
         void Finish(bool, const EmitStepData &) override {}
     } nullAnalyser;
@@ -330,21 +338,12 @@ TEST_F(ProcessorTest, FlushesPendingTraceBeforeStopAndContinuesReading)
     // Match RankWorker: the input scan must not recurse into the live trace output.
     options.recursiveInput = false;
     const auto appendStep = [&](int id)
-    {
-        for (const auto *side : {"Host", "Device"})
-        {
-            const nlohmann::json marker = {{"kind", "Marker"},    {"name", "step " + std::to_string(id)},
-                                           {"sourceKind", side},  {"domain", "default"},
-                                           {"startNs", id * 100}, {"endNs", (id + 1) * 100}};
-            Append("msmonitor_10_100_2.jsonl", marker.dump() + "\n");
-        }
-    };
+    { Append("msmonitor_10_100_2.jsonl", MarkerLine(id, "Host") + MarkerLine(id)); };
     options.processId = 10;
     appendStep(38);
     appendStep(39);
     StepDataAnalyser stepAnalyser(options);
     TraceOptions traceOptions;
-    options.recursiveInput = false;  // The live reader must not scan transient export directories.
     traceOptions.outputDir = options.inputDir / "trace";
     traceOptions.stepsPerFile = 5;
     StepTraceExporter traceExporter(traceOptions);
@@ -387,16 +386,8 @@ TEST_F(ProcessorTest, EndsEachCollectionAtItsRankFooterEvenWhenStopPrecedesTheLa
     const std::string next = "msmonitor_10_200_2.jsonl";
     const std::string footer = R"({"kind":"rank_device_map","rank":2,"device":[0]})"
                                "\n";
-    const auto marker = [](int id)
-    {
-        return nlohmann::json{{"kind", "Marker"},       {"name", "step " + std::to_string(id)},
-                              {"sourceKind", "Device"}, {"domain", "default"},
-                              {"startNs", id * 100},    {"endNs", (id + 1) * 100}}
-                   .dump() +
-               "\n";
-    };
-    Append(file, marker(42) + R"({"kind":"parallel_group_info","value":"{}"})"
-                              "\n");
+    Append(file, MarkerLine(42) + R"({"kind":"parallel_group_info","value":"{}"})"
+                                  "\n");
     StepDataAnalyser stepAnalyser(
         options,
         [&](const JsonRecord &metadata)
@@ -404,10 +395,10 @@ TEST_F(ProcessorTest, EndsEachCollectionAtItsRankFooterEvenWhenStopPrecedesTheLa
             if (metadata.String("kind") == "parallel_group_info")
             {
                 // The current snapshot ends at 42. The writer then appends, rotates and starts a new collection.
-                Append(file, marker(43) + marker(44) + marker(45));
+                Append(file, MarkerLine(43) + MarkerLine(44) + MarkerLine(45));
                 Append(next, R"({"kind":"Kernel","name":"late","startNs":4501,"endNs":4510,"deviceId":0,"streamId":1})"
                              "\n" +
-                                 footer + marker(46) + footer);
+                                 footer + MarkerLine(46) + footer);
             }
         });
     Processor processor(options, stepAnalyser, metrics, trace);
@@ -449,7 +440,7 @@ TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
     StepDataAnalyser stepAnalyser(options);
     std::vector<StepDataPtr> steps;
     const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
-    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}); };
+    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}, emit); };
     read(R"({"kind":"Marker","name":"host range","sourceKind":"Host","domain":"default","startNs":100,"endNs":200})");
     read(R"({"kind":"Marker","name":"step 98","sourceKind":"Device","domain":"custom","startNs":100,"endNs":200})");
     read(R"({"kind":"Marker","name":"step 7","sourceKind":"Device","domain":"default","startNs":100,"endNs":200})");
@@ -502,19 +493,138 @@ TEST_F(ProcessorTest, AnalysesDeviceStepAfterLateEventsAndBuildsMetrics)
     EXPECT_EQ(steps.back()->boundary.stepId, 8U);
 }
 
+TEST_F(ProcessorTest, DrainsRotatedBacklogLargerThanBudgetBeforeAcknowledgingFlush)
+{
+    options.maxBufferedInputBytes = 4096;
+    options.emptyPollGrace = 1h;
+    std::vector<std::uint64_t> expected;
+    for (int id = 1; id <= 40; ++id)
+    {
+        expected.push_back(id);
+        Append(id <= 20 ? "msmonitor_10_100_2.jsonl" : "msmonitor_10_200_2.jsonl",
+               MarkerLine(id, "Host") + MarkerLine(id));
+    }
+    Append("msmonitor_10_200_2.jsonl", R"({"kind":"rank_device_map","rank":2,"device":[0]})");
+    StepDataAnalyser steps(options);
+    Processor processor(options, steps, metrics, trace);
+    processor.RequestOutputFlush(1);
+    auto worker = std::async(std::launch::async, [&] { processor.Run(); });
+    EXPECT_TRUE(WaitFor([&] { return processor.FlushComplete(1); }));
+    processor.RequestStop();
+    EXPECT_NO_THROW(worker.get());
+    EXPECT_EQ(metrics.steps, expected);
+    EXPECT_EQ(trace.steps, expected);
+}
+
+TEST_F(ProcessorTest, FinalScanAlsoReclaimsStepsFromALargeSnapshot)
+{
+    options.maxBufferedInputBytes = 2048;
+    std::string input;
+    for (int id = 1; id <= 40; ++id)
+    {
+        input += MarkerLine(id);
+    }
+    Append("msmonitor_10_100_2.jsonl", input);
+    StepDataAnalyser steps(options);
+    Processor processor(options, steps, metrics, trace);
+    processor.RequestStop();
+    EXPECT_NO_THROW(processor.Run());
+    ASSERT_EQ(metrics.steps.size(), 40U);
+    EXPECT_EQ(metrics.steps.back(), 40U);
+    EXPECT_EQ(trace.steps, metrics.steps);
+}
+
+TEST_F(ProcessorTest, PressureWaitsForProgressOnBothSidesAndPreservesTheQuietPeriod)
+{
+    const std::vector<std::string> lines = {MarkerLine(1),         MarkerLine(1, "Host"), MarkerLine(2),
+                                            MarkerLine(2, "Host"), MarkerLine(3, "Host"), MarkerLine(4)};
+    options.maxBufferedInputBytes = 0;
+    for (const auto &line : lines)
+    {
+        options.maxBufferedInputBytes += line.size();
+    }
+    options.emptyPollGrace = 1h;
+    StepDataAnalyser reader(options);
+    std::vector<StepDataPtr> steps;
+    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
+    for (const auto &line : lines)
+    {
+        reader.ProcessLine({{}, 1, line}, emit);
+    }
+    EXPECT_TRUE(steps.empty());  // Exactly at the budget.
+    reader.ProcessLine({{}, 2, MarkerLine(4, "Host")}, emit);
+    reader.EndBatch({true, false}, emit);
+    reader.EndBatch({}, emit);
+    ASSERT_EQ(steps.size(), 1U);
+    EXPECT_EQ(steps.front()->completion, StepCompletion::QuietBatch);
+    reader.ProcessLine({{}, 3, MarkerLine(3)}, emit);
+    reader.Finish(true, emit);
+    ASSERT_EQ(steps.size(), 4U);
+    EXPECT_EQ(steps[2]->events.size(), 2U);
+}
+
+TEST_F(ProcessorTest, PressureAllowsIdentifiedHostOnlyStepsToProgress)
+{
+    options.maxBufferedInputBytes = 512;
+    StepDataAnalyser reader(options);
+    std::vector<StepDataPtr> steps;
+    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
+    for (int id = 1; id <= 10; ++id)
+    {
+        auto marker = nlohmann::json::parse(MarkerLine(id, "Host"));
+        marker["id"] = id;
+        reader.ProcessLine({{}, 1, marker.dump()}, emit);
+    }
+    ASSERT_FALSE(steps.empty());
+    EXPECT_EQ(steps.front()->completion, StepCompletion::QuietBatch);
+    reader.Finish(true, emit);
+    EXPECT_EQ(steps.size(), 10U);
+}
+
+TEST_F(ProcessorTest, PressureMarksEvictedStepIncompleteEvenIfMarkerArrivesLater)
+{
+    options.maxBufferedInputBytes = 256;
+    StepDataAnalyser reader(options);
+    std::vector<StepDataPtr> steps;
+    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
+    for (int n = 0; n < 7; ++n)
+    {
+        reader.ProcessLine({{}, 1, R"({"kind":"API","startNs":150,"endNs":200})"}, emit);
+    }
+    reader.ProcessLine({{}, 2, MarkerLine(1, "Host")}, emit);
+    reader.ProcessLine({{}, 3, MarkerLine(2, "Host")}, emit);
+    reader.Finish(true, emit);
+    ASSERT_EQ(steps.size(), 2U);
+    EXPECT_EQ(steps[0]->completion, StepCompletion::Stopped);
+    EXPECT_EQ(steps[1]->completion, StepCompletion::EndOfInput);
+}
+
+TEST_F(ProcessorTest, PressureDropsUnassignedBacklogAndRecoversOnNextBoundary)
+{
+    options.maxBufferedInputBytes = 512;
+    std::string records;
+    for (int n = 0; n < 20; ++n)
+    {
+        records += R"({"kind":"API","startNs":50,"endNs":70})"
+                   "\n";
+    }
+    Append("msmonitor_10_100_2.jsonl", records + MarkerLine(3) + MarkerLine(4) +
+                                           R"({"kind":"rank_device_map","rank":2,"device":[0]})"
+                                           "\n");
+    StepDataAnalyser steps(options);
+    Processor processor(options, steps, metrics, trace);
+    processor.RequestStop();
+    EXPECT_NO_THROW(processor.Run());
+    EXPECT_EQ(metrics.steps, (std::vector<std::uint64_t>{3, 4}));
+    EXPECT_EQ(trace.steps, metrics.steps);
+}
+
 TEST_F(ProcessorTest, ReportsOnlyInternalStepGapsWithinEachCollection)
 {
     StepDataAnalyser reader(options);
     std::vector<std::uint64_t> ids;
     const auto publish = [&](StepDataPtr step) { ids.push_back(step->boundary.stepId); };
-    const auto marker = [&](int id)
-    {
-        const std::string line = nlohmann::json{{"kind", "Marker"},    {"name", "step " + std::to_string(id)},
-                                                {"domain", "default"}, {"sourceKind", "Host"},
-                                                {"startNs", id * 10},  {"endNs", id * 10 + 5}}
-                                     .dump();
-        reader.ProcessLine({{}, 1, line});
-    };
+    const auto marker = [&](int id) { reader.ProcessLine({{}, 1, MarkerLine(id, "Host")}, publish); };
     testing::internal::CaptureStderr();
     marker(3);
     marker(7);
@@ -564,16 +674,19 @@ TEST_F(ProcessorTest, InvalidRecordsDoNotStopTheRankOrReachExporters)
 TEST_F(ProcessorTest, KeepsStepLikeUserRangeWithoutCreatingBoundary)
 {
     StepDataAnalyser stepAnalyser(options);
+    std::vector<StepDataPtr> steps;
+    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
     stepAnalyser.ProcessLine(
         {{},
          1,
-         R"({"kind":"Marker","name":"step 7","sourceKind":"Device","domain":"default","startNs":100,"endNs":200})"});
+         R"({"kind":"Marker","name":"step 7","sourceKind":"Device","domain":"default","startNs":100,"endNs":200})"},
+        emit);
     stepAnalyser.ProcessLine(
         {{},
          2,
-         R"({"kind":"Marker","name":"step warmup","sourceKind":"Device","domain":"default","startNs":110,"endNs":120})"});
-    std::vector<StepDataPtr> steps;
-    stepAnalyser.Finish(true, [&](StepDataPtr step) { steps.push_back(std::move(step)); });
+         R"({"kind":"Marker","name":"step warmup","sourceKind":"Device","domain":"default","startNs":110,"endNs":120})"},
+        emit);
+    stepAnalyser.Finish(true, emit);
     ASSERT_EQ(steps.size(), 1U);
     EXPECT_EQ(steps.front()->boundary.stepId, 7U);
     ASSERT_EQ(steps.front()->events.size(), 2U);
@@ -590,11 +703,12 @@ TEST_F(ProcessorTest, EmptyPollBetweenWriterFlushesKeepsStepOpen)
     analyser.ProcessLine(
         {{},
          1,
-         R"({"kind":"Marker","sourceKind":"Device","domain":"default","name":"step 1","startNs":100,"endNs":200})"});
+         R"({"kind":"Marker","sourceKind":"Device","domain":"default","name":"step 1","startNs":100,"endNs":200})"},
+        emit);
     analyser.EndBatch({true, false}, emit);
     analyser.EndBatch({false, false}, emit);
     EXPECT_TRUE(steps.empty());
-    analyser.ProcessLine({{}, 2, R"({"kind":"Kernel","deviceId":0,"streamId":1,"startNs":120,"endNs":150})"});
+    analyser.ProcessLine({{}, 2, R"({"kind":"Kernel","deviceId":0,"streamId":1,"startNs":120,"endNs":150})"}, emit);
     analyser.EndBatch({true, false}, emit);
     analyser.Finish(true, emit);
     ASSERT_EQ(steps.size(), 1U);
@@ -606,7 +720,7 @@ TEST_F(ProcessorTest, AcceptsLateRecordForPendingOverlappingStep)
     StepDataAnalyser stepAnalyser(options);
     std::vector<StepDataPtr> steps;
     const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
-    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}); };
+    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}, emit); };
     read(R"({"kind":"Marker","name":"step 1","sourceKind":"Device","domain":"default","startNs":100,"endNs":200})");
     read(R"({"kind":"Marker","name":"step 2","sourceKind":"Device","domain":"default","startNs":150,"endNs":250})");
     stepAnalyser.EndBatch({true, false}, emit);
@@ -625,7 +739,7 @@ TEST_F(ProcessorTest, KeepsProcessingAfterLateRecords)
     StepDataAnalyser stepAnalyser(options);
     std::vector<StepDataPtr> steps;
     const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
-    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}); };
+    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}, emit); };
     const char *first =
         R"({"kind":"Marker","name":"step 1","sourceKind":"Device","domain":"default","startNs":100,"endNs":200})";
     read(first);
@@ -654,11 +768,11 @@ TEST_F(ProcessorTest, KeepsProcessingAfterLateRecords)
 TEST_F(ProcessorTest, UsesSeparateHostAndDeviceWindowsForPairedSteps)
 {
     StepDataAnalyser stepAnalyser(options);
-    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}); };
-    read(
-        R"({"kind":"Marker","name":"step 1","sourceKind":"Host","domain":"default","id":18,"startNs":80,"endNs":180})");
     std::vector<StepDataPtr> steps;
     const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
+    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}, emit); };
+    read(
+        R"({"kind":"Marker","name":"step 1","sourceKind":"Host","domain":"default","id":18,"startNs":80,"endNs":180})");
     stepAnalyser.EndBatch({true, false}, emit);
     read(R"({"kind":"Marker","name":"after step","sourceKind":"Host","startNs":350,"endNs":360})");
     stepAnalyser.EndBatch({true, false}, emit);
@@ -685,12 +799,12 @@ TEST_F(ProcessorTest, UsesSeparateHostAndDeviceWindowsForPairedSteps)
 TEST_F(ProcessorTest, FallsBackToHostWindowWithoutDeviceMarker)
 {
     StepDataAnalyser stepAnalyser(options);
-    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}); };
+    std::vector<StepDataPtr> steps;
+    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
+    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}, emit); };
     read(
         R"({"kind":"Marker","name":"step 1","sourceKind":"Host","domain":"default","id":18,"startNs":80,"endNs":180})");
     read(R"({"kind":"Marker","name":"cpu","sourceKind":"Host","startNs":85,"endNs":95})");
-    std::vector<StepDataPtr> steps;
-    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
     stepAnalyser.EndBatch({true, false}, emit);
     stepAnalyser.EndBatch({false, false}, emit);
     EXPECT_TRUE(steps.empty());
@@ -705,13 +819,14 @@ TEST_F(ProcessorTest, FallsBackToHostWindowWithoutDeviceMarker)
 TEST_F(ProcessorTest, DoesNotPairConflictingMarkerIds)
 {
     StepDataAnalyser stepAnalyser(options);
-    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}); };
+    std::vector<StepDataPtr> steps;
+    const EmitStepData emit = [&](StepDataPtr step) { steps.push_back(std::move(step)); };
+    const auto read = [&](const char *line) { stepAnalyser.ProcessLine({{}, 1, line}, emit); };
     read(
         R"({"kind":"Marker","name":"step 1","sourceKind":"Host","domain":"default","id":18,"startNs":80,"endNs":180})");
     read(
         R"({"kind":"Marker","name":"step 1","sourceKind":"Device","domain":"default","id":19,"startNs":100,"endNs":200})");
-    std::vector<StepDataPtr> steps;
-    stepAnalyser.Finish(true, [&](StepDataPtr step) { steps.push_back(std::move(step)); });
+    stepAnalyser.Finish(true, emit);
     ASSERT_EQ(steps.size(), 1U);
     EXPECT_FALSE(steps[0]->hostBoundary);
     EXPECT_EQ(steps[0]->boundary.startNs, 100U);
