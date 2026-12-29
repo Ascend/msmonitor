@@ -18,6 +18,7 @@
 #include <charconv>
 #include <chrono>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -38,25 +39,49 @@ enum EventSide : std::size_t
     SideCount
 };
 
-EventSide GetEventSide(const nlohmann::json &data)
+// Check fields used by analysis and the asynchronous exporters before publishing a record.
+EventSide ValidateEvent(const JsonRecord &data, std::string_view kind)
 {
-    const auto source = data.find("sourceKind");
-    if (source == data.end())
+    data.StringView("name", "");
+    data.Uint("processId", 0);
+    const auto source = data.StringView("sourceKind", "");
+    const bool isOp = kind == "Kernel" || kind == "Communication";
+    const bool onDevice = isOp || data.Get("deviceId");
+    if (onDevice)
     {
-        return data.contains("deviceId") ? Device : Host;
+        data.Uint("deviceId");
+        if (isOp)
+        {
+            data.Uint("streamId");
+            data.StringView("type", "");
+            data.StringView("commName", "");
+        }
+        else
+        {
+            data.Uint("streamId", 0);
+        }
     }
-    return *source == "Device" ? Device : Host;
+    if (!onDevice || source == "Host")
+    {
+        data.Uint("threadId", 0);
+    }
+    if (kind == ProcessConstants::MarkerKind)
+    {
+        data.Uint("id", 0);
+        data.StringView("domain", "");
+    }
+    return source == "Device" || (source.empty() && onDevice) ? Device : Host;
 }
 
 std::optional<StepBoundary> DecodeStepMarker(const StepEvent &event)
 {
     const auto &data = event.data;
-    const auto source = data.value("sourceKind", "");
-    if ((source != "Device" && source != "Host") || data.value("domain", "") != "default")
+    const auto source = data.StringView("sourceKind", "");
+    if ((source != "Device" && source != "Host") || data.StringView("domain", "") != "default")
     {
         return {};
     }
-    const auto name = data.value("name", "");
+    const auto name = data.StringView("name", "");
     constexpr std::string_view prefix{"step "};
     if (name.rfind(prefix, 0) != 0)
     {
@@ -74,18 +99,14 @@ std::optional<StepBoundary> DecodeStepMarker(const StepEvent &event)
 
 std::optional<std::uint64_t> MarkerId(const StepEventPtr &event)
 {
-    const auto id = event->data.find("id");
-    return id != event->data.end() && id->is_number_unsigned() ? std::optional{id->get<std::uint64_t>()} : std::nullopt;
+    const auto id = event->data.Get("id");
+    return yyjson_is_uint(id) ? std::optional{yyjson_get_uint(id)} : std::nullopt;
 }
 
-std::uint64_t ReadTimestamp(const nlohmann::json &data, const char *key)
+std::uint64_t IntervalEnd(std::uint64_t start, std::uint64_t end)
 {
-    const auto &value = data.at(key);
-    if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<std::int64_t>() < 0))
-    {
-        throw std::runtime_error(std::string("invalid timestamp: ") + key);
-    }
-    return value.get<std::uint64_t>();
+    // A point at UINT64_MAX cannot belong to a representable half-open step.
+    return end == start && end != std::numeric_limits<std::uint64_t>::max() ? end + 1 : end;
 }
 
 // Treat instantaneous markers as points in a half-open step interval.
@@ -104,7 +125,7 @@ const char *CompletionReason(StepCompletion completion)
         case StepCompletion::EndOfInput:
             return "end of input";
         case StepCompletion::Stopped:
-            return "stop requested";
+            return "incomplete";
     }
     return "unknown";
 }
@@ -127,6 +148,7 @@ struct StepDataAnalyser::Impl
         std::deque<CachedEvent> events;
         std::vector<Interval> batchIntervals;
         std::optional<std::uint64_t> publishedEnd;
+        std::uint64_t discardedUntil{0};
         bool sorted{true};
     };
 
@@ -149,53 +171,87 @@ struct StepDataAnalyser::Impl
         }
     };
 
-    Impl(Options config, StepMarkerDecoder decoder, std::function<void(const nlohmann::json &)> metadataSink)
+    Impl(Options config, StepMarkerDecoder decoder, std::function<void(const JsonRecord &)> metadataSink)
         : options_(std::move(config)), decodeStep_(std::move(decoder)), metadataSink_(std::move(metadataSink))
     {
     }
 
-    bool ProcessLine(const JsonlLine &line)
+    bool ProcessLine(const JsonlLine &line, const EmitStepData &emit)
     {
-        if (line.text.find_first_not_of(" \t\r\n") == std::string::npos)
+        if (line.text.find_first_not_of(" \t\r\n") == std::string_view::npos)
         {
             return false;
         }
-        auto data = nlohmann::json::parse(line.text);
-        const auto kind = data.at(ProcessConstants::KindKey).get<std::string>();
-        if (kind == ProcessConstants::RankDeviceMapKind || kind == ProcessConstants::ParallelGroupInfoKind)
+        std::optional<StepEvent> parsed;
+        EventSide side;
+        std::string_view kind{"unknown"};
+        try
         {
-            if (metadataSink_)
+            auto &event = parsed.emplace(StepEvent{0, 0, JsonRecord(line.text)});
+            const auto &data = event.data;
+            kind = data.StringView(ProcessConstants::KindKey);
+            if (kind.empty())
             {
-                metadataSink_(data);
+                throw JsonRecord::Invalid("empty event kind");
             }
-            VLOG(1) << "Process received non-timed metadata, kind: " << kind << ", rank: " << options_.rank;
-            // JsonlProcessManager::RunPostTask writes this after the last activity records.
-            return kind == ProcessConstants::RankDeviceMapKind && data.contains("rank") &&
-                   data.at("rank") == options_.rank && data.contains("device") && data.at("device").is_array();
+            const bool footer = kind == ProcessConstants::RankDeviceMapKind;
+            if (footer || kind == ProcessConstants::ParallelGroupInfoKind)
+            {
+                if (footer && (!yyjson_is_int(data.Get("rank")) || !yyjson_is_arr(data.Get("device"))))
+                {
+                    throw JsonRecord::Invalid("invalid rank or device list");
+                }
+                if (metadataSink_)
+                {
+                    metadataSink_(data);
+                }
+                VLOG(1) << "Process received non-timed metadata, kind: " << kind << ", rank: " << options_.rank;
+                // JsonlProcessManager::RunPostTask writes this after the last activity records.
+                return footer && yyjson_get_sint(data.Get("rank")) == options_.rank;
+            }
+            event.startNs = data.Uint(ProcessConstants::StartNsKey);
+            event.endNs = data.Uint(ProcessConstants::EndNsKey);
+            if (event.endNs < event.startNs)
+            {
+                throw JsonRecord::Invalid("event end precedes start, start_ns: " + std::to_string(event.startNs) +
+                                          ", end_ns: " + std::to_string(event.endNs));
+            }
+            side = ValidateEvent(data, kind);
         }
-        const auto start = ReadTimestamp(data, ProcessConstants::StartNsKey);
-        const auto end = ReadTimestamp(data, ProcessConstants::EndNsKey);
-        if (end < start)
+        catch (const JsonRecord::Invalid &e)
         {
-            throw std::runtime_error("event end precedes start");
+            ++stats_.invalid;
+            if (stats_.invalid <= 5 || stats_.invalid % 1000 == 0)
+            {
+                kind = kind.substr(0, 64);
+                LOG(ERROR) << "Process skipped invalid record, rank: " << options_.rank << ", file: " << line.file
+                           << ", line: " << line.lineNumber << ", kind: " << kind.substr(0, kind.find_first_of("\r\n"))
+                           << ", count: " << stats_.invalid << ", reason: " << e.what();
+            }
+            return false;
         }
-        StepEvent event{start, end, std::move(data)};
+        auto &event = *parsed;
+        const auto start = event.startNs;
+        const auto end = event.endNs;
         const auto boundary = kind == ProcessConstants::MarkerKind ? decodeStep_(event) : std::nullopt;
-        const auto side = GetEventSide(event.data);
         auto &lane = lanes_[side];
         // Step markers identify their own step. Other ranges may cross a sealed interval.
         const bool late = boundary ? (publishedStep_ && boundary->stepId <= *publishedStep_)
                                    : (lane.publishedEnd && start < *lane.publishedEnd && end <= *lane.publishedEnd);
         if (late)
         {
-            LOG(ERROR) << "Process skipped late record, rank: " << options_.rank << ", file: " << line.file
-                       << ", line: " << line.lineNumber << ", kind: " << kind << ", start_ns: " << start
-                       << ", end_ns: " << end;
+            ++stats_.late;
+            if (boundary)
+            {
+                LOG(ERROR) << "Process skipped late step marker, rank: " << options_.rank
+                           << ", step: " << boundary->stepId << ", last published: " << *publishedStep_;
+            }
+            else if (stats_.late <= 5 || stats_.late % 1000 == 0)
+            {
+                LOG(ERROR) << "Process skipped late record, rank: " << options_.rank << ", file: " << line.file
+                           << ", line: " << line.lineNumber << ", start_ns: " << start << ", end_ns: " << end;
+            }
             return false;
-        }
-        if (line.text.size() > options_.maxBufferedInputBytes - bufferedInputBytes_)
-        {
-            throw std::runtime_error("step input buffer budget exceeded; check marker scope and pending steps");
         }
         auto record = std::make_shared<StepEvent>(std::move(event));
         if (boundary)
@@ -210,10 +266,12 @@ struct StepDataAnalyser::Impl
             lane.sorted = lane.sorted && (lane.events.empty() || lane.events.back().event->startNs <= start);
             lane.events.push_back({std::move(record), line.text.size()});
         }
-        // A point at UINT64_MAX cannot belong to a representable half-open step.
-        const auto intervalEnd = end == start && end != std::numeric_limits<std::uint64_t>::max() ? end + 1 : end;
-        lane.batchIntervals.emplace_back(start, intervalEnd);
+        lane.batchIntervals.emplace_back(start, IntervalEnd(start, end));
         bufferedInputBytes_ += line.text.size();
+        if (bufferedInputBytes_ > options_.maxBufferedInputBytes)
+        {
+            RelievePressure(emit);
+        }
         return false;
     }
 
@@ -222,6 +280,7 @@ struct StepDataAnalyser::Impl
         const auto &boundary = marker.boundary;
         if (boundary.endNs <= boundary.startNs)
         {
+            ++stats_.invalidMarkers;
             LOG(ERROR) << "Process skipped invalid step marker, rank: " << options_.rank
                        << ", step: " << boundary.stepId;
             return false;
@@ -233,6 +292,7 @@ struct StepDataAnalyser::Impl
             if (current->boundary.startNs != boundary.startNs || current->boundary.endNs != boundary.endNs ||
                 MarkerId(current->event) != MarkerId(marker.event))
             {
+                ++stats_.invalidMarkers;
                 LOG(ERROR) << "Process skipped conflicting step marker, rank: " << options_.rank
                            << ", step: " << boundary.stepId << ", side: " << (side == Host ? "Host" : "Device");
             }
@@ -245,6 +305,7 @@ struct StepDataAnalyser::Impl
             const auto otherId = MarkerId(other->event);
             if (markerId && otherId && markerId != otherId)
             {
+                ++stats_.invalidMarkers;
                 LOG(ERROR) << "Process step marker IDs disagree, rank: " << options_.rank
                            << ", step: " << boundary.stepId << ", ignoring Host marker";
                 if (side == Host)
@@ -297,8 +358,21 @@ struct StepDataAnalyser::Impl
         ++batchId_;
     }
 
-    bool IsReady(const PendingStep &step) const
+    using Progress = std::array<std::uint64_t, SideCount>;
+
+    bool IsReady(const PendingStep &step, const Progress *progress) const
     {
+        if (progress)
+        {
+            for (std::size_t side = 0; side < SideCount; ++side)
+            {
+                if (step.markers[side] && (*progress)[side] < step.Boundary(side).endNs)
+                {
+                    return false;
+                }
+            }
+            return steps_.size() > 2;
+        }
         // Give an identified marker one more quiet batch to receive its peer.
         if (step.quietBatches < options_.quietBatches)
         {
@@ -312,10 +386,78 @@ struct StepDataAnalyser::Impl
         return !MarkerId(marker.event) || step.quietBatches > options_.quietBatches;
     }
 
-    void PublishSteps(StepCompletion completion, const EmitStepData &emit)
+    void RelievePressure(const EmitStepData &emit)
+    {
+        ++stats_.reclaims;
+        // Leave the newest two steps open. Host and Device markers can arrive separately.
+        if (steps_.size() > 2)
+        {
+            Progress progress{};
+            for (std::size_t side = 0; side < SideCount; ++side)
+            {
+                const auto later = std::find_if(std::next(steps_.rbegin()), steps_.rend(), [side](const auto &entry)
+                                                { return entry.second.markers[side].has_value(); });
+                if (later != steps_.rend())
+                {
+                    progress[side] = later->second.Boundary(side).startNs;
+                }
+            }
+            PublishSteps(StepCompletion::QuietBatch, emit, &progress);
+        }
+        lastInput_ = std::chrono::steady_clock::now();
+        // Retained steps must see a fresh poll before their quiet period can begin.
+        for (auto &[id, step] : steps_)
+        {
+            step.observedBatch = batchId_;
+        }
+        for (auto &lane : lanes_)
+        {
+            lane.batchIntervals.clear();
+        }
+        if (bufferedInputBytes_ <= options_.maxBufferedInputBytes)
+        {
+            return;
+        }
+        // A single oversized step or a missing marker can prevent all progress.
+        // Do not flush the exporters or reset their step windows.
+        const auto incomplete = steps_.size();
+        PublishSteps(StepCompletion::Stopped, emit);
+        const auto lost = ClearEvents(true);
+        stats_.discarded += lost;
+        LOG(ERROR) << "Process input budget exhausted, rank: " << options_.rank << ", incomplete steps: " << incomplete
+                   << ", discarded events: " << lost;
+    }
+
+    std::size_t ClearEvents(bool discarded = false)
+    {
+        std::size_t unassigned = 0;
+        for (auto &lane : lanes_)
+        {
+            for (const auto &cached : lane.events)
+            {
+                unassigned += !cached.assigned;
+                if (discarded)
+                {
+                    // A marker may arrive after its records were evicted.
+                    const auto &event = *cached.event;
+                    lane.discardedUntil = std::max(lane.discardedUntil, IntervalEnd(event.startNs, event.endNs));
+                }
+            }
+            if (!discarded)
+            {
+                lane.discardedUntil = 0;
+            }
+            lane.events.clear();
+            lane.batchIntervals.clear();
+        }
+        bufferedInputBytes_ = 0;
+        return unassigned;
+    }
+
+    void PublishSteps(StepCompletion completion, const EmitStepData &emit, const Progress *progress = nullptr)
     {
         const auto ready = [&](const PendingStep &step)
-        { return completion != StepCompletion::QuietBatch || IsReady(step); };
+        { return completion != StepCompletion::QuietBatch || IsReady(step, progress); };
         if (steps_.empty() || !ready(steps_.begin()->second))
         {
             return;
@@ -342,7 +484,19 @@ struct StepDataAnalyser::Impl
         {
             const auto first = steps_.begin();
             BuildAndPublishStep(first->second, boundaries, completion, emit);
-            publishedStep_ = first->first;
+            const auto id = first->first;
+            if (!stats_.published)
+            {
+                stats_.first = id;
+            }
+            else if (id - *publishedStep_ > 1)
+            {
+                stats_.missing += id - *publishedStep_ - 1;
+                LOG(ERROR) << "Process missing steps, rank: " << options_.rank << ", first: " << *publishedStep_ + 1
+                           << ", last: " << id - 1;
+            }
+            ++stats_.published;
+            publishedStep_ = id;
             steps_.erase(first);
         }
     }
@@ -415,7 +569,6 @@ struct StepDataAnalyser::Impl
         output->boundary = boundary;
         output->rank = options_.rank;
         output->processId = options_.processId.value_or(0);
-        output->completion = completion;
         if (step.markers[Host])
         {
             output->hostBoundary = step.markers[Host]->boundary;
@@ -424,6 +577,10 @@ struct StepDataAnalyser::Impl
         for (std::size_t side = 0; side < SideCount; ++side)
         {
             const auto &sideBoundary = step.Boundary(side);
+            if (sideBoundary.startNs < lanes_[side].discardedUntil)
+            {
+                completion = StepCompletion::Stopped;
+            }
             unassigned += CollectLaneEvents(lanes_[side], boundaries[side], sideBoundary, *output);
             boundaries[side].erase({sideBoundary.startNs, sideBoundary.stepId});
             if (const auto &marker = step.markers[side])
@@ -432,11 +589,9 @@ struct StepDataAnalyser::Impl
                 bufferedInputBytes_ -= marker->inputBytes;
             }
         }
-        if (unassigned != 0)
-        {
-            LOG(WARNING) << "Process events outside known steps before sealed boundary, rank: " << options_.rank
-                         << ", step: " << boundary.stepId << ", count: " << unassigned;
-        }
+        output->completion = completion;
+        stats_.incomplete += completion == StepCompletion::Stopped;
+        stats_.outside += unassigned;
         output->analysis = AnalyseStepIntervals(*output);
         const auto analysisUs =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - analysisStart);
@@ -451,22 +606,35 @@ struct StepDataAnalyser::Impl
 
     Options options_;
     StepMarkerDecoder decodeStep_;
-    std::function<void(const nlohmann::json &)> metadataSink_;
+    std::function<void(const JsonRecord &)> metadataSink_;
     std::array<Lane, SideCount> lanes_;
     std::map<std::uint64_t, PendingStep> steps_;
     std::optional<std::uint64_t> publishedStep_;
     std::size_t bufferedInputBytes_{0};
+    struct CollectionStats
+    {
+        std::uint64_t first{0};
+        std::uint64_t published{0};
+        std::uint64_t missing{0};
+        std::size_t invalid{0};
+        std::size_t late{0};
+        std::size_t invalidMarkers{0};
+        std::size_t outside{0};
+        std::size_t reclaims{0};
+        std::size_t discarded{0};
+        std::size_t incomplete{0};
+    } stats_;
     std::uint64_t batchId_{0};
     std::chrono::steady_clock::time_point lastInput_{};
 };
 
-StepDataAnalyser::StepDataAnalyser(Options options, std::function<void(const nlohmann::json &)> metadataSink)
+StepDataAnalyser::StepDataAnalyser(Options options, std::function<void(const JsonRecord &)> metadataSink)
     : StepDataAnalyser(std::move(options), DecodeStepMarker, std::move(metadataSink))
 {
 }
 
 StepDataAnalyser::StepDataAnalyser(Options options, StepMarkerDecoder decodeStep,
-                                   std::function<void(const nlohmann::json &)> metadataSink)
+                                   std::function<void(const JsonRecord &)> metadataSink)
 {
     if (options.rank < ProcessConstants::Unranked || !options.maxBufferedInputBytes || !options.quietBatches ||
         !decodeStep)
@@ -478,7 +646,10 @@ StepDataAnalyser::StepDataAnalyser(Options options, StepMarkerDecoder decodeStep
 
 StepDataAnalyser::~StepDataAnalyser() = default;
 
-bool StepDataAnalyser::ProcessLine(const JsonlLine &line) { return impl_->ProcessLine(line); }
+bool StepDataAnalyser::ProcessLine(const JsonlLine &line, const EmitStepData &emit)
+{
+    return impl_->ProcessLine(line, emit);
+}
 
 void StepDataAnalyser::EndBatch(const ReadBatch &batch, const EmitStepData &emit) { impl_->EndBatch(batch, emit); }
 
@@ -488,20 +659,21 @@ void StepDataAnalyser::Finish(bool inputComplete, const EmitStepData &emit)
 {
     const auto completion = inputComplete ? StepCompletion::EndOfInput : StepCompletion::Stopped;
     impl_->PublishSteps(completion, emit);
-    std::size_t unassigned = 0;
-    for (auto &lane : impl_->lanes_)
+    const auto unassigned = impl_->ClearEvents();
+    auto &stats = impl_->stats_;
+    if (stats.published || stats.invalid || stats.late || stats.invalidMarkers || stats.reclaims || unassigned)
     {
-        unassigned +=
-            std::count_if(lane.events.begin(), lane.events.end(), [](const auto &cached) { return !cached.assigned; });
-        lane.events.clear();
-        lane.batchIntervals.clear();
+        // Only gaps between published steps are known. Events outside a step can be legitimate.
+        LOG(INFO) << "Process collection summary, rank: " << impl_->options_.rank
+                  << ", first: " << (stats.published ? std::to_string(stats.first) : "-")
+                  << ", last: " << (stats.published ? std::to_string(*impl_->publishedStep_) : "-")
+                  << ", published: " << stats.published << ", missing: " << stats.missing
+                  << ", invalid: " << stats.invalid << ", invalid_markers: " << stats.invalidMarkers
+                  << ", late: " << stats.late << ", outside_steps: " << stats.outside << ", tail: " << unassigned
+                  << ", reclaims: " << stats.reclaims << ", discarded: " << stats.discarded
+                  << ", incomplete: " << stats.incomplete;
+        stats = {};
     }
-    if (unassigned != 0)
-    {
-        LOG(WARNING) << "Process unassigned events at shutdown, rank: " << impl_->options_.rank
-                     << ", count: " << unassigned;
-    }
-    impl_->bufferedInputBytes_ = 0;
 }
 
 std::int64_t StepDataAnalyser::Rank() const { return impl_->options_.rank; }

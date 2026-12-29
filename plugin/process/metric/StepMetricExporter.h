@@ -13,6 +13,7 @@
 
 #include "MetricTypes.h"
 #include "ProcessStages.h"
+#include "StepWindow.h"
 
 namespace msmonitor::process
 {
@@ -39,13 +40,14 @@ class LocalMetricExporter final : public MetricExporter
     void Flush(std::int64_t rank) override;
 
    private:
+    void WriteWindow(std::int64_t rank, std::uint64_t lastStep);
+
     std::string job_;
     int stepsPerFile_;
     MetricSink write_;
     GroupSnapshot groups_;
     std::string jsonl_;
-    std::uint64_t first_{0};
-    std::uint64_t last_{0};
-    int count_{0};
+    StepWindow window_;
+    std::uint64_t lastStep_{0};
 };
 }  // namespace msmonitor::process

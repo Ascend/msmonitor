@@ -87,8 +87,8 @@ struct Processor::Impl
         return metricFlushed_ >= generation && (traceFlushed_ >= generation || traceFailed_);
     }
 
-    bool IncompleteTail() const { return incompleteTail_; }
     bool TraceFailed() const { return traceFailed_; }
+    const char *FailureStage() const { return failureStage_; }
 
     // Change scheduling state without accessing stage objects from another thread.
     void RequestStop()
@@ -148,7 +148,7 @@ struct Processor::Impl
             }
             try
             {
-                if (analyser_.ProcessLine(line))
+                if (analyser_.ProcessLine(line, publish))
                 {
                     analyser_.Finish(true, publish);
                     EnqueueOutputFlush();
@@ -167,11 +167,6 @@ struct Processor::Impl
                 pendingFlush = requested;
             }
             const auto batch = reader_.Poll(analyseLine, pendingFlush != 0);
-            // A stop retry must report the same corruption until the next collection supplies new input.
-            if (batch.incompleteTail || batch.hasData)
-            {
-                incompleteTail_ = batch.incompleteTail;
-            }
             if (batch.incompleteTail)
             {
                 analyser_.Finish(false, publish);
@@ -180,6 +175,8 @@ struct Processor::Impl
             // Without a footer the analyser still enforces its normal quiet period.
             if (pendingFlush && !batch.hasPartialLine && !analyser_.HasPendingSteps())
             {
+                // Also close the collection statistics when the writer supplied no footer.
+                analyser_.Finish(false, publish);
                 EnqueueOutputFlush(pendingFlush);
                 pendingFlush = 0;
             }
@@ -273,6 +270,7 @@ struct Processor::Impl
                 return;
             }
             failure_ = error;
+            failureStage_ = stage;
         }
         CloseQueues();
         RequestStop();
@@ -312,7 +310,6 @@ struct Processor::Impl
     std::atomic<std::uint64_t> flushRequested_{0};
     std::atomic<std::uint64_t> metricFlushed_{0};
     std::atomic<std::uint64_t> traceFlushed_{0};
-    std::atomic<bool> incompleteTail_{false};
     std::atomic<bool> traceFailed_{false};
     std::atomic<bool> stop_{false};
     std::atomic<bool> used_{false};
@@ -320,6 +317,7 @@ struct Processor::Impl
     std::mutex waitMutex_;
     std::condition_variable wake_;
     std::exception_ptr failure_;
+    const char *failureStage_{"worker exited"};
 };
 
 Processor::Processor(Options options, StepAnalyser &analyser, MetricExporter &metricExporter,
@@ -343,8 +341,8 @@ void Processor::Run() { impl_->Run(); }
 
 void Processor::RequestOutputFlush(std::uint64_t generation) { impl_->RequestOutputFlush(generation); }
 bool Processor::FlushComplete(std::uint64_t generation) const { return impl_->FlushComplete(generation); }
-bool Processor::IncompleteTail() const { return impl_->IncompleteTail(); }
 bool Processor::TraceFailed() const { return impl_->TraceFailed(); }
+const char *Processor::FailureStage() const { return impl_->FailureStage(); }
 
 void Processor::RequestStop() { impl_->RequestStop(); }
 }  // namespace msmonitor::process

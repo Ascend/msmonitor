@@ -289,26 +289,38 @@ bool JsonlReader::ReadAppendedBytes(const FileSnapshot &snapshot, Cursor &cursor
 void JsonlReader::EmitCompleteLines(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume)
 {
     std::size_t begin = 0;
-    std::size_t end;
-    while ((end = cursor.pending.find('\n', begin)) != std::string::npos)
+    while (begin < cursor.pending.size())
     {
-        if (end - begin > options_.maxLineBytes)
+        const auto end = cursor.pending.find('\n', begin);
+        const bool partial = end == std::string::npos;
+        const auto size = (partial ? cursor.pending.size() : end) - begin;
+        if (cursor.skippingOversizedLine || size > options_.maxLineBytes)
         {
-            throw std::runtime_error("JSONL line too large: " + file.string());
+            // Discard the entire record across reads. Never parse its suffix as a new line.
+            if (!cursor.skippingOversizedLine)
+            {
+                ++cursor.line;
+                LOG(ERROR) << "Process skipped oversized JSONL record, rank: " << options_.rank << ", file: " << file
+                           << ", line: " << cursor.line;
+            }
+            cursor.skippingOversizedLine = partial;
         }
-        auto line = cursor.pending.substr(begin, end - begin);
-        if (!line.empty() && line.back() == '\r')
+        else if (partial)
         {
-            line.pop_back();
+            break;
         }
-        consume({file, ++cursor.line, std::move(line)});
-        begin = end + 1;
+        else
+        {
+            std::string_view line(cursor.pending.data() + begin, size);
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.remove_suffix(1);
+            }
+            consume({file, ++cursor.line, line});
+        }
+        begin = partial ? cursor.pending.size() : end + 1;
     }
     cursor.pending.erase(0, begin);
-    if (cursor.pending.size() > options_.maxLineBytes)
-    {
-        throw std::runtime_error("JSONL tail too large: " + file.string());
-    }
 }
 
 void JsonlReader::CheckTail(const std::filesystem::path &file, Cursor &cursor, const LineConsumer &consume,
@@ -316,7 +328,7 @@ void JsonlReader::CheckTail(const std::filesystem::path &file, Cursor &cursor, c
 {
     if (!cursor.partialSince)
     {
-        if (!nlohmann::json::accept(cursor.pending))
+        if (!JsonRecord::Parse(cursor.pending))
         {
             cursor.partialSince = std::chrono::steady_clock::now();
             return;
@@ -326,10 +338,10 @@ void JsonlReader::CheckTail(const std::filesystem::path &file, Cursor &cursor, c
         {
             tail.pop_back();
         }
-        consume({file, ++cursor.line, std::move(tail)});
+        consume({file, ++cursor.line, tail});
         return;
     }
-    // Let the flush fail after a quiet interval, but keep the prefix for a late append.
+    // Report the incomplete tail once and let the flush finish. A late append may complete it.
     if (std::chrono::steady_clock::now() - *cursor.partialSince >= options_.emptyPollGrace)
     {
         cursor.tailReported = true;

@@ -13,8 +13,10 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <string_view>
 #include <unordered_set>
 
+#include "JsonWriter.h"
 #include "TraceWriters.h"
 
 namespace msmonitor::process
@@ -46,22 +48,14 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
 {
     output << "{\"traceEvents\":[";
     bool first = true;
-    const auto emit = [&](const nlohmann::json &event, const nlohmann::json *args = nullptr)
+    const auto emit = [&](const JsonWriter &json)
     {
         if (!first)
         {
-            output << ',';
+            output.put(',');
         }
         first = false;
-        if (args == nullptr)
-        {
-            output << event;
-            return;
-        }
-        // Stream the input record directly instead of cloning it into the trace event.
-        auto prefix = event.dump();
-        prefix.back() = ',';
-        output << prefix << "\"args\":" << *args << '}';
+        json.Write(output);
     };
     // Keep integer epoch nanoseconds out of floating-point trace timestamps.
     auto base = steps.front()->boundary.startNs;
@@ -74,13 +68,22 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
             base = std::min(base, event->startNs);
             if (processId == 0)
             {
-                processId = event->data.value("processId", ChromeConstants::DefaultEventId);
+                processId = event->data.Uint("processId", ChromeConstants::DefaultEventId);
             }
         }
     }
     const auto rank = steps.front()->rank;
-    const auto meta = [&](std::uint64_t pid, std::uint64_t tid, const char *name, const nlohmann::json &args)
-    { emit({{"ph", "M"}, {"name", name}, {"pid", pid}, {"tid", tid}, {"args", args}}); };
+    const auto meta = [&](std::uint64_t pid, std::uint64_t tid, const char *name, const char *key, const auto &value)
+    {
+        JsonWriter json;
+        const auto row = json.Root();
+        json.Set(row, "ph", "M");
+        json.Set(row, "name", name);
+        json.Set(row, "pid", pid);
+        json.Set(row, "tid", tid);
+        json.Set(json.Object(row, "args"), key, value);
+        emit(json);
+    };
     std::unordered_set<std::uint64_t> groups;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> extendedDevices;
     const auto group = [&](const Layer &layer, std::uint64_t id)
@@ -100,37 +103,47 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
             {
                 name += " " + std::to_string(id);
             }
-            meta(pid, 0, "process_name", {{"name", name}});
-            meta(pid, 0, "process_labels", {{"labels", host ? "CPU" : "NPU " + std::to_string(device)}});
-            meta(pid, 0, "process_sort_index", {{"sort_index", layer.order}});
+            meta(pid, 0, "process_name", "name", name);
+            meta(pid, 0, "process_labels", "labels", host ? "CPU" : "NPU " + std::to_string(device));
+            meta(pid, 0, "process_sort_index", "sort_index", layer.order);
         }
         return pid;
     };
     std::set<std::pair<std::uint64_t, std::uint64_t>> threads;
     const auto track = [&](std::uint64_t pid, std::uint64_t tid, const std::string &label)
     {
-        meta(pid, tid, "thread_name", {{"name", label}});
-        meta(pid, tid, "thread_sort_index", {{"sort_index", tid}});
+        meta(pid, tid, "thread_name", "name", label);
+        meta(pid, tid, "thread_sort_index", "sort_index", tid);
     };
     std::map<std::uint64_t, std::map<std::string, std::uint64_t>> communicationTracks;
-    const auto interval = [&](const std::string &name, const std::string &category, std::uint64_t pid,
-                              std::uint64_t tid, std::uint64_t start, std::uint64_t end, const nlohmann::json &args)
+    const auto interval = [&](std::string_view name, std::string_view category, std::uint64_t pid, std::uint64_t tid,
+                              std::uint64_t start, std::uint64_t end, const yyjson_val *args, std::uint64_t device = 0)
     {
-        nlohmann::json event{{"ph", start == end ? "i" : "X"},
-                             {"name", name},
-                             {"cat", category},
-                             {"pid", pid},
-                             {"tid", tid},
-                             {"ts", (start - base) / ChromeConstants::NsPerUs}};
+        JsonWriter json;
+        const auto row = json.Root();
+        json.Set(row, "ph", start == end ? "i" : "X");
+        json.Set(row, "name", name);
+        json.Set(row, "cat", category);
+        json.Set(row, "pid", pid);
+        json.Set(row, "tid", tid);
+        json.Set(row, "ts", (start - base) / ChromeConstants::NsPerUs);
         if (start == end)
         {
-            event["s"] = "t";
+            json.Set(row, "s", "t");
         }
         else
         {
-            event["dur"] = (end - start) / ChromeConstants::NsPerUs;
+            json.Set(row, "dur", (end - start) / ChromeConstants::NsPerUs);
         }
-        emit(event, &args);
+        if (args)
+        {
+            json.SetArgs(row, args);
+        }
+        else
+        {
+            json.Set(json.Object(row, "args"), "deviceId", device);
+        }
+        emit(json);
     };
     std::unordered_set<const StepEvent *> crossingEvents;
     // A later Host window can begin before its paired Device window.
@@ -141,7 +154,11 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
         const auto hostStart = step.hostBoundary.value_or(step.boundary).startNs;
         earliestStart[index - 1] = std::min({earliestStart[index], step.boundary.startNs, hostStart});
     }
-    auto metadata = nlohmann::json::array();
+    JsonWriter metadata;
+    const auto root = metadata.Root();
+    metadata.Set(root, "baseNs", base);
+    metadata.Set(root, "rank", rank);
+    const auto stepList = metadata.Array(root, "steps");
     for (std::size_t index = 0; index < steps.size(); ++index)
     {
         const auto &step = *steps[index];
@@ -157,13 +174,13 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
                 crossingEvents.insert(event.get());
             }
             const auto &data = event->data;
-            const auto kind = data.value(ProcessConstants::KindKey, "unknown");
-            const bool device = data.contains("deviceId") && data.value("sourceKind", "Device") != "Host";
-            const auto id = data.value(device ? "deviceId" : "processId", device ? 0 : processId);
+            const auto kind = data.StringView(ProcessConstants::KindKey, "unknown");
+            const bool device = data.Get("deviceId") && data.StringView("sourceKind", "Device") != "Host";
+            const auto id = data.Uint(device ? "deviceId" : "processId", device ? 0 : processId);
             if (device && kind == "Communication")
             {
                 const auto pid = group(Communication, id);
-                auto commName = data.value("commName", "");
+                auto commName = data.String("commName", "");
                 if (commName == "N/A")
                 {
                     commName.clear();
@@ -180,16 +197,17 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
                     }
                     track(pid, it->second, label);
                 }
-                interval(data.value("name", kind), kind, pid, it->second, event->startNs, event->endNs, data);
+                interval(data.StringView("name", kind), kind, pid, it->second, event->startNs, event->endNs,
+                         data.Root());
                 continue;
             }
             const auto pid = group(device ? Hardware : Host, id);
-            const auto tid = data.value(device ? "streamId" : "threadId", ChromeConstants::DefaultEventId);
+            const auto tid = data.Uint(device ? "streamId" : "threadId", ChromeConstants::DefaultEventId);
             if (threads.emplace(pid, tid).second)
             {
                 track(pid, tid, (device ? "Stream " : "Thread ") + std::to_string(tid));
             }
-            interval(data.value("name", kind), kind, pid, tid, event->startNs, event->endNs, data);
+            interval(data.StringView("name", kind), kind, pid, tid, event->startNs, event->endNs, data.Root());
         }
         const auto analysis = step.analysis ? step.analysis : AnalyseStepIntervals(step);
         for (const auto &[device, ranges] : analysis->devices)
@@ -214,25 +232,27 @@ void WriteChromeTrace(const std::vector<StepDataPtr> &steps, std::ostream &outpu
                 }
                 for (const auto &[start, end] : *intervals)
                 {
-                    interval(name, "StepAnalysis", pid, tid, start, end, {{"deviceId", device}});
+                    interval(name, "StepAnalysis", pid, tid, start, end, nullptr, device);
                 }
                 ++tid;
             }
         }
-        metadata.push_back({{"stepId", step.boundary.stepId},
-                            {"startNs", step.boundary.startNs},
-                            {"endNs", step.boundary.endNs},
-                            {"completion", static_cast<int>(step.completion)}});
+        const auto addStep = [&](JsonWriter::Value target)
+        {
+            metadata.Set(target, "stepId", step.boundary.stepId);
+            metadata.Set(target, "startNs", step.boundary.startNs);
+            metadata.Set(target, "endNs", step.boundary.endNs);
+            metadata.Set(target, "completion", static_cast<int>(step.completion));
+        };
+        addStep(metadata.AppendObject(stepList));
+        if (steps.size() == 1)
+        {
+            addStep(root);
+        }
     }
-    nlohmann::json traceMetadata{{"baseNs", base}, {"rank", rank}, {"steps", metadata}};
-    if (!groupNames.empty())
-    {
-        traceMetadata["groups"] = groupNames;
-    }
-    if (steps.size() == 1)
-    {
-        traceMetadata.update(metadata.front());
-    }
-    output << "],\"displayTimeUnit\":\"ms\",\"metadata\":" << traceMetadata << '}';
+    metadata.SetGroups(root, groupNames);
+    output << R"(],"displayTimeUnit":"ms","metadata":)";
+    metadata.Write(output);
+    output.put('}');
 }
 }  // namespace msmonitor::process

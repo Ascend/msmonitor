@@ -32,7 +32,6 @@ set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 set(ENV{PROJECT_ROOT_PATH} "${CMAKE_SOURCE_DIR}")
 include(utils)
 find_package(glog MODULE REQUIRED)
-find_package(nlohmannjson MODULE REQUIRED)
 find_package(sqlite3 MODULE REQUIRED)
 set_source_files_properties(${sqlite3_SOURCES} PROPERTIES COMPILE_DEFINITIONS SQLITE_DEFAULT_MEMSTATUS=0)
 find_package(libcurl MODULE REQUIRED)
@@ -65,7 +64,6 @@ set(SOURCES
     ${IPC_SOURCES}
     ${SECUREC_SOURCES}
     ${sqlite3_SOURCES}
-    ${yyjson_SOURCES}
 )
 
 set(MSMONITOR_COMPILE_OPTIONS

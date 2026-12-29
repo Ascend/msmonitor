@@ -49,8 +49,9 @@ class Processor
     // Request a fresh read after the producer has stopped, then drain both FIFO queues.
     void RequestOutputFlush(std::uint64_t generation);
     bool FlushComplete(std::uint64_t generation) const;
-    bool IncompleteTail() const;
     bool TraceFailed() const;
+    // Only queried after Run() has exited. Do not expose raw exception text to the CLI.
+    const char *FailureStage() const;
 
     // Thread-safe stop request. Normal shutdown drains published steps; stage calls must return in finite time.
     void RequestStop();

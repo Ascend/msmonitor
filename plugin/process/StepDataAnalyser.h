@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <nlohmann/json.hpp>
 
 #include "ProcessStages.h"
 
@@ -26,15 +25,15 @@ namespace msmonitor::process
 class StepDataAnalyser final : public StepAnalyser
 {
    public:
-    explicit StepDataAnalyser(Options options, std::function<void(const nlohmann::json &)> metadataSink = {});
+    explicit StepDataAnalyser(Options options, std::function<void(const JsonRecord &)> metadataSink = {});
     StepDataAnalyser(Options options, StepMarkerDecoder decodeStep,
-                     std::function<void(const nlohmann::json &)> metadataSink = {});
+                     std::function<void(const JsonRecord &)> metadataSink = {});
     ~StepDataAnalyser() override;
     StepDataAnalyser(const StepDataAnalyser &) = delete;
     StepDataAnalyser &operator=(const StepDataAnalyser &) = delete;
 
-    // Buffer timed records without publishing from inside a read batch.
-    bool ProcessLine(const JsonlLine &line) override;
+    // A large snapshot may need to release older steps before the next poll.
+    bool ProcessLine(const JsonlLine &line, const EmitStepData &emit) override;
     // A step needs a later, nonempty, partial-free batch with no intersecting event.
     // Records arriving after publication are logged and skipped if they cannot enter a pending step.
     void EndBatch(const ReadBatch &batch, const EmitStepData &emit) override;

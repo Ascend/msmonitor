@@ -21,7 +21,10 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
+#include "JsonRecord.h"
 #include "TraceWriters.h"
 #include "db/DBConstant.h"
 #include "db/DataBase.h"
@@ -31,7 +34,6 @@ namespace msmonitor::process
 namespace
 {
 namespace schema = dynolog_npu::ipc_monitor::db;
-using Json = nlohmann::json;
 struct DbConstants final
 {
     static constexpr std::uint64_t UnknownId{std::numeric_limits<std::uint32_t>::max()};
@@ -92,17 +94,6 @@ class StepDatabase
         auto *statement = Prepare(table, sizeof...(values));
         int index = 0;
         (BindValue(statement, ++index, values), ...);
-        FinishRow(statement);
-    }
-
-    // Small metadata rows may remain JSON; activity rows bind native values directly.
-    void InsertRow(const std::string &table, const Json &row)
-    {
-        auto *statement = Prepare(table, row.size());
-        for (std::size_t i = 0; i < row.size(); ++i)
-        {
-            BindValue(statement, static_cast<int>(i + 1), row[i]);
-        }
         FinishRow(statement);
     }
 
@@ -194,26 +185,6 @@ class StepDatabase
         Check(sqlite3_bind_int64(statement, index, value));
     }
 
-    void BindValue(sqlite3_stmt *statement, int index, const Json &value)
-    {
-        if (value.is_string())
-        {
-            BindValue(statement, index, std::string_view(value.get_ref<const std::string &>()));
-        }
-        else if (value.is_number_unsigned())
-        {
-            BindValue(statement, index, value.get<std::uint64_t>());
-        }
-        else if (value.is_number_integer())
-        {
-            BindValue(statement, index, value.get<std::int64_t>());
-        }
-        else
-        {
-            throw std::runtime_error("unsupported DB field type");
-        }
-    }
-
     void CreateTable(const std::string &table, const schema::TableColumns &columns)
     {
         std::string sql = "CREATE TABLE IF NOT EXISTS " + table + " (";
@@ -242,69 +213,68 @@ class StepDatabase
     std::unordered_map<std::string, std::uint64_t> strings_;
 };
 
-std::uint64_t GlobalThread(const Json &data)
+std::uint64_t GlobalThread(const JsonRecord &data)
 {
-    return (data.value("processId", std::uint64_t{0}) << 32) | data.value("threadId", std::uint64_t{0});
+    return (data.Uint("processId", 0) << 32) | data.Uint("threadId", 0);
 }
 
 void WriteKernel(StepDatabase &db, const StepEvent &event, std::uint64_t taskId, std::uint64_t processId)
 {
     const auto &data = event.data;
-    const auto name = db.StringId(data.at("name"));
-    const auto type = db.StringId(data.at("type"));
+    const auto name = db.StringId(data.String("name"));
+    const auto type = db.StringId(data.String("type"));
     const auto missing = db.StringId("N/A");
     const auto unknown = DbConstants::UnknownId;
     db.Insert(schema::TABLE_COMPUTE_TASK_INFO, name, taskId, unknown, unknown, type, missing, missing, missing, missing,
               missing, missing, missing, missing, missing, missing);
-    db.Insert(schema::TABLE_TASK, event.startNs, event.endNs, data.at("deviceId"),
-              data.value("correlationId", std::uint64_t{0}), taskId, processId, type, unknown, data.at("streamId"),
-              unknown, unknown);
+    db.Insert(schema::TABLE_TASK, event.startNs, event.endNs, data.Uint("deviceId"), data.Uint("correlationId", 0),
+              taskId, processId, type, unknown, data.Uint("streamId"), unknown, unknown);
 }
 
 void WriteCommunication(StepDatabase &db, const StepEvent &event, std::uint64_t opId)
 {
     const auto &data = event.data;
-    const auto name = data.at("name").get<std::string>();
-    const auto group = data.value("commName", "unknown");
+    const auto name = data.String("name");
+    const auto group = data.String("commName", "unknown");
     const auto opName = db.StringId(name + "_" + group + "_" + std::to_string(opId));
     const auto &types = CommunicationTypes();
-    const auto typeName = data.value("dataType", "INVALID_TYPE");
+    const auto typeName = data.String("dataType", "INVALID_TYPE");
     const auto found =
         std::find_if(types.begin(), types.end(), [&](const auto &type) { return type.second == typeName; });
     const auto type = found == types.end() ? types.back().first : found->first;
-    db.Insert(schema::TABLE_COMMUNICATION_OP, opName, event.startNs, event.endNs,
-              data.value("correlationId", std::uint64_t{0}), db.StringId(group), opId, 0, 0, type,
-              db.StringId(data.value("algType", "unknown")), data.value("count", std::uint64_t{0}), db.StringId(name),
-              data.at("deviceId"));
+    db.Insert(schema::TABLE_COMMUNICATION_OP, opName, event.startNs, event.endNs, data.Uint("correlationId", 0),
+              db.StringId(group), opId, 0, 0, type, db.StringId(data.String("algType", "unknown")),
+              data.Uint("count", 0), db.StringId(name), data.Uint("deviceId"));
 }
 
 void WriteMarker(StepDatabase &db, const StepEvent &event, std::uint64_t taskId, std::uint64_t processId)
 {
     const auto &data = event.data;
-    const auto connection = data.value("id", std::uint64_t{0});
+    const auto connection = data.Uint("id", 0);
     if (connection > std::numeric_limits<std::uint64_t>::max() - DbConstants::MarkerConnectionOffset)
     {
         throw std::runtime_error("marker connection ID overflow");
     }
     const auto id = connection + DbConstants::MarkerConnectionOffset;
     const auto unknown = DbConstants::UnknownId;
-    if (data.value("sourceKind", "") == "Host")
+    if (data.String("sourceKind", "") == "Host")
     {
+        const auto thread = GlobalThread(data);
         db.Insert(schema::TABLE_MSTX, event.startNs, event.endNs, event.startNs == event.endNs ? 0 : 2, unknown,
-                  unknown, db.StringId(data.value("name", "")), GlobalThread(data), GlobalThread(data),
-                  db.StringId(data.value("domain", "default")), id);
+                  unknown, db.StringId(data.String("name", "")), thread, thread,
+                  db.StringId(data.String("domain", "default")), id);
     }
     else
     {
-        db.Insert(schema::TABLE_TASK, event.startNs, event.endNs, data.at("deviceId"), id, taskId, processId,
-                  db.StringId("MsTx"), unknown, data.at("streamId"), unknown, unknown);
+        db.Insert(schema::TABLE_TASK, event.startNs, event.endNs, data.Uint("deviceId"), id, taskId, processId,
+                  db.StringId("MsTx"), unknown, data.Uint("streamId"), unknown, unknown);
     }
 }
 
 bool WriteActivity(StepDatabase &db, const StepEvent &event, std::uint64_t taskId, std::uint64_t processId)
 {
     const auto &data = event.data;
-    const auto kind = data.value("kind", "");
+    const auto kind = data.String("kind", "");
     if (kind == "Kernel")
     {
         WriteKernel(db, event, taskId, processId);
@@ -321,7 +291,7 @@ bool WriteActivity(StepDatabase &db, const StepEvent &event, std::uint64_t taskI
     {
         const auto level = kind == "AclAPI" ? 20000 : (kind == "RuntimeAPI" ? 5000 : 10000);
         db.Insert(schema::TABLE_CANN_API, event.startNs, event.endNs, level, GlobalThread(data),
-                  data.value("correlationId", std::uint64_t{0}), db.StringId(data.value("name", "")));
+                  data.Uint("correlationId", 0), db.StringId(data.String("name", "")));
     }
     else
     {
@@ -335,40 +305,38 @@ void WriteMetadata(StepDatabase &db, const StepDataOutput &step, std::uint64_t p
 {
     // Include full crossing events in the file's visible range; metadata keeps the exact step window.
     db.Insert(schema::TABLE_SESSION_TIME_INFO, sessionStart, sessionEnd);
-    for (const auto &row :
-         std::vector<Json>{{"SCHEMA_VERSION_MICRO", "1"},
-                           {"SCHEMA_VERSION_MINOR", "2"},
-                           {"SCHEMA_VERSION_MAJOR", "0"},
-                           {"SCHEMA_VERSION", "1.2.0"},
-                           {"msmonitor_step_id", std::to_string(step.boundary.stepId)},
-                           {"msmonitor_step_start_ns", std::to_string(step.boundary.startNs)},
-                           {"msmonitor_step_end_ns", std::to_string(step.boundary.endNs)},
-                           {"msmonitor_step_completion", std::to_string(static_cast<int>(step.completion))},
-                           {"msmonitor_process_id_known", processId ? "true" : "false"},
-                           {"msmonitor_metadata_scope", "event-only; host identity and parallel groups not provided"}})
+    const std::vector<std::pair<const char *, std::string>> metadata{
+        {"SCHEMA_VERSION_MICRO", "1"},
+        {"SCHEMA_VERSION_MINOR", "2"},
+        {"SCHEMA_VERSION_MAJOR", "0"},
+        {"SCHEMA_VERSION", "1.2.0"},
+        {"msmonitor_step_id", std::to_string(step.boundary.stepId)},
+        {"msmonitor_step_start_ns", std::to_string(step.boundary.startNs)},
+        {"msmonitor_step_end_ns", std::to_string(step.boundary.endNs)},
+        {"msmonitor_step_completion", std::to_string(static_cast<int>(step.completion))},
+        {"msmonitor_process_id_known", processId ? "true" : "false"},
+        {"msmonitor_metadata_scope", "event-only; host identity and parallel groups not provided"}};
+    for (const auto &row : metadata)
     {
-        db.InsertRow(schema::TABLE_META_DATA, row);
+        db.Insert(schema::TABLE_META_DATA, row.first, row.second);
     }
     for (const auto device : devices)
     {
         db.Insert(schema::TABLE_RANK_DEVICE_MAP, step.rank, device);
         db.Insert(schema::TABLE_NPU_INFO, device, "UNKNOWN");
     }
-    for (const auto &row : std::vector<Json>{{0, "marker"}, {1, "push/pop"}, {2, "start/end"}, {3, "marker_ex"}})
+    static const std::vector<std::pair<int, const char *>> markerTypes{
+        {0, "marker"}, {1, "push/pop"}, {2, "start/end"}, {3, "marker_ex"}};
+    for (const auto &row : markerTypes)
     {
-        db.InsertRow(schema::TABLE_MSTX_EVENT_TYPE, row);
+        db.Insert(schema::TABLE_MSTX_EVENT_TYPE, row.first, row.second);
     }
-    for (const auto &row : std::vector<Json>{{5000, "runtime"},
-                                             {5500, "communication"},
-                                             {10000, "node"},
-                                             {15000, "model"},
-                                             {20000, "acl"},
-                                             {50001, "op"},
-                                             {50002, "queue"},
-                                             {50003, "trace"},
-                                             {50004, "mstx"}})
+    static const std::vector<std::pair<int, const char *>> apiTypes{
+        {5000, "runtime"}, {5500, "communication"}, {10000, "node"},  {15000, "model"}, {20000, "acl"},
+        {50001, "op"},     {50002, "queue"},        {50003, "trace"}, {50004, "mstx"}};
+    for (const auto &row : apiTypes)
     {
-        db.InsertRow(schema::TABLE_API_TYPE, row);
+        db.Insert(schema::TABLE_API_TYPE, row.first, row.second);
     }
     for (const auto &[id, name] : CommunicationTypes())
     {
@@ -387,9 +355,9 @@ void WriteMindStudioDb(const StepDataOutput &step, const std::filesystem::path &
     auto sessionEnd = step.boundary.endNs;
     for (const auto &event : step.events)
     {
-        if (event->data.contains("processId"))
+        if (event->data.Get("processId"))
         {
-            processId = event->data.at("processId").get<std::uint64_t>();
+            processId = event->data.Uint("processId");
             break;
         }
     }
@@ -400,9 +368,9 @@ void WriteMindStudioDb(const StepDataOutput &step, const std::filesystem::path &
         const auto &data = event->data;
         sessionStart = std::min(sessionStart, event->startNs);
         sessionEnd = std::max(sessionEnd, event->endNs);
-        if (data.contains("deviceId"))
+        if (data.Get("deviceId"))
         {
-            devices.insert(data.at("deviceId").get<std::uint64_t>());
+            devices.insert(data.Uint("deviceId"));
         }
         skipped += !WriteActivity(db, *event, taskId++, processId);
     }

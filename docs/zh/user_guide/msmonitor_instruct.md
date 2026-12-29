@@ -79,7 +79,7 @@ KDE 在单个 Rank 的单个 Step 内分组计算。每组有效样本少于 12 
 
 ### 2.2 事件时间线（Trace）
 
-先找到包含目标 Step 的目录，再按文件名末尾的全局 Rank 编号查找 Trace。例如，查看作业 `job_1` 中 Rank 0 的 Step 3 时，若该步落在 `step_1_10` 中，默认查找该目录下的 `msmonitor_trace_*_0.json.gz`。
+先按步号找到目录，再按文件名末尾的全局 Rank 编号查找 Trace。以作业 `job_1` 的 Rank 0 为例，若本轮从 Step 1 采到 Step 10，查看 Step 3 时可在 `step_1_10` 中查找 `msmonitor_trace_*_0.json.gz`。
 
 | 启动选项 | Trace 路径 |
 | --- | --- |
@@ -196,10 +196,10 @@ msmonitor [OPTIONS] [SUBCOMMAND_ARGS]
 | `--ca-file` | 可选 | 私有 CA 的公共证书路径。省略时使用系统信任库。 |
 | `-f, --follow` | 可选 | 指定后，`msmonitor start` 执行完不返回，终端实时输出 collector 与 processor 两个子进程的日志；`Ctrl+C` 或在另一终端执行 `msmonitor stop` 都会停止这两个进程。不指定时，`msmonitor start` 执行完立即返回。 |
 | `--trace-dir` | 可选 | Trace 导出根目录。未指定时写入 `<output-dir>/<job-id>/trace`，指定后写入 `<trace-dir>/<job-id>`。 |
-| `--trace-steps-per-file` | 可选 | 每个 Rank 的单个 Chrome Trace 文件最多包含的 Step 数，默认 `10`。设为 `1` 时，每个 Step 单独生成一份文件。设为 `0` 与设为 `1` 效果相同。 |
+| `--trace-steps-per-file` | 可选 | Chrome Trace 默认每 `10` 步一份文件。设为 `1` 或 `0` 时逐步导出。 |
 | `--trace-keep-files` | 可选 | 每个 Rank 在本次运行中保留的 Trace 文件数，默认 100。设为 0 时不自动清理。 |
 | `--metric-dir` | 可选 | [本地指标文件](msmonitor_output.md#5-本地指标文件)的导出根目录。省略时写入 `<output-dir>/<job-id>/metric`，指定后写入 `<metric-dir>/<job-id>`。不能与 `--remote-write-url`、`--token-file` 或 `--ca-file` 同时使用。 |
-| `--metric-step-per-file` | 可选 | 每个 Rank 的单个本地指标文件最多包含的 Step 数，默认 10，取正整数。满一批或停止采集时一次写出，设为 1 可逐步导出。 |
+| `--metric-step-per-file` | 可选 | 本地指标默认每 `10` 步一份文件。取正整数，设为 `1` 时逐步导出。 |
 | `--compress` | 可选 | 仅控制 Trace 是否压缩。默认 `on`，使用 gzip 快速压缩（级别固定为 1），文件后缀为 `.json.gz`。设为 `off` 时后缀为 `.json`。本地指标始终保存为未压缩的 JSONL。 |
 
 命令执行后会打印 msmonitor 的 LOGO 和一张结果表格，给出输出目录、日志目录、进程 pid 等关键信息。
@@ -256,7 +256,11 @@ msmonitor collect stop
 
 默认最多等待 300 秒。训练端轮询间隔较长或导出量较大时，可用 `msmonitor collect stop --timeout 600` 将等待时间设为 600 秒。参数取正整数，单位为秒。超时提示会指出正在等待的阶段。若仍有训练进程未确认停止，提示会列出这些进程的 PID。超时后后台仍在处理，请重试 `msmonitor collect stop`。在本轮停止得到最终确认前，`msmonitor collect start` 会被拒绝。
 
-等待超时、原始 JSONL 尾行损坏、processor 异常退出或本地导出失败时，命令返回非零退出码。请结合报错和日志检查数据完整性。
+单条记录解析失败或时间戳异常时，processor 跳过该记录并记录错误，继续处理后续数据。等待超时、processor 异常退出或本地导出失败时，命令返回非零退出码。命令成功仅表示刷新完成，数据完整性请结合日志检查。多个 Rank 失败时，命令列出各失败 Rank 及处理阶段。
+
+查看 processor 日志中的 `Process collection summary`，可按 Rank 核对本轮已发布的步数（`published`）和首末步之间的缺步数（`missing`）。`Process missing steps` 指明缺失区间。未归属到 Step 的普通事件分别计入步间或边界外的 `outside_steps` 和收尾时剩余的 `tail`，这两项不代表缺失的 Step 数。
+
+单个 Rank 待分析的原始记录超过 512 MiB 时，processor 优先导出较早的 Step 并保留最近两步。若单步过大或缺少 Step 标记，仍无法释放足够空间，processor 会记录 ERROR，标记受影响的 Step 为不完整，并继续处理后续数据。汇总中的 `reclaims`、`discarded` 和 `incomplete` 分别表示回收次数、丢弃的未归属事件数和不完整的 Step 数。
 
 多机作业需要在各节点执行此命令。启用 Remote Write 时，命令等待本节点的上报任务处理完毕，远端是否接收成功请检查 processor 日志。
 
@@ -286,7 +290,9 @@ msmonitor stop
 └── log/
 ```
 
-Metric 与 Trace 按实际 Step 范围分目录，文件名中的 `<pid>` 与原始 JSONL 文件名中的训练进程 PID 一致。`<timestamp>` 为各自导出时的本地时间，格式为 `YYYYMMDDHHMMSSmmm`（17 位，精确到毫秒）。两类文件独立导出，查找同一步时请分别按步号范围和 Rank 定位。
+Metric 与 Trace 默认从各 Rank 本轮采到的首个正步号起，每 10 步一个目录。中途缺步不改变后续区间，停采时最后一个目录只到实际末步。例如，从 Step 3 采到 Step 15，生成 `step_3_12` 和 `step_13_15`。各 Rank 的首末步不同，目录范围也可能不同。
+
+文件名中的 `<pid>` 与原始 JSONL 文件名中的训练进程 PID 一致。`<timestamp>` 为各自导出时的本地时间，格式为 `YYYYMMDDHHMMSSmmm`（17 位，精确到毫秒）。
 
 指定 `--remote-write-url` 时只上报指标，不生成[本地指标文件](msmonitor_output.md#5-本地指标文件)。
 

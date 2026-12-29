@@ -27,6 +27,7 @@
 #include <thread>
 #include <utility>
 
+#include "JsonRecord.h"
 #include "ProcessHeartbeat.h"
 #include "ProcessRunnerDetail.h"
 #include "ProcessTimeUtil.h"
@@ -89,7 +90,7 @@ class RankWorker
         options.recursiveInput = false;
         options.onLiveStep = [&firstStepComplete](const process::StepDataOutput &) { firstStepComplete.store(true); };
         analyser_ = std::make_unique<process::StepDataAnalyser>(
-            options, [this](const nlohmann::json &record) { ReadGroups(record); });
+            options, [this](const process::JsonRecord &record) { ReadGroups(record); });
         if (config.enableMetric && config.writeMetric)
         {
             metricExporter_ = std::make_unique<process::LocalMetricExporter>(config.jobId, config.metricStepsPerFile,
@@ -147,10 +148,10 @@ class RankWorker
         return processor_->FlushComplete(generation);
     }
 
-    bool IncompleteTail() const { return processor_->IncompleteTail(); }
     bool TraceFailed() const { return traceUnavailable_ || processor_->TraceFailed(); }
 
     bool IsRunning() const { return running_.load(); }
+    const char *FailureStage() const { return processor_->FailureStage(); }
 
     void Start()
     {
@@ -175,42 +176,44 @@ class RankWorker
     }
 
    private:
-    void ReadGroups(const nlohmann::json &record)
+    void ReadGroups(const process::JsonRecord &record)
     {
-        if (record.at("kind") != "parallel_group_info" || rank_ < 0)
+        if (rank_ < 0 || !yyjson_equals_str(record.Get("kind"), process::ProcessConstants::ParallelGroupInfoKind))
         {
             return;
         }
-        const auto value = record.find("value");
-        const auto timestamp = record.find("timestamp_ns");
-        if (value == record.end() || !value->is_string() ||
-            (timestamp != record.end() && !timestamp->is_number_unsigned()))
-        {
-            return;
-        }
-        auto groups = nlohmann::json::parse(value->get_ref<const std::string &>(), nullptr, false);
-        if (!groups.is_object() || groups.empty())
+        const auto *timestamp = record.Get("timestamp_ns");
+        const process::JsonRecord mapping(record.StringView("value"));
+        const auto *groups = mapping.Root();
+        if (yyjson_obj_size(groups) == 0)
         {
             return;
         }
         process::GroupSnapshot snapshot{};
         // Stop records have no capture timestamp. Use the observation time for their membership sample.
-        snapshot.timestampMs = timestamp == record.end() ? std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                               std::chrono::system_clock::now().time_since_epoch())
-                                                               .count()
-                                                         : timestamp->get<std::uint64_t>() / 1000000;
-        for (const auto &[id, group] : groups.items())
+        snapshot.timestampMs = timestamp ? static_cast<std::int64_t>(record.Uint("timestamp_ns") / 1000000)
+                                         : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::system_clock::now().time_since_epoch())
+                                               .count();
+        auto entries = yyjson_obj_iter_with(groups);
+        while (auto *id = yyjson_obj_iter_next(&entries))
         {
-            if (!group.is_object() || !group.contains("global_ranks") || !group.at("global_ranks").is_array() ||
-                !group.contains("group_name") || !group.at("group_name").is_string() ||
-                group.at("group_name").get_ref<const std::string &>().empty())
+            const auto *group = yyjson_obj_iter_get_val(id);
+            const auto *name = yyjson_obj_get(group, "group_name");
+            const auto *ranks = yyjson_obj_get(group, "global_ranks");
+            if (!yyjson_is_str(name) || yyjson_get_len(name) == 0 || !yyjson_is_arr(ranks))
             {
                 continue;
             }
-            const auto &members = group.at("global_ranks");
-            if (std::find(members.begin(), members.end(), rank_) != members.end())
+            auto members = yyjson_arr_iter_with(ranks);
+            while (const auto *member = yyjson_arr_iter_next(&members))
             {
-                snapshot.names[id] = group.value("group_name", "");
+                if (yyjson_is_uint(member) && yyjson_get_uint(member) == static_cast<std::uint64_t>(rank_))
+                {
+                    const std::string key(yyjson_get_str(id), yyjson_get_len(id));
+                    snapshot.names[key].assign(yyjson_get_str(name), yyjson_get_len(name));
+                    break;
+                }
             }
         }
         if (snapshot.names.empty() || snapshot.timestampMs <= 0 || snapshot.names == knownGroups_)
@@ -526,25 +529,34 @@ class RankSupervisor
     void CheckOutputFlush(std::uint64_t generation, const std::map<std::int64_t, RankFile> &files)
     {
         bool pending = false;
-        std::string result = "ok";
+        std::string errors;
         for (const auto &[rank, file] : files)
         {
-            auto it = workers_.find(rank);
-            if (it == workers_.end() || !it->second->IsRunning())
+            const auto it = workers_.find(rank);
+            const char *stage = nullptr;
+            if (it == workers_.end())
             {
-                result = "processor failed for rank " + std::to_string(rank);
+                stage = "worker startup";
+            }
+            else if (!it->second->IsRunning())
+            {
+                stage = it->second->FailureStage();
             }
             else if (!it->second->RequestAndCheckFlush(generation))
             {
                 pending = true;
             }
-            else if (it->second->IncompleteTail())
-            {
-                result = "incomplete JSONL tail for rank " + std::to_string(rank);
-            }
             else if (it->second->TraceFailed())
             {
-                result = "Trace export failed for rank " + std::to_string(rank);
+                stage = "trace export";
+            }
+            if (stage)
+            {
+                if (!errors.empty())
+                {
+                    errors += "; ";
+                }
+                errors += "processor failed for rank " + std::to_string(rank) + " (" + stage + ")";
             }
         }
         if (pending)
@@ -554,7 +566,7 @@ class RankSupervisor
         std::lock_guard<std::mutex> lock(waitMutex_);
         if (generation == flushGeneration_)
         {
-            flushResult_ = std::move(result);
+            flushResult_ = errors.empty() ? "ok" : std::move(errors);
             completedFlush_ = generation;
         }
     }

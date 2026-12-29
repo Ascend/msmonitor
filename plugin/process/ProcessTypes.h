@@ -19,11 +19,12 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
-#include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "JsonRecord.h"
 #include "ProcessConstants.h"
 
 namespace msmonitor::process
@@ -62,11 +63,12 @@ struct Options
     bool enableMetric{true};
 };
 
+// Both views are borrowed only for the synchronous ProcessLine callback.
 struct JsonlLine
 {
-    std::filesystem::path file;
+    const std::filesystem::path &file;
     std::uintmax_t lineNumber{0};
-    std::string text;
+    std::string_view text;
 };
 
 struct ReadBatch
@@ -87,7 +89,7 @@ struct StepEvent
 {
     std::uint64_t startNs;
     std::uint64_t endNs;
-    nlohmann::json data;
+    JsonRecord data;
 };
 
 using StepEventPtr = std::shared_ptr<const StepEvent>;

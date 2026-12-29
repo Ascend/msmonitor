@@ -6,8 +6,10 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <sstream>
 
+#include "../JsonTestUtils.h"
 #include "metric/StepMetricExporter.h"
 #include "metric/StepMetricReporter.h"
 
@@ -72,14 +74,11 @@ TEST(ProcessMetrics, UsesOwnedEventsAndGroupsByOperationAndStream)
     step.boundary = {7, 100, 300};
     step.completion = StepCompletion::QuietBatch;
     const auto kernel = [](const char *name, unsigned stream)
-    {
-        return std::make_shared<StepEvent>(
-            StepEvent{120, 140, {{"kind", "Kernel"}, {"name", name}, {"deviceId", 0}, {"streamId", stream}}});
-    };
+    { return test::MakeEvent(120, 140, {{"kind", "Kernel"}, {"name", name}, {"deviceId", 0}, {"streamId", stream}}); };
     step.ownedEvents = {kernel("Add_hash1", 2), kernel("Add_hash2", 2), kernel("Add_hash1", 3),
                         kernel("AddN_hash1", 2)};
-    step.ownedEvents.push_back(std::make_shared<StepEvent>(
-        StepEvent{150, 190, {{"kind", "Marker"}, {"sourceKind", "Host"}, {"domain", "custom"}, {"name", "forward"}}}));
+    step.ownedEvents.push_back(test::MakeEvent(
+        150, 190, {{"kind", "Marker"}, {"sourceKind", "Host"}, {"domain", "custom"}, {"name", "forward"}}));
     step.events = step.ownedEvents;
     step.events.push_back(kernel("Other_hash", 2));
     StepSummary summary;
@@ -108,18 +107,15 @@ TEST(ProcessMetrics, WritesOneJsonLineWithExactBoundsCoverageRangesAndClusters)
     step.completion = StepCompletion::QuietBatch;
     for (const auto duration : {2, 200})
     {
-        const auto kernel = std::make_shared<StepEvent>(
-            StepEvent{start + 100,
-                      start + 100 + duration,
-                      {{"kind", "Kernel"}, {"name", "Add_0"}, {"deviceId", 4}, {"streamId", 2}}});
+        const auto kernel = test::MakeEvent(start + 100, start + 100 + duration,
+                                            {{"kind", "Kernel"}, {"name", "Add_0"}, {"deviceId", 4}, {"streamId", 2}});
         step.ownedEvents.insert(step.ownedEvents.end(), 20, kernel);
     }
-    step.ownedEvents.push_back(std::make_shared<StepEvent>(StepEvent{
-        start + 200,
-        start + 400,
-        {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 4}, {"streamId", 3}, {"commName", "g"}}}));
-    step.ownedEvents.push_back(std::make_shared<StepEvent>(
-        StepEvent{start, start + 50, {{"kind", "Marker"}, {"sourceKind", "Host"}, {"name", "load\nbatch"}}}));
+    step.ownedEvents.push_back(test::MakeEvent(
+        start + 200, start + 400,
+        {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 4}, {"streamId", 3}, {"commName", "g"}}));
+    step.ownedEvents.push_back(
+        test::MakeEvent(start, start + 50, {{"kind", "Marker"}, {"sourceKind", "Host"}, {"name", "load\nbatch"}}));
     step.events = step.ownedEvents;
 
     std::string line;
@@ -163,12 +159,13 @@ TEST(ProcessMetrics, WritesOneJsonLineWithExactBoundsCoverageRangesAndClusters)
     EXPECT_FALSE(communication.contains("type"));
 }
 
-TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
+TEST(ProcessMetrics, UsesFixedWindowsAcrossGapsAndFlushesShortTailOnce)
 {
     StepDataOutput step;
     step.rank = 2;
     step.completion = StepCompletion::QuietBatch;
     std::vector<std::vector<std::uint64_t>> files;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> windows;
     LocalMetricExporter exporter(
         "job", 3,
         [&](std::int64_t rank, std::uint64_t first, std::uint64_t last, const std::string &jsonl)
@@ -183,8 +180,7 @@ TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
                 ids.push_back(nlohmann::json::parse(line).at("step").get<std::uint64_t>());
             }
             ASSERT_FALSE(ids.empty());
-            EXPECT_EQ(first, ids.front());
-            EXPECT_EQ(last, ids.back());
+            windows.emplace_back(first, last);
         });
     const auto emit = [&](std::uint64_t id)
     {
@@ -192,17 +188,18 @@ TEST(ProcessMetrics, PublishesWholeBatchesAndFlushesShortTailOnce)
         exporter.ExportStep(step);
     };
     emit(0);
-    emit(3);
-    EXPECT_TRUE(files.empty());
+    emit(2);
     emit(4);
-    emit(5);
-    emit(6);
-    ASSERT_EQ(files.size(), 1U);
-    EXPECT_EQ(files[0], (std::vector<std::uint64_t>{0, 3, 4}));
-    exporter.Flush(step.rank);
-    exporter.Flush(step.rank);
     ASSERT_EQ(files.size(), 2U);
-    EXPECT_EQ(files[1], (std::vector<std::uint64_t>{5, 6}));
+    emit(5);
+    emit(9);
+    ASSERT_EQ(files.size(), 3U);
+    exporter.Flush(step.rank);
+    exporter.Flush(step.rank);
+    emit(12);
+    exporter.Flush(step.rank);
+    EXPECT_EQ(windows, (decltype(windows){{0, 0}, {2, 4}, {5, 7}, {8, 9}, {12, 12}}));
+    EXPECT_EQ(files, (decltype(files){{0}, {2, 4}, {5}, {9}, {12}}));
 }
 
 TEST(ProcessMetrics, RemoteWriteOmitsMissingScopesButReportsZeroOverlap)
@@ -219,12 +216,10 @@ TEST(ProcessMetrics, RemoteWriteOmitsMissingScopesButReportsZeroOverlap)
         reporter.ExportStep(step);
         return writtenCoverage;
     };
-    const auto kernel =
-        std::make_shared<StepEvent>(StepEvent{110, 130, {{"kind", "Kernel"}, {"deviceId", 0}, {"streamId", 0}}});
-    const auto comm =
-        std::make_shared<StepEvent>(StepEvent{150, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
+    const auto kernel = test::MakeEvent(110, 130, {{"kind", "Kernel"}, {"deviceId", 0}, {"streamId", 0}});
+    const auto comm = test::MakeEvent(150, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}});
     const auto overlappingComm =
-        std::make_shared<StepEvent>(StepEvent{120, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
+        test::MakeEvent(120, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}});
 
     EXPECT_EQ(report({kernel}), (Coverage{{"kernel_active", 0.2}}));
     EXPECT_EQ(report({comm}), (Coverage{{"communication", 0.3}}));
@@ -250,12 +245,9 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
     nlohmann::json row;
     LocalMetricExporter exporter("job", 1, [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
                                  { row = nlohmann::json::parse(line); });
-    const auto kernel =
-        std::make_shared<StepEvent>(StepEvent{110, 130, {{"kind", "Kernel"}, {"deviceId", 0}, {"streamId", 0}}});
-    const auto comm =
-        std::make_shared<StepEvent>(StepEvent{150, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
-    const auto other =
-        std::make_shared<StepEvent>(StepEvent{90, 110, {{"kind", "Communication"}, {"deviceId", 1}, {"streamId", 2}}});
+    const auto kernel = test::MakeEvent(110, 130, {{"kind", "Kernel"}, {"deviceId", 0}, {"streamId", 0}});
+    const auto comm = test::MakeEvent(150, 180, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}});
+    const auto other = test::MakeEvent(90, 110, {{"kind", "Communication"}, {"deviceId", 1}, {"streamId", 2}});
     const nlohmann::json kernelOnly{{"device", 0}, {"computing", 0.2}};
     const nlohmann::json commOnly{{"device", 0}, {"communication", 0.3}};
     for (const auto &event : {kernel, comm})
@@ -282,15 +274,13 @@ TEST(ProcessMetrics, ReportsOnlyObservedActivityPerDeviceAndStep)
     EXPECT_EQ(disjoint.at("free"), 0.5);
 
     // A communication ending at the step boundary contributes no time to this step.
-    const auto previous =
-        std::make_shared<StepEvent>(StepEvent{90, 100, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}}});
+    const auto previous = test::MakeEvent(90, 100, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 1}});
     step.events = {kernel, previous};
     step.ownedEvents = {kernel};
     exporter.ExportStep(step);
     EXPECT_EQ(row.at("activity_ratios").at(0), kernelOnly);
 
-    step.events =
-        step.ownedEvents = {std::make_shared<StepEvent>(StepEvent{110, 130, {{"kind", "Marker"}, {"name", "load"}}})};
+    step.events = step.ownedEvents = {test::MakeEvent(110, 130, {{"kind", "Marker"}, {"name", "load"}})};
     exporter.ExportStep(step);
     EXPECT_TRUE(row.at("activity_ratios").empty());
     EXPECT_TRUE(row.at("kernels").empty());
@@ -306,15 +296,13 @@ TEST(ProcessMetrics, ExcludesCommunicationKernelsFromCoverageButPreservesOperato
     step.completion = StepCompletion::QuietBatch;
     const auto kernel = [](const char *name, unsigned start, unsigned end)
     {
-        return std::make_shared<StepEvent>(StepEvent{
-            start,
-            end,
-            {{"kind", "Kernel"}, {"type", "KERNEL_AICPU"}, {"name", name}, {"deviceId", 0}, {"streamId", 2}}});
+        return test::MakeEvent(
+            start, end,
+            {{"kind", "Kernel"}, {"type", "KERNEL_AICPU"}, {"name", name}, {"deviceId", 0}, {"streamId", 2}});
     };
     step.events = {kernel("HcclLaunchAicpuKernel", 110, 130), kernel("HcclLaunchP2pAicpuKernel", 130, 140),
                    kernel("HcclAivKernel", 140, 160),
-                   std::make_shared<StepEvent>(
-                       StepEvent{110, 170, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 2}}})};
+                   test::MakeEvent(110, 170, {{"kind", "Communication"}, {"deviceId", 0}, {"streamId", 2}})};
     nlohmann::json ratios;
     LocalMetricExporter exporter("job", 1,
                                  [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
@@ -344,11 +332,11 @@ TEST(ProcessMetrics, ExportsAllKernelAndCommunicationGroupsBeyond256)
     step.completion = StepCompletion::QuietBatch;
     for (unsigned stream = 0; stream < 256; ++stream)
     {
-        step.ownedEvents.push_back(std::make_shared<StepEvent>(
-            StepEvent{110, 120, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", stream}}}));
+        step.ownedEvents.push_back(
+            test::MakeEvent(110, 120, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", stream}}));
     }
-    step.ownedEvents.push_back(std::make_shared<StepEvent>(
-        StepEvent{130, 140, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 256}}}));
+    step.ownedEvents.push_back(test::MakeEvent(
+        130, 140, {{"kind", "Communication"}, {"name", "AllReduce"}, {"deviceId", 0}, {"streamId", 256}}));
     step.events = step.ownedEvents;
     nlohmann::json row;
     LocalMetricExporter exporter("job", 1, [&](std::int64_t, std::uint64_t, std::uint64_t, const std::string &line)
@@ -371,8 +359,8 @@ TEST(ProcessMetrics, PreservesExactStatisticsForLargeGroupsAndSteps)
     {
         for (const auto end : {130U, 120U})
         {
-            const auto event = std::make_shared<StepEvent>(
-                StepEvent{110, end, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", stream}}});
+            const auto event =
+                test::MakeEvent(110, end, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", stream}});
             step.ownedEvents.insert(step.ownedEvents.end(), end == 120 ? 32769 : 32768, event);
         }
     }
@@ -399,8 +387,8 @@ TEST(ProcessMetrics, InvalidatesIncompleteSummaries)
     StepDataOutput step;
     step.rank = 0;
     step.boundary = {1, 100, 200};
-    const auto event = std::make_shared<StepEvent>(
-        StepEvent{110, 120, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", 0}}});
+    const auto event =
+        test::MakeEvent(110, 120, {{"kind", "Kernel"}, {"name", "Add"}, {"deviceId", 0}, {"streamId", 0}});
     step.events = step.ownedEvents = {event};
 
     StepSummary summary;

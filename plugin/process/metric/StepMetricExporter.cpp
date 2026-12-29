@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "JsonWriter.h"
+
 namespace msmonitor::process
 {
 namespace
@@ -26,12 +28,12 @@ StepMetricData CollectStepMetrics(const StepDataOutput &step)
     for (const auto &event : step.ownedEvents)
     {
         const auto &data = event->data;
-        const auto kind = data.value("kind", "");
+        const auto kind = data.String("kind", "");
         const auto duration = (event->endNs - event->startNs) / MetricConstants::NsPerSecond;
         if (kind == "Kernel" || kind == "Communication")
         {
-            const auto type = data.value("type", kind);
-            const auto originalName = data.value("name", "unknown");
+            const auto type = data.String("type", kind);
+            const auto originalName = data.String("name", "unknown");
             // Split only at an explicit token boundary: Add and AddN remain distinct.
             const auto name = kind == "Kernel" ? originalName.substr(0, originalName.find('_')) : originalName;
             if (kind == "Kernel")
@@ -40,22 +42,18 @@ StepMetricData CollectStepMetrics(const StepDataOutput &step)
                 ++totals.count;
                 totals.sum += duration;
             }
-            const KernelKey key{data.at("deviceId").get<std::uint64_t>(),
-                                data.at("streamId").get<std::uint64_t>(),
-                                type,
-                                name,
-                                kind,
-                                data.value("commName", "")};
+            const KernelKey key{data.Uint("deviceId"),      data.Uint("streamId"), type, name, kind,
+                                data.String("commName", "")};
             result.kernels[key].push_back(duration);
         }
         else if (kind == "Marker" && event->endNs > event->startNs)
         {
-            const auto name = data.value("name", "");
+            const auto name = data.String("name", "");
             // Step markers define ownership; user ranges are discovered without a name allowlist.
             if (name.rfind("step ", 0) != 0)
             {
                 auto &totals =
-                    result.ranges[{data.value("sourceKind", "unknown"), data.value("domain", "default"), name}];
+                    result.ranges[{data.String("sourceKind", "unknown"), data.String("domain", "default"), name}];
                 ++totals.count;
                 totals.sum += duration;
             }
@@ -90,11 +88,9 @@ StepSummary BuildStepSummary(StepMetricData step, const MetricOptions &options)
     return summary;
 }
 
-using Json = nlohmann::ordered_json;
-
-Json ActivityRatios(const StepMetricData &step)
+void AddActivityRatios(JsonWriter &json, const StepMetricData &step)
 {
-    auto result = Json::array();
+    const auto result = json.Array(json.Root(), "activity_ratios");
     const auto duration = step.boundary.endNs - step.boundary.startNs;
     const auto ratio = [duration](const Intervals &intervals)
     { return static_cast<double>(IntervalLength(intervals)) / duration; };
@@ -106,73 +102,70 @@ Json ActivityRatios(const StepMetricData &step)
         {
             continue;
         }
-        Json ratios{{"device", device}};
+        const auto ratios = json.AppendObject(result);
+        json.Set(ratios, "device", device);
         if (computing)
         {
-            ratios["computing"] = ratio(analysis.computing);
+            json.Set(ratios, "computing", ratio(analysis.computing));
         }
         if (communication)
         {
-            ratios["communication"] = ratio(analysis.communication);
+            json.Set(ratios, "communication", ratio(analysis.communication));
         }
         if (analysis.CanAnalyseOverlap())
         {
-            ratios["overlap"] = ratio(analysis.overlap);
-            ratios["communication_not_overlapped"] = ratio(analysis.uncoveredCommunication);
-            ratios["free"] = ratio(analysis.free);
+            json.Set(ratios, "overlap", ratio(analysis.overlap));
+            json.Set(ratios, "communication_not_overlapped", ratio(analysis.uncoveredCommunication));
+            json.Set(ratios, "free", ratio(analysis.free));
         }
-        result.push_back(std::move(ratios));
     }
-    return result;
 }
 
-Json Ranges(const StepSummary &summary)
+void AddRanges(JsonWriter &json, const StepSummary &summary)
 {
-    auto result = Json::array();
+    const auto ranges = json.Array(json.Root(), "ranges");
     for (const auto &[key, totals] : summary.ranges)
     {
-        result.push_back({{"source", key.source},
-                          {"domain", key.domain},
-                          {"name", key.name},
-                          {"calls", totals.count},
-                          {"sum_seconds", totals.sum},
-                          {"mean_seconds", totals.sum / totals.count}});
+        const auto range = json.AppendObject(ranges);
+        json.Set(range, "source", key.source);
+        json.Set(range, "domain", key.domain);
+        json.Set(range, "name", key.name);
+        json.Set(range, "calls", totals.count);
+        json.Set(range, "sum_seconds", totals.sum);
+        json.Set(range, "mean_seconds", totals.sum / totals.count);
     }
-    return result;
 }
 
-void AddOperators(Json &row, const StepSummary &summary)
+void AddOperators(JsonWriter &json, const StepSummary &summary)
 {
-    auto kernels = Json::array();
-    auto communications = Json::array();
+    const auto kernels = json.Array(json.Root(), "kernels");
+    const auto communications = json.Array(json.Root(), "communications");
     for (const auto &[key, stats] : summary.operators)
     {
-        auto clusters = Json::array();
+        const bool kernel = key.kind == "Kernel";
+        const auto op = json.AppendObject(kernel ? kernels : communications);
+        json.Set(op, "device", key.device);
+        json.Set(op, "stream", key.stream);
+        json.Set(op, "name", key.name);
+        json.Set(op, kernel ? "type" : "comm_group", kernel ? key.type : key.commGroup);
+        json.Set(op, "calls", stats.count);
+        json.Set(op, "total_seconds", stats.total);
+        json.Set(op, "mean_seconds", stats.mean);
+        json.Set(op, "min_seconds", stats.minimum);
+        json.Set(op, "max_seconds", stats.maximum);
+        json.Set(op, "p50_seconds", stats.p50);
+        json.Set(op, "p99_seconds", stats.p99);
+        const auto clusters = json.Array(op, "clusters");
         for (const auto &cluster : summary.kernels.at(key))
         {
-            clusters.push_back({{"calls", cluster.count},
-                                {"p50_seconds", cluster.p50},
-                                {"p99_seconds", cluster.p99},
-                                {"min_seconds", cluster.minimum},
-                                {"max_seconds", cluster.maximum}});
+            const auto item = json.AppendObject(clusters);
+            json.Set(item, "calls", cluster.count);
+            json.Set(item, "p50_seconds", cluster.p50);
+            json.Set(item, "p99_seconds", cluster.p99);
+            json.Set(item, "min_seconds", cluster.minimum);
+            json.Set(item, "max_seconds", cluster.maximum);
         }
-        const bool kernel = key.kind == "Kernel";
-        auto &operators = kernel ? kernels : communications;
-        operators.push_back({{"device", key.device},
-                             {"stream", key.stream},
-                             {"name", key.name},
-                             {kernel ? "type" : "comm_group", kernel ? key.type : key.commGroup},
-                             {"calls", stats.count},
-                             {"total_seconds", stats.total},
-                             {"mean_seconds", stats.mean},
-                             {"min_seconds", stats.minimum},
-                             {"max_seconds", stats.maximum},
-                             {"p50_seconds", stats.p50},
-                             {"p99_seconds", stats.p99},
-                             {"clusters", std::move(clusters)}});
     }
-    row["kernels"] = std::move(kernels);
-    row["communications"] = std::move(communications);
 }
 }  // namespace
 
@@ -206,41 +199,51 @@ void LocalMetricExporter::ExportGroups(std::int64_t, const GroupSnapshot &groups
 void LocalMetricExporter::ExportStep(const StepDataOutput &step)
 {
     const auto &[id, start, end] = step.boundary;
-    Json row{{"job_id", job_}, {"rank", step.rank},
-             {"step", id},     {"start_ns", start},
-             {"end_ns", end},  {"duration_seconds", (end - start) / MetricConstants::NsPerSecond}};
+    if (id > window_.last)
+    {
+        WriteWindow(step.rank, window_.last);
+        window_ = window_.Next(id, stepsPerFile_);
+    }
+    lastStep_ = id;
+    JsonWriter json;
+    const auto row = json.Root();
+    json.Set(row, "job_id", job_);
+    json.Set(row, "rank", step.rank);
+    json.Set(row, "step", id);
+    json.Set(row, "start_ns", start);
+    json.Set(row, "end_ns", end);
+    json.Set(row, "duration_seconds", (end - start) / MetricConstants::NsPerSecond);
     auto metrics = CollectStepMetrics(step);
-    row["activity_ratios"] = ActivityRatios(metrics);
+    AddActivityRatios(json, metrics);
     const auto summary = BuildStepSummary(std::move(metrics), {});
-    row["complete"] = summary.complete;
-    row["valid"] = summary.valid;
-    row["ranges"] = Ranges(summary);
-    AddOperators(row, summary);
+    json.Set(row, "complete", summary.complete);
+    json.Set(row, "valid", summary.valid);
+    AddRanges(json, summary);
+    AddOperators(json, summary);
     if (!groups_.names.empty())
     {
-        row["groups"] = groups_.names;
-        row["groups_timestamp_ms"] = groups_.timestampMs;
+        json.SetGroups(row, groups_.names);
+        json.Set(row, "groups_timestamp_ms", groups_.timestampMs);
     }
-    if (!count_)
+    json.AppendLineTo(jsonl_);
+    if (id == window_.last)
     {
-        first_ = id;
-    }
-    last_ = id;
-    jsonl_ += row.dump();
-    jsonl_.push_back('\n');
-    if (++count_ == stepsPerFile_)
-    {
-        Flush(step.rank);
+        WriteWindow(step.rank, id);
     }
 }
 
 void LocalMetricExporter::Flush(std::int64_t rank)
 {
-    if (count_)
+    WriteWindow(rank, lastStep_);
+    window_ = {};
+}
+
+void LocalMetricExporter::WriteWindow(std::int64_t rank, std::uint64_t lastStep)
+{
+    if (!jsonl_.empty())
     {
-        write_(rank, first_, last_, jsonl_);
+        write_(rank, window_.first, lastStep, jsonl_);
         jsonl_.clear();
-        count_ = 0;
     }
 }
 }  // namespace msmonitor::process

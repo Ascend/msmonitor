@@ -779,6 +779,42 @@ class LogDirTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MSMONITOR_LOG_PATH": target}):
             self.assertEqual(commands._log_dir(cfg), Path(target))
 
+    def test_shared_log_dir_preserves_logs_from_other_workers(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"MSMONITOR_LOG_PATH": tmp}),
+            mock.patch.object(commands, "_host_name") as host,
+            mock.patch.object(commands, "_user_name", return_value="root"),
+            mock.patch.object(commands.subprocess, "Popen"),
+        ):
+            expected = set()
+            for worker in range(16):
+                host.return_value = f"worker-{worker}"
+                for name in ("collector", "processor"):
+                    path = commands._log_path(MonitorConfig(), name)
+                    commands._spawn_detached([name], path)
+                    expected.add(path)
+            self.assertEqual(set(Path(tmp).iterdir()), expected)
+
+    def test_prune_logs_matches_literal_host_user_and_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            prefix = "msmonitor_processor.node[1].user.log."
+            logs = [folder / f"{prefix}20261228-00000{i}" for i in range(8)]
+            others = {
+                folder / "msmonitor_processor.node1.user.log.20261227-120000",
+                folder / "msmonitor_processor.node[1].user2.log.20261227-120000",
+                folder / "msmonitor_collector.node[1].user.log.20261227-120000",
+                folder / f"{prefix}20261227-120000.bak",
+            }
+            for path in [*logs, *others]:
+                path.touch()
+            (folder / f"{prefix}20261229-120000").mkdir()
+            commands._prune_logs(logs[-1])
+            self.assertEqual(
+                {p for p in folder.iterdir() if p.is_file()}, others | set(logs[-commands.PRUNE_LOG_FILES :])
+            )
+
     def test_spawn_should_pass_log_directory_and_preserve_environment(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -930,7 +966,6 @@ class ProcessorTest(unittest.TestCase):
             mock.patch.object(commands, "_running_pid", side_effect=[None, 2468]),
             mock.patch.object(commands, "_purge_runtime_files"),
             mock.patch.object(commands, "_collector_log_path", return_value=Path(cfg.output_dir) / "collector.log"),
-            mock.patch.object(commands, "_prune_logs"),
             mock.patch.object(commands, "_spawn_detached", return_value=process) as spawn,
         ):
             pid, log_path = commands._ensure_collector(cfg)
@@ -960,7 +995,6 @@ class ProcessorTest(unittest.TestCase):
             with (
                 mock.patch.object(commands, "_running_pid", return_value=None),
                 mock.patch.object(commands, "_collector_log_path", return_value=log_path),
-                mock.patch.object(commands, "_prune_logs"),
                 mock.patch.object(commands, "_spawn_detached", return_value=process),
             ):
                 with self.assertRaisesRegex(ConfigError, "failed to start collector, see log:"):
@@ -976,7 +1010,6 @@ class ProcessorTest(unittest.TestCase):
                 mock.patch.object(commands, "_running_processor_pid", return_value=None),
                 mock.patch.object(commands, "_processor_log_path", return_value=Path(tmp) / "processor.log"),
                 mock.patch.object(commands, "_processor_pid_path", return_value=pid_path),
-                mock.patch.object(commands, "_prune_logs"),
                 mock.patch.object(commands, "_spawn_detached", return_value=process) as spawn,
                 mock.patch.object(commands.time, "time", side_effect=[0.0, 1.0]),
                 mock.patch.object(commands.time, "sleep"),
@@ -996,7 +1029,6 @@ class ProcessorTest(unittest.TestCase):
             _running_processor_pid=mock.Mock(return_value=None),
             _processor_log_path=mock.Mock(return_value=Path(tmp) / "processor.log"),
             _processor_pid_path=mock.Mock(return_value=pid_path),
-            _prune_logs=mock.Mock(),
             _spawn_detached=mock.Mock(return_value=process),
         )
 

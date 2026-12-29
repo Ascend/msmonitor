@@ -42,6 +42,7 @@ class JsonlReader
         std::string pending;
         std::optional<std::chrono::steady_clock::time_point> partialSince;
         bool tailReported{false};
+        bool skippingOversizedLine{false};
 
         bool HasPartialLine() const { return !pending.empty() && !tailReported; }
     };
