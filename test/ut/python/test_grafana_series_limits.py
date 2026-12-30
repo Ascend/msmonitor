@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "deploy/center"), *sys.path]):
     from query import QueryService
     from query.l2 import RANGE_SUM, STEP
+    from query.operator_ranks import batch_samples
     from query.operator_trends import OP_STEP, OP_TOTAL
     from query.prometheus import Prometheus, PrometheusError
     from query.summary import Summary
@@ -71,11 +72,54 @@ class SeriesLimitTest(unittest.TestCase):
         calls = self.prom.request.call_args_list
         self.assertEqual(calls[2], calls[3])
         self.assertEqual(len(calls), 13)
-        for errors in ([timeout], [self.limit, timeout, timeout]):
-            self.prom.request = Mock(side_effect=errors)
-            with self.assertRaisesRegex(PrometheusError, "context deadline exceeded"):
-                self.prom.labels(OP_STEP, "rank", {}, 10, 50)
-            self.assertEqual(self.prom.request.call_count, len(errors))
+        self.prom.request = Mock(side_effect=[self.limit, timeout, timeout])
+        with self.assertRaisesRegex(PrometheusError, "context deadline exceeded"):
+            self.prom.labels(OP_STEP, "rank", {}, 10, 50)
+        self.assertEqual(self.prom.request.call_count, 3)
+
+    def test_unrestricted_jobs_timeout_splits_once_and_preserves_heartbeats(self):
+        timeout = PrometheusError("context deadline exceeded")
+        self.prom.request = Mock(side_effect=[timeout, ["train"], *([[]] * 9), ["heartbeat"]])
+        self.assertEqual(Summary(self.prom).jobs(0, 100), ["heartbeat", "train"])
+        calls = self.prom.request.call_args_list
+        self.assertEqual(len(calls), 12)
+        self.assertIn('rank=~"0.*"', calls[1].args[1]["match[]"])
+        self.assertIn('rank!~"[0-9]+"', calls[-1].args[1]["match[]"])
+        self.prom.request = Mock(side_effect=timeout)
+        with self.assertRaises(PrometheusError):
+            self.prom.labels(STEP, "rank", {"rank=~": "1|2"}, 0, 100)
+        self.prom.request.assert_called_once()
+
+    @patch("query.prometheus.MAX_PARTITION_REQUESTS", 5)
+    def test_nested_partitions_and_retries_share_request_budget(self):
+        timeout = PrometheusError("context deadline exceeded")
+        self.prom.request = Mock(side_effect=[self.limit, self.limit, ["0"], timeout, ["00"]])
+        with self.assertLogs(level="WARNING"), self.assertRaisesRegex(PrometheusError, "request"):
+            self.prom.labels(OP_STEP, "rank", {}, 0, 100)
+        self.assertEqual(self.prom.request.call_count, 5)
+        self.prom.request = Mock(return_value=["1"])
+        self.assertEqual(self.prom.labels(STEP, "rank", {}, 0, 100), ["1"])
+
+    @patch("query.prometheus.PARTITION_SECONDS", 2)
+    def test_deadline_limits_socket_timeout_and_stops_further_requests(self):
+        with patch("query.prometheus.monotonic", return_value=10) as clock:
+
+            def slow_request(*_args, **_kwargs):
+                clock.return_value = 13
+                raise self.limit
+
+            self.prom.opener.open = Mock(side_effect=slow_request)
+            with self.assertLogs(level="WARNING"), self.assertRaisesRegex(PrometheusError, "time"):
+                self.prom.labels(STEP, "rank", {}, 0, 100)
+            self.prom.opener.open.assert_called_once()
+            self.assertEqual(self.prom.opener.open.call_args.kwargs["timeout"], 2)
+
+    @patch("query.prometheus.MAX_PARTITION_REQUESTS", 2)
+    def test_matrix_time_split_shares_budget(self):
+        self.prom.vector = Mock(side_effect=[PrometheusError("too many samples"), []])
+        with self.assertLogs(level="WARNING"), self.assertRaisesRegex(PrometheusError, "request"):
+            list(self.prom.matrix([OP_STEP], {}, 0, 1999))
+        self.assertEqual(self.prom.vector.call_count, 2)
 
     def test_failed_partition_and_restricted_matcher_propagate_errors(self):
         self.prom.request = Mock(side_effect=[self.limit, ["0"], PrometheusError("timeout")])
@@ -105,3 +149,54 @@ class SeriesLimitTest(unittest.TestCase):
         self.assertEqual(prom.rows.call_count, 2)
         for call in prom.rows.call_args_list:
             self.assertCountEqual(call.args[1]["rank=~"].split("|"), ["002", "2", "3"])
+
+    def test_split_operator_batch_on_sample_or_window_limit(self):
+        for end in (4999, 59999):
+            for members in (None, {1: None, 2: [500, 1500]}):
+                with self.subTest(end=end, members=members):
+                    self.check_batch_split(end, members)
+
+    def check_batch_split(self, end, members):
+        ranks = ["001", "2"] if members is None else [1, 2]
+        patterns = ['"001|2"', '"001"', '"2"'] if members is None else ['"0*(1|2)"', '"0*(1)"', '"0*(2)"']
+        seen = []
+
+        def request(path, params):
+            query = params["query"]
+            if path == "query_range" or end == 4999:
+                self.assertIn("rank=~" + patterns[len(seen)], query)
+                seen.append(path)
+                if len(seen) == 1:
+                    raise self.limit
+            if path == "query_range":
+                return {"result": [{"values": [[1, "1"]]}]}
+            rank = "001" if len(seen) == 2 else "2"
+            return {
+                "result": [
+                    {"metric": {"__name__": metric, "rank": rank, "operator_type": "A"}, "values": [[0.1, value]]}
+                    for metric, value in ((OP_STEP, "8"), (OP_TOTAL, "0.25"))
+                ]
+            }
+
+        self.prom.request = request
+        actual = batch_samples(self.prom, {"job_name": "job"}, 0, end, 8, members, ranks)
+        self.assertEqual(seen, ["query" if end == 4999 else "query_range"] * 3)
+        expected = [(1, "A", 250.0)]
+        if members is None:
+            expected.append((2, "A", 250.0))
+        self.assertEqual(actual, expected)
+
+    def test_failed_late_window_does_not_duplicate_earlier_samples(self):
+        self.prom.request = Mock(return_value={"result": [{"values": [[1, "1"], [2, "1"]]}]})
+        label = {"rank": "1", "operator_type": "A"}
+        rows = [(OP_STEP, label, 100, 8), (OP_TOTAL, label, 100, 0.25)]
+        self.prom.rows = Mock(side_effect=[rows, self.limit, rows, [], [], []])
+        self.assertEqual(batch_samples(self.prom, {}, 0, 59999, 8, None, ["1", "2"]), [(1, "A", 250.0)])
+
+    def test_operator_batch_propagates_unrelated_and_single_rank_errors(self):
+        for ranks, error in ((["1", "2"], PrometheusError("timeout")), (["1"], self.limit)):
+            self.prom.request = Mock(side_effect=error)
+            with self.assertRaises(PrometheusError) as caught:
+                batch_samples(self.prom, {}, 0, 4999, 8, None, ranks)
+            self.assertIs(caught.exception, error)
+            self.prom.request.assert_called_once()

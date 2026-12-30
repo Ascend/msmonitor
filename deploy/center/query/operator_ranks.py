@@ -29,7 +29,7 @@ from .operator_trends import (
     rank_id,
     trend_filters,
 )
-from .prometheus import selector
+from .prometheus import PartitionBudget, PrometheusError, selector, series_limit
 
 
 def rank_intervals(text):
@@ -293,6 +293,25 @@ class OperatorRanks:
 
 
 def batch_samples(prom, filters, start, end, step, members, batch):
+    budget = PartitionBudget(f"operator step {step}, {len(batch)} ranks")
+
+    def read(part):
+        try:
+            # Reserve a request for the window lookup. Nested matrix reads
+            # share this budget across both halves.
+            return budget.call(_batch_samples, prom, filters, start, end, step, members, part)
+        except PrometheusError as error:
+            if len(part) <= 1 or not series_limit(error):
+                raise
+        # Discard any windows read before the failure. Each half rebuilds its
+        # own latest-sample index, so partial results are never counted twice.
+        middle = len(part) // 2
+        return read(part[:middle]) + read(part[middle:])
+
+    return read(batch)
+
+
+def _batch_samples(prom, filters, start, end, step, members, batch):
     ranks = rank_match(batch) if members is not None else {"rank=~": "|".join(batch)}
     matchers = {**filters, **ranks}
     metric = selector([OP_STEP], matchers)
