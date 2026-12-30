@@ -35,7 +35,7 @@ from center_config import auth_config, retention_period, tenant_write_url
 APP = Path(__file__).resolve().parent
 CONFIG = Path("/etc/msmonitor")
 DATA = Path("/data")
-PG = Path("/usr/lib/postgresql/15/bin")
+PG = Path(os.environ.get("PG_BIN_DIR", "/usr/lib/postgresql/15/bin"))
 ADDRESSES = {
     "gateway_health": "127.0.0.1:8404",
     "control": "127.0.0.1:8080",
@@ -231,7 +231,7 @@ def start_postgres(processes, work):
 
     def ready():
         result = subprocess.run(  # nosec B603  # Fixed pg_isready executable and local socket.
-            [str(PG / "pg_isready"), "-h", str(socket), "-t", "1"],
+            [str(PG / "pg_isready"), "-h", str(socket), "-d", "postgres", "-t", "1"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,

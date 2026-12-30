@@ -23,6 +23,8 @@
 
 **拉取镜像和源码构建二选一。** 已有镜像可跳过本节。Docker 和 Kubernetes 单实例部署使用同一个镜像。
 
+查看[下载渠道及历史标签](../../../docker/supported_tags.md)，或参阅 Ubuntu 和 openEuler 镜像的构建与运行指南（[中文](../../../docker/center/OVERVIEW.zh.md) / [English](../../../docker/center/OVERVIEW.md)）。
+
 **从发布地址拉取**
 
 ```bash
