@@ -141,3 +141,39 @@ ${registration}`), {
   groups.length = 0;
   draw(null);
 });
+
+test('all dashboard job variables use summary discovery with the selected time range', async () => {
+  const root = resolve(__dirname, '../../../deploy/center/grafana');
+  const filename = resolve(root, 'plugins/msmonitor-summary-datasource/module.js');
+  const calls = [];
+  let Source;
+  const backend = {
+    async get(url, params) {
+      calls.push([url, params.from, params.to]);
+      return { jobs: ['train', 'heartbeat-only'] };
+    },
+  };
+  runInNewContext(readFileSync(filename, 'utf8'), {
+    System: {
+      register(_dependencies, declare) {
+        const plugin = declare(() => {});
+        plugin.setters[0]({
+          DataSourceApi: class {},
+          DataSourcePlugin: class { constructor(source) { Source = source; } },
+        });
+        plugin.setters[1]({ getBackendSrv: () => backend });
+        plugin.execute();
+      },
+    },
+  }, { filename });
+  const source = new Source({ url: '/proxy' });
+  const range = { from: new Date(123), to: new Date(456) };
+  for (const level of ['l1', 'l2', 'l3']) {
+    const dashboard = JSON.parse(readFileSync(resolve(root, 'dashboards', level + '.json'), 'utf8'));
+    const variable = dashboard.templating.list.find((item) => item.name === 'job');
+    assert.equal(variable.datasource.uid, 'msmonitor-summary');
+    const jobs = await source.metricFindQuery(variable.query, { range });
+    assert.deepEqual(calls.pop(), ['/proxy/summary/jobs', 123, 456]);
+    assert.deepEqual(jobs.map((job) => job.value), ['train', 'heartbeat-only']);
+  }
+});

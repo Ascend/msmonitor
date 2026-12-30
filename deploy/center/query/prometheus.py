@@ -13,6 +13,7 @@
 import json
 import math
 import os
+from itertools import chain
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import ProxyHandler, Request, build_opener
@@ -40,6 +41,37 @@ class PrometheusError(Exception):
     pass
 
 
+def rank_partitions(read, labels, prefix="", *, split_timeout=False):
+    """Retry a series-limited index scan using disjoint decimal Rank prefixes."""
+    # VictoriaMetrics can scan a literal prefix followed by .* directly.
+    # Keep the numeric constraint separate so nonnumeric ranks never overlap.
+    matchers = {**labels, "rank=~": prefix + ".*", "rank!~": ".*[^0-9].*"} if prefix else labels
+    try:
+        rows = read(matchers)
+    except PrometheusError as error:
+        limited = "number of matching timeseries exceeds" in str(error)
+        timed_out = split_timeout and "context deadline exceeded" in str(error)
+        if (
+            not (limited or timed_out)
+            or labels.get("rank=~") not in (None, "[0-9]+")
+            or any(key in labels for key in ("rank", "rank!=", "rank!~"))
+            or len(prefix) >= 10
+        ):
+            raise
+    else:
+        yield from rows
+        return
+
+    if prefix:
+        # Longer prefixes do not include the rank equal to this prefix.
+        yield from read({**labels, "rank=~": prefix})
+    for digit in "0123456789":
+        yield from rank_partitions(read, labels, prefix + digit)
+    if not prefix and "rank=~" not in labels:
+        # Read unranked heartbeats and rank="all" after the selective index scans.
+        yield from read({**labels, "rank!~": "[0-9]+"})
+
+
 class Prometheus:
     def __init__(self, url=None):
         self.url = url or os.environ.get("MSMONITOR_PROMETHEUS_URL", "http://127.0.0.1:19104")
@@ -50,7 +82,9 @@ class Prometheus:
         url = self.url.rstrip("/") + "/api/v1/" + path
         req = Request(url, data=data) if path in ("query", "query_range") else Request(url + "?" + data.decode())
         try:
-            with self.opener.open(req, timeout=25) as response:
+            # Allow the 30s vmselect label deadline to return its own error.
+            timeout = 35 if path.startswith("label/") else 25
+            with self.opener.open(req, timeout=timeout) as response:
                 return json.load(response)["data"]
         except HTTPError as error:
             try:
@@ -63,14 +97,24 @@ class Prometheus:
 
     def labels(self, metric, name, labels, start, end):
         metrics = [metric] if isinstance(metric, str) else metric
-        return self.request(
-            f"label/{quote(name)}/values",
-            {
-                "match[]": selector(metrics, labels),
-                "start": start / 1000,
-                "end": end / 1000,
-            },
-        )
+        path = f"label/{quote(name)}/values"
+
+        def read(matchers):
+            params = {"match[]": selector(metrics, matchers), "start": start / 1000, "end": end / 1000}
+            try:
+                return self.request(path, params)
+            except PrometheusError as error:
+                # A cold index can time out even on a small partition. Retry
+                # just that partition once, never the unpartitioned request.
+                if matchers is labels or "context deadline exceeded" not in str(error):
+                    raise
+                return self.request(path, params)
+
+        # A job, range or operator name can occur in multiple partitions.
+        # Even the first numeric-rank scan can reach the label API deadline
+        # before VictoriaMetrics reports the series count. Split it only once.
+        rows = rank_partitions(read, labels, split_timeout=labels.get("rank=~") == "[0-9]+")
+        return list(dict.fromkeys(rows))
 
     def vector(self, expression, end):
         return self.request("query", {"query": expression, "time": end / 1000})["result"]
@@ -87,15 +131,22 @@ class Prometheus:
     def matrix(self, metrics, labels, start, end):
         if end < start or not metrics:
             return
-        expression = selector(metrics, labels) + f"[{end - start + 1}ms]"
-        try:
-            yield from self.vector(expression, end)
-        except PrometheusError as error:
-            if end - start < 1000 or "too many samples" not in str(error):
-                raise
+
+        def read(matchers):
+            expression = selector(metrics, matchers) + f"[{end - start + 1}ms]"
+            try:
+                return self.vector(expression, end)
+            except PrometheusError as error:
+                if end - start < 1000 or "too many samples" not in str(error):
+                    raise
+            # Only split the failed partition. Earlier ranks may already have been yielded.
             middle = (start + end) // 2
-            yield from self.matrix(metrics, labels, start, middle)
-            yield from self.matrix(metrics, labels, middle + 1, end)
+            return chain(
+                self.matrix(metrics, matchers, start, middle),
+                self.matrix(metrics, matchers, middle + 1, end),
+            )
+
+        yield from rank_partitions(read, labels)
 
     def windows(self, metrics, labels, start, end, width=HOUR):
         for since in range(start, end + 1, width):

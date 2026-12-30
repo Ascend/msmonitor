@@ -51,6 +51,8 @@ spec:
       minAvailable: 1
     extraArgs:
       dedup.minScrapeInterval: 1ms
+      search.maxLabelsAPISeries: "10000000"
+      search.maxLabelsAPIDuration: 30s
     resources:
       requests:
         cpu: "1"
