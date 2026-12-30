@@ -28,6 +28,15 @@ System.register(['@grafana/data', '@grafana/runtime'], function (exports) {
           return { data: [] };
         }
 
+        async metricFindQuery(query, { range }) {
+          if (query !== 'jobs') return [];
+          const { jobs } = await getBackendSrv().get(`${this.url}/summary/jobs`, {
+            from: range.from.valueOf(),
+            to: range.to.valueOf(),
+          });
+          return jobs.map((job) => ({ text: job, value: job }));
+        }
+
         async testDatasource() {
           await getBackendSrv().get(`${this.url}/summary/health`);
           return { status: 'success', message: 'Step 摘要服务可用。' };

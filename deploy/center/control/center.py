@@ -272,6 +272,8 @@ def start_metrics(processes, auth_file, retention):
             f"-httpListenAddr={ADDRESSES['select']}",
             f"-storageNode={ADDRESSES['storage_read']}",
             "-dedup.minScrapeInterval=1ms",
+            "-search.maxLabelsAPISeries=10000000",
+            "-search.maxLabelsAPIDuration=30s",
         ]
     )
     processes.start(

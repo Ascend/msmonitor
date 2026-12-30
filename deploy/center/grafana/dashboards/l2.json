@@ -22,14 +22,11 @@
         "label": "训练作业",
         "type": "query",
         "datasource": {
-          "type": "prometheus",
-          "uid": "msmonitor-prometheus"
+          "type": "msmonitor-summary-datasource",
+          "uid": "msmonitor-summary"
         },
-        "definition": "label_values({__name__=~\"msmonitor_step_index|msmonitor_process_heartbeat\"},job_name)",
-        "query": {
-          "query": "label_values({__name__=~\"msmonitor_step_index|msmonitor_process_heartbeat\"},job_name)",
-          "refId": "StandardVariableQuery"
-        },
+        "definition": "jobs",
+        "query": "jobs",
         "current": {},
         "refresh": 2,
         "sort": 1,

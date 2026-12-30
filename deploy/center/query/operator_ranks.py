@@ -18,7 +18,7 @@ from math import inf
 from urllib.parse import quote_plus
 
 from .execution import ResultCache, cache_ttl
-from .l2 import STEP, numeric_ranks, rank_match, selection_plan
+from .l2 import STEP, rank_match, selection_plan
 from .l2_ranks import RANK_BATCH, ordered_page, step_windows
 from .operator_trends import (
     OP_STEP,
@@ -29,7 +29,7 @@ from .operator_trends import (
     rank_id,
     trend_filters,
 )
-from .prometheus import selector
+from .prometheus import PartitionBudget, PrometheusError, selector, series_limit
 
 
 def rank_intervals(text):
@@ -246,10 +246,11 @@ class OperatorRanks:
         # step/sample pair admits an indexed-only rank to the returned population.
         if members is None:
             labels = self.prom.labels(OP_STEP, "rank", filters, start, end)
-            indexed = numeric_ranks(labels)
-        else:
-            indexed = members.keys()
-        return sorted(rank for rank in indexed if in_range(rank, ranges))
+            # Keep the indexed spelling (including leading zeros) for literal
+            # alternatives. A leading 0* regex can scan the entire operator index.
+            numeric = (label for label in labels if label.isascii() and label.isdecimal())
+            return sorted((label for label in numeric if in_range(int(label), ranges)), key=int)
+        return sorted(rank for rank in members if in_range(rank, ranges))
 
     def step_types(self, scope, start, end, step, members, ranges, kind):
         filters = trend_filters(scope, kind, ())
@@ -292,7 +293,27 @@ class OperatorRanks:
 
 
 def batch_samples(prom, filters, start, end, step, members, batch):
-    matchers = {**filters, **rank_match(batch)}
+    budget = PartitionBudget(f"operator step {step}, {len(batch)} ranks")
+
+    def read(part):
+        try:
+            # Reserve a request for the window lookup. Nested matrix reads
+            # share this budget across both halves.
+            return budget.call(_batch_samples, prom, filters, start, end, step, members, part)
+        except PrometheusError as error:
+            if len(part) <= 1 or not series_limit(error):
+                raise
+        # Discard any windows read before the failure. Each half rebuilds its
+        # own latest-sample index, so partial results are never counted twice.
+        middle = len(part) // 2
+        return read(part[:middle]) + read(part[middle:])
+
+    return read(batch)
+
+
+def _batch_samples(prom, filters, start, end, step, members, batch):
+    ranks = rank_match(batch) if members is not None else {"rank=~": "|".join(batch)}
+    matchers = {**filters, **ranks}
     metric = selector([OP_STEP], matchers)
     latest = {}
     for left, right in step_windows(prom, metric, start, end, step):
