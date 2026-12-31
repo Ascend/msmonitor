@@ -64,7 +64,7 @@ The training process receives the collection configuration and enables profile d
 
 ![nputrace](../figures/nputrace_collect.png)
 
-For the collected results and the introduction to the data format and deliverables written to disk, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E).
+For the collected results and the introduction to the data format and deliverables written to disk, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/master/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#output-result-files-description).
 
 ![nputrace_result](../figures/nputrace_result.png)
 
@@ -229,7 +229,7 @@ Parse the profile data offline.
 python -c "import torch_npu; torch_npu.profiler.profiler.analyse('/tmp/profile_data_vllm/81ca290a1462_2429_20260529070008441_ascend_pt')"
 ```
 
-After parsing is complete, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/v2.15.0-26.3.0/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#%E8%BE%93%E5%87%BA%E7%BB%93%E6%9E%9C%E6%96%87%E4%BB%B6%E8%AF%B4%E6%98%8E) for an introduction to the generated data format and deliverables.
+After parsing is complete, see [Ascend PyTorch Profiler Output Result File Description](https://gitcode.com/Ascend/pytorch/blob/master/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md#output-result-files-description) for an introduction to the generated data format and deliverables.
 
 Use the [MindStudio Insight](https://gitcode.com/Ascend/msinsight/blob/26.3.0/docs/en/user_guide/overview.md) tool to view and analyze the profile data.
 
@@ -326,7 +326,7 @@ dyno --certs-dir NO_CERTS npu-monitor --npu-monitor-start --mspti-activity-kind 
 
 In multi-device model scenarios, parallel strategy communication group information is typically required to correctly analyze communication performance issues.
 
-When torch calls the `new_group` interface to create a communication group, user-defined information such as `group_name` and `hccl_buffer_size` can be passed through the `pg_options` parameter. In TorchNPU, the object corresponding to the `pg_options` parameter is ` `torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options`. By setting`group_name` in this object, the communication group information can be viewed in msMonitor.
+When torch calls the `new_group` interface to create a communication group, user-defined information such as `group_name` and `hccl_buffer_size` can be passed through the `pg_options` parameter. In TorchNPU, the object corresponding to the `pg_options` parameter is `torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options`. By setting `group_name` in this object, the communication group information can be viewed in msMonitor.
 
 For a detailed introduction to the `new_group` interface, see "[Groups](https://docs.pytorch.org/docs/2.9/distributed.html#torch.distributed.new_group)".
 
